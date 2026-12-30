@@ -21,12 +21,8 @@ impl Video for Film {
 #[derive(Debug, cli::clap::Args)]
 #[command()]
 struct Flags {
-    /// folder with film.json and tables.json from tools/bake.mjs
+    /// recording made by out/record.exe
     #[arg(long, default_value = "out/film", global = true)] film: String,
-    #[arg(long, default_value = "out/bloodyframes.dll", global = true)] engine: String,
-    /// first second of the film to render
-    #[arg(long, default_value_t = 0.0, global = true)] first: f64,
-    #[arg(long, global = true)] last: Option<f64>,
     /// render every distinct picture once and write here how long each stays, for repeat.exe
     #[arg(long, global = true)] repeats: Option<String>,
     /// folder with parts of films encoded before; only the missing ones are rendered. Needs --repeats, and writes parts.txt and new.txt next to that file
@@ -46,7 +42,7 @@ use cli::clap;
 fn main() -> std::process::ExitCode {
     let args = cli::parse::<Flags>(); let a = &args.app;
     let settings = format!("{} {} {}", a.encoder, a.enc, a.q);
-    let scene = player::Scene::load(&a.film, &a.engine, &a.project, a.first, a.last, a.repeats.as_deref(), a.cache.as_deref().map(|c| (c, settings.as_str()))); CANVAS_HOOK.set(player::draw).ok();
+    let scene = player::Scene::load(&a.film, &a.project, a.repeats.as_deref(), a.cache.as_deref().map(|c| (c, settings.as_str()))); CANVAS_HOOK.set(player::draw).ok();
     if scene.frames == 0 { return std::process::ExitCode::SUCCESS; }
     let film = Film { canvas: Shader::sksl("//canvas-hook"), frames: scene.frames };
     let (encoder, contexts, threads) = (a.encoder.clone(), a.contexts, a.threads);
