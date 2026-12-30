@@ -778,7 +778,10 @@ pub fn k_copy_prop(mut c: Computed, p: Computed, prop: u16) {
     else if prop == P_OPACITY { c.opacity = p.opacity }
     else if prop == P_Z_INDEX { c.z = p.z }
     else if prop == P_BOX_SIZING { c.border_box = p.border_box }
-    else if prop == P_WIDTH { c.w = p.w }
+    else if prop == P_WIDTH {
+        c.w = p.w
+        c.w_fit = p.w_fit
+    }
     else if prop == P_HEIGHT { c.h = p.h }
     else if prop == P_MIN_WIDTH { c.min_w = p.min_w }
     else if prop == P_MIN_HEIGHT { c.min_h = p.min_h }
@@ -1011,7 +1014,7 @@ priv fn k_inherit_same(a: Computed, b: Computed) -> bool {
 
 /// Whether two styles give the same layout.
 priv fn k_layout_same(a: Computed, b: Computed) -> bool {
-    a.display == b.display && a.position == b.position && a.border_box == b.border_box && a.w == b.w && a.h == b.h && a.min_w == b.min_w && a.min_h == b.min_h
+    a.display == b.display && a.position == b.position && a.border_box == b.border_box && a.w == b.w && a.w_fit == b.w_fit && a.h == b.h && a.min_w == b.min_w && a.min_h == b.min_h
         && a.max_w == b.max_w && a.max_h == b.max_h && a.top == b.top && a.right == b.right && a.bottom == b.bottom && a.left == b.left
         && a.mt == b.mt && a.mr == b.mr && a.mb == b.mb && a.ml == b.ml && a.pt == b.pt && a.pr == b.pr && a.pb == b.pb && a.pl == b.pl && a.border == b.border
         && a.clips_x == b.clips_x && a.clips_y == b.clips_y && a.overflow_x == b.overflow_x && a.overflow_y == b.overflow_y

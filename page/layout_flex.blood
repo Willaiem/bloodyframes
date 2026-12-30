@@ -358,7 +358,7 @@ priv fn setup_item(mut l: Lay, mut d: Doc, mut f: Fonts, n: u32, it: FItem, row:
         fi.ace = is_auto(ks.mr)
         fi.bpm = eh(ke)
         fi.bpc = ew(ke)
-        fi.cauto = width_prop(ks, ks.w, cw, ke) == UNSET
+        fi.cauto = ks.w_fit == 0 && width_prop(ks, ks.w, cw, ke) == UNSET
     }
     fi.align = if ks.self_ is .Some(a) { if a == .Normal { norm_align(cs.items) } else { a } } else { norm_align(cs.items) }
     fi.grow = ks.grow
@@ -425,9 +425,9 @@ priv fn column_width(mut l: Lay, mut d: Doc, mut f: Fonts, fi: Fi, cw: i64, stre
     let (lo, hi) = wlimits(ks, cw, ke)
     let sw = width_prop(ks, ks.w, cw, ke)
     if sw != UNSET { return clamp_lu(sw, lo, hi) }
-    if fi.align == .Stretch && !fi.acs && !fi.ace { return std.num.max(clamp_lu(cw - fi.cs - fi.ce, lo, hi), ew(ke)) }
+    if ks.w_fit == 0 && fi.align == .Stretch && !fi.acs && !fi.ace { return std.num.max(clamp_lu(cw - fi.cs - fi.ce, lo, hi), ew(ke)) }
     let (mn, mx) = intrinsic(mut l, mut d, mut f, k)
-    std.num.max(clamp_lu(std.num.min(std.num.max(mn, cw - fi.cs - fi.ce), mx), lo, hi), ew(ke))
+    std.num.max(clamp_lu(fit_width(ks, mn, mx, cw - fi.cs - fi.ce), lo, hi), ew(ke))
 }
 
 /// The cross size an item stretches to in a line `lc` thick.

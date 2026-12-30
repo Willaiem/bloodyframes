@@ -84,9 +84,9 @@ priv fn list(mut b: std.bytes.Bytes, name: str, v: Vec<str>) {
 }
 
 /// Records chunks until none is left, with a page of its own.
-priv fn work(k: u64, folder: str, out: str, jobs: Vec<Job>, next: std.sync.Atomic<u64>) -> Part needs { std.sys.Fs, std.sys.Process } {
+priv fn work(k: u64, folder: str, home: str, out: str, jobs: Vec<Job>, next: std.sync.Atomic<u64>) -> Part needs { std.sys.Fs, std.sys.Process } {
     let r = Part { at: [], seek: 0, paint: 0, ok: false, notes: [], errors: [], marks: [], reads: Map.new(), size: 0 }
-    let w = page.open(folder) catch { page.OpenError { what } => {
+    let w = page.open(folder, home) catch { page.OpenError { what } => {
         r.errors.push(what)
         return r
     } }
@@ -220,11 +220,11 @@ priv fn frames_of(s: page.Scene, fps: f64, n: u64) -> (u64, u64) {
 }
 
 /// Runs jobs on threads whose files start at number `base`.
-priv fn run_jobs(jobs: Vec<Job>, base: u64, threads: u64, folder: str, out: str) -> Vec<Part> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+priv fn run_jobs(jobs: Vec<Job>, base: u64, threads: u64, folder: str, home: str, out: str) -> Vec<Part> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let next = std.sync.Atomic.new(0u64)
     let ids: Vec<u64> = []
     for k in 0..threads { ids.push(base + k) }
-    std.tasks.par_map_dynamic(ids, 1) { k => work(k, folder, out, jobs, next) }
+    std.tasks.par_map_dynamic(ids, 1) { k => work(k, folder, home, out, jobs, next) }
 }
 
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
@@ -236,6 +236,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
         }
         let folder = a[0].clone()
         let out = a[1].clone()
+        let home = std.sys.Env.var("BLOODYFRAMES_HOME") ?? "."
         let version = if a.len() > 5 { a[5].clone() } else { "" }
         std.sys.Fs.make_dir_all(out)?
         let t0 = std.perf.now_ns()
@@ -252,7 +253,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
             }
         }
         // the size, length and sound of the film
-        let w = page.open(folder) catch { page.OpenError { what } => {
+        let w = page.open(folder, home) catch { page.OpenError { what } => {
             std.sys.Stdio.eprintln(what)
             return 1
         } }
@@ -300,7 +301,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
                             f += 1
                         }
                     }
-                    parts = provide { std.tasks.PoolTasks } { run_jobs(jobs, m.workers, threads, folder, out) }
+                    parts = provide { std.tasks.PoolTasks } { run_jobs(jobs, m.workers, threads, folder, home, out) }
                     let same_rest = true
                     for q in parts {
                         same_rest = same_rest && q.ok && q.errors.is_empty()
@@ -330,7 +331,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
                 jobs.push(Job { from: f, to: std.num.min(f + CHUNK, f1), only_look: false })
                 f += CHUNK
             }
-            parts = provide { std.tasks.PoolTasks } { run_jobs(jobs, 0, threads, folder, out) }
+            parts = provide { std.tasks.PoolTasks } { run_jobs(jobs, 0, threads, folder, home, out) }
         }
         let seek: u64 = 0
         let paint: u64 = 0
@@ -363,6 +364,13 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
                     said.push("ERROR ffmpeg cannot read all pictures of ${m.src}")
                 }
             }
+        }
+        // the fonts that are not in the project
+        for q in w.vm.host.fonts.faces {
+            if q.from.is_empty() || !q.file.starts_with("@") { continue }
+            std.sys.Fs.make_dir_all("${out}/fonts")?
+            let file = "${out}/${q.file[1..q.file.len()]}"
+            if !std.sys.Fs.exists(file)? { std.sys.Fs.write(file, std.sys.Fs.read(q.from)?)? }
         }
         // those of files that are gone
         for e in std.sys.Fs.list("${out}/video") catch { _ => { [] } } {

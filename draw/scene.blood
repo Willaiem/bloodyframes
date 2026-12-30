@@ -74,7 +74,8 @@ pub fn Recording.open(dir: str) -> Recording needs { std.sys.Fs } fails { std.sy
             paths.push(q)
         }
         let fonts: Vec<u64> = []
-        for f in tf.fonts {
+        for f0 in tf.fonts {
+            let f = if f0.starts_with("@") { "@$dir/${f0[1..f0.len()]}" } else { f0.clone() }
             let at: u64 = 0
             while at < files.len() && files[at] != f { at += 1 }
             if at == files.len() { files.push(f.clone()) }
@@ -112,7 +113,7 @@ pub fn Recording.read(r: Recording, k: u64, mut out: Vec<f32>) needs { std.sys.F
 /// The fonts of a recording. One that names none uses the file `font`, or the only one of the project.
 pub fn Recording.faces(r: Recording, project: str, font_file: Option<str>) -> Vec<font.Face> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, font.Error } {
     let out: Vec<font.Face> = []
-    for f in r.fonts { out.push(font.load(std.sys.Fs.read("$project/$f")?)?) }
+    for f in r.fonts { out.push(font.load(std.sys.Fs.read(picture_file(project, f))?)?) }
     if out.is_empty() { out.push(font.load(std.sys.Fs.read(font_path(project, font_file)?)?)?) }
     out
 }

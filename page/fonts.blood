@@ -6,7 +6,8 @@ namespace page
 pub struct FontFace {
     pub family: str // small letters
     pub face: font.Face
-    pub file: str = "" // path under the project, for the renderer
+    pub file: str = "" // path under the project, or under the recording after an "@", for the renderer
+    pub from: str = "" // where a file of the recording is copied from
 }
 
 /// Widths measured in one face, size, weight, letter spacing and tabular setting.
@@ -19,13 +20,26 @@ priv struct WidthSlot {
     m: Map<str, f64> = Map.new()
 }
 
+/// The family that is asked last for a character.
+priv const LAST_FAMILY: str = "(symbols)"
+/// Numbers from here on are sets of faces, smaller ones are faces.
+priv const SET: u32 = 0x10000
+
+/// The faces for a family list, weight and style, in the order in which a character looks for its face.
+priv struct FaceSet { families: Vec<str>, weight: f64, italic: bool, faces: Vec<u32>, number: u32 }
+
+/// A piece of a text in one face.
+@derive(Copy) pub struct Piece { pub face: u32, pub from: u64, pub to: u64 }
+
 /// The faces of the page, and widths measured so far.
 pub struct Fonts {
     pub faces: Vec<FontFace> = []
     priv slots: Vec<WidthSlot> = []
+    priv sets: Vec<FaceSet> = []
+    priv last_set: u64 = 0
     priv last: u64 = 0
     priv known_metrics: Vec<(f64, f64, f64, f64)> = [] // size, weight, ascent, descent
-    priv buf: font.Buf = font.Buf.new()
+    priv bufs: Vec<font.Buf> = [] // one for each face, they keep its advances
 }
 
 pub fn Fonts.new() -> Fonts { Fonts {} }
@@ -34,6 +48,8 @@ pub fn Fonts.new() -> Fonts { Fonts {} }
 pub fn Fonts.add(mut fonts: Fonts, family: str, move face: font.Face) {
     fonts.faces.push(FontFace { family: lower(family), face })
     fonts.slots = []
+    fonts.sets = []
+    fonts.bufs.push(font.Buf.new())
 }
 
 /// The same for a face from a file of the project.
@@ -63,7 +79,8 @@ pub fn Fonts.find(fonts: Fonts, families: Vec<str>, weight: f64, italic: bool) -
             if !same_name(fonts.faces[i].family, fam) { continue }
             let fc = fonts.faces[i].face
             let s = weight_distance(fc, weight) + (if fc.italic != italic { 10000.0 } else { 0.0 })
-            if s < best_score {
+            // of two that fit alike the one for fewer weights wins
+            if s < best_score || (s == best_score && best != NONE && fc.weight_max - fc.weight_min < fonts.faces[best.to_u64()].face.weight_max - fonts.faces[best.to_u64()].face.weight_min) {
                 best_score = s
                 best = i.to_u32()
             }
@@ -100,16 +117,80 @@ priv fn weight_distance(f: font.Face, w: f64) -> f64 {
     }
 }
 
-/// The face that draws character `c`: `primary` when it has it, else the first face of the family list that has it.
-/// NONE when no face has it.
-pub fn Fonts.face_for_char(fonts: Fonts, families: Vec<str>, weight: f64, italic: bool, primary: u32, c: u32) -> u32 {
-    if primary != NONE && primary.to_u64() < fonts.faces.len() && fonts.faces[primary.to_u64()].face.has(c) { return primary }
-    for fam in families {
-        for i in 0..fonts.faces.len() {
-            if same_name(fonts.faces[i].family, fam) && fonts.faces[i].face.has(c) { return i.to_u32() }
+/// The number for a family list, weight and style: a face, or a set of faces when characters can come from several.
+/// NONE when no family has a face.
+pub fn Fonts.set(mut fonts: Fonts, families: Vec<str>, weight: f64, italic: bool) -> u32 {
+    if fonts.last_set < fonts.sets.len() && set_is(fonts.sets[fonts.last_set], families, weight, italic) { return fonts.sets[fonts.last_set].number }
+    for i in 0..fonts.sets.len() {
+        if set_is(fonts.sets[i], families, weight, italic) {
+            fonts.last_set = i
+            return fonts.sets[i].number
         }
     }
-    NONE
+    let faces: Vec<u32> = []
+    let ask: Vec<str> = families.clone()
+    ask.push("serif")
+    ask.push(LAST_FAMILY.clone())
+    for i in 0..ask.len() {
+        // a page without any face of its families is told so
+        if i == families.len() && faces.is_empty() { break }
+        let best = fonts.find([ask[i].clone()], weight, italic)
+        if best == NONE { continue }
+        let b = best.to_u64()
+        let (lo, hi, it) = (fonts.faces[b].face.weight_min, fonts.faces[b].face.weight_max, fonts.faces[b].face.italic)
+        // the files that share the weights, the last one first
+        let k = fonts.faces.len()
+        while k > 0 {
+            k -= 1
+            let q = fonts.faces[k]
+            if !faces.contains(k.to_u32()) && same_name(q.family, ask[i]) && q.face.weight_min == lo && q.face.weight_max == hi && q.face.italic == it { faces.push(k.to_u32()) }
+        }
+    }
+    let number: u32 = if faces.is_empty() { NONE } else if faces.len() == 1 { faces[0] } else { SET + fonts.sets.len().to_u32() }
+    fonts.sets.push(FaceSet { families: families.clone(), weight, italic, faces, number })
+    fonts.last_set = fonts.sets.len() - 1
+    number
+}
+priv fn set_is(s: FaceSet, families: Vec<str>, weight: f64, italic: bool) -> bool {
+    s.weight == weight && s.italic == italic && s.families == families
+}
+
+/// The face that gives a set its metrics.
+priv fn Fonts.first(fonts: Fonts, face: u32) -> u32 {
+    if face == NONE || face < SET { return face }
+    fonts.sets[(face - SET).to_u64()].faces[0]
+}
+
+/// The pieces of a text by face. A character that no face has stays with the first one.
+pub fn Fonts.pieces(fonts: Fonts, face: u32, text: view str) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    if text.len() == 0 { return out }
+    if face == NONE || face < SET {
+        out.push(Piece { face, from: 0, to: text.len() })
+        return out
+    }
+    let s = fonts.sets[(face - SET).to_u64()]
+    let at: u64 = 0
+    while at < text.len() {
+        let (c, n) = decode_at(std.bytes.of_str(text), at)
+        let has = s.faces[0]
+        for q in s.faces {
+            if fonts.faces[q.to_u64()].face.has(c) {
+                has = q
+                break
+            }
+        }
+        let l = out.len()
+        if l > 0 && out[l - 1].face == has { out[l - 1].to = at + n } else { out.push(Piece { face: has, from: at, to: at + n }) }
+        at += n
+    }
+    out
+}
+
+/// A face of this family is there.
+pub fn Fonts.has_family(fonts: Fonts, family: str) -> bool {
+    for q in fonts.faces { if same_name(q.family, family) { return true } }
+    false
 }
 
 /// The face has a glyph for c.
@@ -138,10 +219,15 @@ priv fn slot(mut fonts: Fonts, face: u32, size: f64, weight: f64, spacing: f64, 
 /// Width of a text as a span in Chrome, in px with 1/64 px steps.
 pub fn Fonts.width(mut fonts: Fonts, face: u32, text: view str, size: f64, weight: f64, spacing: f64, tabular: bool) -> f64 {
     if text.len() == 0 { return 0.0 }
+    if face != NONE && face >= SET {
+        let sum: f64 = 0.0
+        for q in fonts.pieces(face, text) { sum += fonts.width(q.face, text[q.from..q.to], size, weight, spacing, tabular) }
+        return sum
+    }
     let i = slot(mut fonts, face, size, weight, spacing, tabular)
     if fonts.slots[i].m.get_view(text) is .Some(w) { return w }
     let w = if face != NONE && face.to_u64() < fonts.faces.len() {
-        fonts.faces[face.to_u64()].face.measure_dom_with(text.to_owned(), size, weight, spacing, tabular, mut fonts.buf)
+        fonts.faces[face.to_u64()].face.measure_dom_with(text.to_owned(), size, weight, spacing, tabular, mut fonts.bufs[face.to_u64()])
     } else { 0.0 }
     fonts.slots[i].m.insert(text.to_owned(), w)
     w
@@ -150,6 +236,17 @@ pub fn Fonts.width(mut fonts: Fonts, face: u32, text: view str, size: f64, weigh
 /// Width of `text` shaped in one run with `next` after it: kerning with `next` counts, `next` itself does not.
 pub fn Fonts.width_before(mut fonts: Fonts, face: u32, text: view str, next: view str, size: f64, weight: f64, spacing: f64, tabular: bool) -> f64 {
     if text.len() == 0 { return 0.0 }
+    if face != NONE && face >= SET {
+        let ps = fonts.pieces(face, text)
+        let after = fonts.pieces(face, next)
+        let sum: f64 = 0.0
+        for i in 0..ps.len() {
+            let q = ps[i]
+            let joined = i + 1 == ps.len() && after.len() > 0 && after[0].face == q.face
+            sum += if joined { fonts.width_before(q.face, text[q.from..q.to], next, size, weight, spacing, tabular) } else { fonts.width(q.face, text[q.from..q.to], size, weight, spacing, tabular) }
+        }
+        return sum
+    }
     if face == NONE || face.to_u64() >= fonts.faces.len() { return 0.0 }
     let key = text.to_owned()
     key.push("\u{0}")
@@ -167,7 +264,8 @@ pub fn Fonts.width_before(mut fonts: Fonts, face: u32, text: view str, next: vie
 }
 
 /// Ascent and descent of a face at a size, rounded as Chrome does.
-pub fn Fonts.metrics(fonts: Fonts, face: u32, size: f64, weight: f64) -> (f64, f64) {
+pub fn Fonts.metrics(fonts: Fonts, face0: u32, size: f64, weight: f64) -> (f64, f64) {
+    let face = fonts.first(face0)
     for m in fonts.known_metrics {
         if m.0 == size && m.1 == weight { return (m.2, m.3) }
     }
@@ -177,7 +275,8 @@ pub fn Fonts.metrics(fonts: Fonts, face: u32, size: f64, weight: f64) -> (f64, f
 }
 
 /// Line gap of a face at a size, unrounded px.
-pub fn Fonts.line_gap(fonts: Fonts, face: u32, size: f64) -> f64 {
+pub fn Fonts.line_gap(fonts: Fonts, face0: u32, size: f64) -> f64 {
+    let face = fonts.first(face0)
     if face == NONE || face.to_u64() >= fonts.faces.len() { return 0.0 }
     fonts.faces[face.to_u64()].face.line_gap(size)
 }

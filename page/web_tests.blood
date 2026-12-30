@@ -76,7 +76,7 @@ test "a project opens: compositions mounted and scoped, clips and media timed" {
         std.sys.Fs.make_dir_all("${root}/compositions")?
         std.sys.write_text("${root}/index.html", "<!doctype html><html><head><style>#root{width:640px}</style></head><body>\n<div id=\"root\" data-composition-id=\"main\" data-start=\"0\" data-duration=\"20\" data-width=\"640\" data-height=\"360\" data-fps=\"30\">\n<div id=\"a\" data-composition-id=\"a\" data-composition-src=\"compositions/a.html\" data-start=\"2\" data-duration=\"5\"></div>\n<audio id=\"music\" src=\"assets/m.mp3\" data-start=\"1\" data-duration=\"10\" data-volume=\"0.5\"></audio>\n</div></body></html>")?
         std.sys.write_text("${root}/compositions/a.html", "<template><style>#root{color:red} .t{opacity:0}</style>\n<div id=\"root\" data-composition-id=\"a\" data-width=\"640\" data-height=\"360\" data-duration=\"5\">\n<p class=\"t\" id=\"t\" data-start=\"1\" data-duration=\"2\">hi</p><script>var x = 1</script></div></template>")?
-        let w = open(root)?
+        let w = open(root, ".")?
         assert w.width == 640.0 && w.height == 360.0 && w.fps == 30.0 && w.length == 20.0
         assert w.media.len() == 1
         assert w.media[0].start == 1.0 && w.media[0].duration == 10.0 && w.media[0].volume == 0.5 && w.media[0].src == "assets/m.mp3"
@@ -143,7 +143,7 @@ test "only a composition that keeps to itself can be recorded alone" {
             std.sys.write_text("${root}/compositions/$x.html", "<template><style>#root{position:$place}</style><div id=\"root\" data-composition-id=\"$x\" data-width=\"640\" data-height=\"360\"><p>hi</p></div><script>$script</script></template>")?
         }
         std.sys.write_text("${root}/index.html", "<html><body><div id=\"root\" data-composition-id=\"main\" data-start=\"0\" data-duration=\"20\" data-width=\"640\" data-height=\"360\">$hosts</div></body></html>")?
-        let w = open(root)?
+        let w = open(root, ".")?
         w.vm.host.ensure_layout()
         let s = w.scenes()
         assert s.len() == 3

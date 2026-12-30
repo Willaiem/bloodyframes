@@ -1274,7 +1274,12 @@ pub fn apply_value(mut c: Computed, p: Computed, prop: u16, value: str, x: VCtx,
         let is_max = prop == P_MAX_WIDTH || prop == P_MAX_HEIGHT
         let is_min = prop == P_MIN_WIDTH || prop == P_MIN_HEIGHT
         let sizing = k0 == "min-content" || k0 == "max-content" || k0 == "fit-content" || k0 == "-webkit-fill-available" || k0 == "stretch" || k0 == "-webkit-min-content" || k0 == "-webkit-max-content" || k0 == "-moz-available" || k0 == "-webkit-fit-content" || (t0.k == .Func && lower(tok_text(value, t0)) == "fit-content")
+        let fit: u8 = 0
         let l: Len = if (k0 == "auto" && !is_max) || (k0 == "none" && is_max) {
+            .Auto
+        } else if (k0 == "fit-content" || k0 == "min-content" || k0 == "max-content") && (prop == P_WIDTH || prop == P_HEIGHT) {
+            // for a height all three are auto
+            fit = if k0 == "fit-content" { 1 } else if k0 == "min-content" { 2 } else { 3 }
             .Auto
         } else if sizing {
             note_unsupported(mut un, prop_name(prop), lower(value.trim()))
@@ -1285,7 +1290,10 @@ pub fn apply_value(mut c: Computed, p: Computed, prop: u16, value: str, x: VCtx,
             if v == .Auto || v_len_negative(v) { return false }
             v
         }
-        if prop == P_WIDTH { c.w = l } else if prop == P_HEIGHT { c.h = l } else if prop == P_MIN_WIDTH { c.min_w = l } else if prop == P_MIN_HEIGHT { c.min_h = l } else if prop == P_MAX_WIDTH { c.max_w = l } else { c.max_h = l }
+        if prop == P_WIDTH {
+            c.w = l
+            c.w_fit = fit
+        } else if prop == P_HEIGHT { c.h = l } else if prop == P_MIN_WIDTH { c.min_w = l } else if prop == P_MIN_HEIGHT { c.min_h = l } else if prop == P_MAX_WIDTH { c.max_w = l } else { c.max_h = l }
         return true
     }
     if prop >= P_TOP && prop <= P_MARGIN_TOP + 3 {
@@ -1782,7 +1790,7 @@ priv fn v_display(mut c: Computed, words: Vec<str>, mut un: Vec<Attr>) -> bool {
         let plain = w == "none" || w == "contents" || w == "block" || w == "inline" || w == "inline-block" || w == "flex" || w == "inline-flex" || w == "-webkit-flex" || w == "-webkit-inline-flex"
         if !plain {
             c.display_text = w.clone()
-            if w != "table-column" && w != "table-column-group" { note_unsupported(mut un, "display", w) }
+            if w != "table-column" && w != "table-column-group" && w != "list-item" { note_unsupported(mut un, "display", w) }
         }
         return true
     }
@@ -1797,7 +1805,7 @@ priv fn v_display(mut c: Computed, words: Vec<str>, mut un: Vec<Attr>) -> bool {
     if inside.is_empty() { inside = "flow" }
     c.display_text = ""
     if list {
-        note_unsupported(mut un, "display", "list-item")
+        // layout tells about it when an element ends up as one
         c.display = .Block
         c.display_text = "list-item"
         return true

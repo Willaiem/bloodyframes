@@ -439,29 +439,34 @@ priv fn Painter.text(mut k: Painter, mut p: Page, el: u32, t: u32, m: Mat, mut o
     let e = el.to_u64()
     let s = p.doc.style[e]
     if !s.visible || s.size <= 0.0 { return }
-    let face = p.fonts.find(s.family, s.weight, s.italic)
+    let face = p.fonts.set(s.family, s.weight, s.italic)
     if face == NONE {
         p.tables.note("text without a font file: ${s.family.get_cloned(0) ?? ""}")
         face = 0
     }
-    let weight = s.weight + 1024.0 * face.to_f64()
     for q in k.from[t.to_u64()].to_u64()..k.to[t.to_u64()].to_u64() {
         let r = p.doc.runs[q]
         if r.node != t || r.text.is_empty() { continue }
-        let id = p.tables.string(r.text).to_f32()
-        let j = s.text_shadow.len()
-        while j > 0 {
-            j -= 1
-            let h = s.text_shadow[j]
-            pt_text(mut o, id, r, s, weight, m.translate(h.x, h.y), h.color, h.blur / 2.0)
+        let x = r.x
+        for c in p.fonts.pieces(face, r.text) {
+            let part = r.text[c.from..c.to].clone()
+            let weight = s.weight + 1024.0 * c.face.to_f64()
+            let id = p.tables.string(part).to_f32()
+            let j = s.text_shadow.len()
+            while j > 0 {
+                j -= 1
+                let h = s.text_shadow[j]
+                pt_text(mut o, id, x, r.baseline, s, weight, m.translate(h.x, h.y), h.color, h.blur / 2.0)
+            }
+            pt_text(mut o, id, x, r.baseline, s, weight, m, s.color, 0.0)
+            if c.to < r.text.len() { x += p.fonts.width(c.face, part, s.size, s.weight, s.spacing, s.tabular) }
         }
-        pt_text(mut o, id, r, s, weight, m, s.color, 0.0)
     }
 }
-priv fn pt_text(mut o: Vec<f32>, id: f32, r: Run, s: Computed, weight: f64, m: Mat, c: Rgba, blur: f64) {
+priv fn pt_text(mut o: Vec<f32>, id: f32, x: f64, baseline: f64, s: Computed, weight: f64, m: Mat, c: Rgba, blur: f64) {
     o.push(3.0)
     o.push(id)
-    for v in [r.x, pt_round(r.baseline), 0.0, s.size, weight, s.spacing, if s.tabular { 1.0 } else { 0.0 }] { o.push(v.to_f32()) }
+    for v in [x, pt_round(baseline), 0.0, s.size, weight, s.spacing, if s.tabular { 1.0 } else { 0.0 }] { o.push(v.to_f32()) }
     pt_mat(mut o, m)
     pt_color(mut o, c)
     o.push(0.0)

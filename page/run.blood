@@ -57,7 +57,8 @@ pub struct World {
 // ---------------------------------------------------------------- opening
 
 /// Opens the project in `folder` and runs it until it is ready to seek.
-pub fn open(folder: str) -> World needs { std.sys.Fs, std.sys.Process } fails { OpenError } {
+/// `home` is the folder of this program, for its fonts.
+pub fn open(folder: str, home: str) -> World needs { std.sys.Fs, std.sys.Process } fails { OpenError } {
     let dir = folder.replace("\\", "/")
     while dir.ends_with("/") { dir = dir[0..dir.len() - 1].clone() }
     let text = std.sys.Fs.read_text("${dir}/index.html") catch { _ => { fail OpenError { what: "cannot read ${dir}/index.html" } } }
@@ -80,6 +81,7 @@ pub fn open(folder: str) -> World needs { std.sys.Fs, std.sys.Process } fails { 
     let p = Page.new(d, dir)
     for n in notes { p.tables.note(n) }
     run_load_fonts(mut p)
+    load_stand_ins(mut p, home)
     run_load_pictures(mut p)
     let vm = js.Vm.create(p)
     let w = World { vm, length, width, height, fps }
@@ -885,7 +887,7 @@ priv fn World.show_videos(mut w: World, t: f64) {
         if m.duration >= 0.0 && t >= m.start + m.duration - 1e-9 { continue }
         let name: Option<str> = .None
         if w.vm.host.videos.get_view(m.src) is .Some(v) {
-            if v.picture(t - m.start, m.media_start, m.rate, m.loops, w.fps) is .Some(k) { name = .Some(video_picture(v.id, k)) }
+            if v.picture(t - m.start, m.media_start, m.rate, m.loops) is .Some(k) { name = .Some(video_picture(v.id, k)) }
         }
         if name is .Some(x) { w.vm.host.video_now.insert(m.node, x) }
     }

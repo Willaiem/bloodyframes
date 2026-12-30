@@ -49,8 +49,9 @@ impl Scene {
             hashed.push(t.paths.iter().map(|v| { let mut q = Hash::new(); q.floats(v); q.end() }).collect::<Vec<_>>());
             tapes.push(Tape { file, strings: number(&mut strings, &mut known[0], t.strings), images: number(&mut images, &mut known[1], t.images), fonts: number(&mut fonts, &mut known[2], t.fonts), paths: t.paths.iter().map(|v| path(v)).collect() });
         }
-        // pictures of videos are in the recording
-        let files: Vec<String> = images.iter().map(|p| if let Some(v) = p.strip_prefix('@') { format!("{dir}/{v}") } else { format!("{project}/{p}") }).collect(); let font_files: Vec<String> = fonts.iter().map(|p| format!("{project}/{p}")).collect();
+        // pictures of videos and fonts of this program are in the recording
+        let place = |p: &String| if let Some(v) = p.strip_prefix('@') { format!("{dir}/{v}") } else { format!("{project}/{p}") };
+        let files: Vec<String> = images.iter().map(place).collect(); let font_files: Vec<String> = fonts.iter().map(place).collect();
         // A frame with the same commands as the one before it is drawn and encoded once. engine/repeat.blood puts the repeats back.
         let mut times = scene.index;
         if let Some(file) = repeats {
@@ -143,6 +144,9 @@ impl Local {
             let (w, mut runs) = (p.max_intrinsic_width(), Vec::new());
             p.visit(|_, info| if let Some(v) = info {
                 let mut f: Font = v.font().clone(); f.set_subpixel(true).set_hinting(sk::FontHinting::None).set_edging(sk::font::Edging::AntiAlias);
+                // Chrome thickens the letters of a font that has no bold
+                let t = f.typeface(); let fixed = t.variation_design_parameters().map_or(true, |v| v.is_empty());
+                if weight % 1024 >= 600 && fixed && *t.font_style().weight() < 600 { f.set_embolden(true); }
                 if let Some(blob) = blob(v.glyphs(), v.positions(), &f) { runs.push((blob, Point::new(v.origin().x, 0.0))); }
             });
             self.text.insert(key, (runs, w));

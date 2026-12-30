@@ -82,6 +82,8 @@ pub struct Computed {
     pub outline_style: LineStyle = .None
     /// row-gap and column-gap are `normal` (0 in flex layout)
     pub gap_row_normal: bool = true, pub gap_col_normal: bool = true
+    /// width: 0 a length or auto, 1 fit-content, 2 min-content, 3 max-content (`w` is .Auto then)
+    pub w_fit: u8 = 0
     /// The CSS text of display when `display` cannot say it (grid, table, list-item...), else "".
     pub display_text: str = ""
 }

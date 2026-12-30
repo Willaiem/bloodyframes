@@ -201,9 +201,9 @@ pub fn Face.descent(f: Face, size: f64) -> f64 {
     std.f64.floor(metric_descent(f) * size / f.units + 0.5)
 }
 
-/// hhea line gap in pixels, unrounded (0 for Overpass).
+/// Line gap in pixels, unrounded (0 for Overpass): what the hhea line is taller than ascent and descent.
 pub fn Face.line_gap(f: Face, size: f64) -> f64 {
-    let g = if f.use_typo { f.typo_gap } else { f.hhea_gap }
+    let g = if f.use_typo { f.typo_gap } else { std.f64.max(0.0, f.hhea_ascent - f.hhea_descent + f.hhea_gap - metric_ascent(f) - metric_descent(f)) }
     g * size / f.units
 }
 
@@ -230,16 +230,17 @@ pub fn Face.outline(f: Face, glyph: u32, weight: f64) -> Vec<f32> {
     glyph_outline(f, glyph, weight)
 }
 
+/// As DirectWrite, and so Chrome on Windows: the win fields, unless the font asks for the typo ones.
 priv fn metric_ascent(f: Face) -> f64 {
     if f.use_typo { return f.typo_ascent }
-    if f.hhea_ascent != 0.0 || f.hhea_descent != 0.0 { return f.hhea_ascent }
-    f.win_ascent
+    if f.win_ascent + f.win_descent > 0.0 { return f.win_ascent }
+    f.hhea_ascent
 }
 
 priv fn metric_descent(f: Face) -> f64 {
     if f.use_typo { return -f.typo_descent }
-    if f.hhea_ascent != 0.0 || f.hhea_descent != 0.0 { return -f.hhea_descent }
-    f.win_descent
+    if f.win_ascent + f.win_descent > 0.0 { return f.win_descent }
+    -f.hhea_descent
 }
 
 /// Width of a shaped run: the advances summed in 16.16, then converted once.

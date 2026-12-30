@@ -663,6 +663,17 @@ priv fn lay_inline(mut l: Lay, mut d: Doc, mut f: Fonts, owner: u32, sn: u32, k0
             if it.kind == IT_OPEN {
                 ma = std.num.max(ma, bm[j].0 - off[j])
                 md = std.num.max(md, bm[j].1 + off[j])
+            } else if it.kind == IT_TEXT && it.face != NONE && it.face >= SET && d.style[it.sn.to_u64()].line == .Normal {
+                // with line-height: normal the other faces of the text make the line taller
+                let ts = d.style[it.sn.to_u64()]
+                let po = if it.par < 0 { 0 } else { off[it.par.to_u64()] }
+                let text: view str = p.t[it.s..it.e]
+                for q in f.pieces(it.face, text) {
+                    let m = f.metrics(q.face, ts.size, ts.weight)
+                    let (a, dd) = with_leading(Met { a: lu(m.0), d: lu(m.1), lh: lu(m.0) + lu(m.1) + lu(std.f64.round(f.line_gap(q.face, ts.size))) })
+                    ma = std.num.max(ma, a - po)
+                    md = std.num.max(md, dd + po)
+                }
             } else if it.kind == IT_ATOM {
                 let ai = it.node.to_u64()
                 let mh = l.h[ai] + l.mt[ai] + l.mb[ai]

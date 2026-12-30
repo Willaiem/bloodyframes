@@ -7,7 +7,7 @@
 # It stops when the page uses something the engine does not support. ANYWAY=1 renders without it.
 set -eo pipefail; HERE="$(cd "$(dirname "$0")" && pwd -W)"; FILM="$(cd "$1" && pwd -W)"; t=$(date +%s)
 mkdir -p "$(dirname "$2")"; OUT="$(cd "$(dirname "$2")" && pwd -W)/$(basename "$2")"; W="$HERE/out/$(basename "$FILM")-$$"; L="${OUT%.mp4}.log"
-. "$HERE/env.sh"; PLAYER="$(cygpath -u "$CARGO_TARGET_DIR")/release/bloodyframes-player.exe"
+export BLOODYFRAMES_HOME="$HERE"; . "$HERE/env.sh"; PLAYER="$(cygpath -u "$CARGO_TARGET_DIR")/release/bloodyframes-player.exe"
 for f in "$PLAYER" "$HERE/out/record.exe" "$HERE/out/repeat.exe" "$HERE/out/parts.exe"; do [ -f "$f" ] || { echo "missing $f, run: bash setup.sh"; exit 1; }; done
 [ -n "$SOUND" ] || [ -n "$3" ] || [ ! -f "$FILM/renders/dzwiek.m4a" ] || SOUND="$FILM/renders/dzwiek.m4a"
 CACHE="$HERE/out/cache"; mkdir -p "$W/new" "$W/empty" "$CACHE"; [ -n "$KEEP" ] || trap 'rm -rf "$W" ${LOCK:+"$LOCK"}' EXIT; : > "$L"

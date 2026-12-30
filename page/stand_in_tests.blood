@@ -1,0 +1,30 @@
+namespace page
+
+test "stand-in fonts: each character in the face that Chrome takes, with its width" {
+    provide { std.sys.Host } {
+        let root = "out/test-stand-in"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text("${root}/index.html", "<!doctype html><html><head><style>*{margin:0;padding:0}ul{list-style:none;display:flex}li{display:flex}</style></head><body><div id=\"r\" data-composition-id=\"r\" data-width=\"1920\" data-height=\"1080\" data-duration=\"1\"><p id=\"a\" style=\"font-family:'Segoe UI',Arial,sans-serif\">a</p><p style=\"font-family:Georgia,serif\">a</p><ul><li>x</li></ul></div></body></html>")?
+        let w = open(root, ".")?
+        assert w.vm.host.tables.noted.len() == 0
+        let f = w.vm.host.fonts.clone()
+        let segoe: Vec<str> = ["Segoe UI", "Arial", "sans-serif"]
+        let text = "„Nie chcę się wtrącać, ale\u{2026}”"
+        // measured in Chrome at 100 px
+        let s6 = f.set(segoe, 600.0, false)
+        assert f.pieces(s6, text).len() == 3
+        assert std.f64.abs(f.width(s6, text, 100.0, 600.0, 0.0, false) - 1283.9) < 0.1
+        let s7 = f.set(segoe, 700.0, false)
+        assert std.f64.abs(f.width(s7, text, 100.0, 700.0, 0.0, false) - 1252.9) < 0.1
+        assert std.f64.abs(f.width(s7, "\u{2713}", 100.0, 700.0, 0.0, false) - 74.9) < 0.1
+        assert std.f64.abs(f.width(s7, "\u{2082}", 100.0, 700.0, 0.0, false) - 30.0) < 0.1
+        assert std.f64.abs(f.width(s7, "\u{2192}", 100.0, 700.0, 0.0, false) - 95.4) < 0.1
+        let g7 = f.set(["Georgia", "serif"], 700.0, false)
+        assert std.f64.abs(f.width(g7, "Ładnie AVa była", 100.0, 700.0, 0.0, false) - 669.5) < 0.1
+        let g8 = f.set(["Georgia", "serif"], 800.0, false)
+        assert std.f64.abs(f.width(g8, "Ładnie AVa była", 100.0, 800.0, 0.0, false) - 678.9) < 0.1
+        assert f.metrics(s7, 100.0, 700.0) == (95.0, 25.0)
+        assert f.metrics(g7, 40.0, 700.0) == (40.0, 12.0)
+        std.sys.Fs.remove_tree(root)?
+    }
+}

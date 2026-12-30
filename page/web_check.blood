@@ -29,7 +29,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, page.OpenError } {
         let last: f64 = if a.len() > 3 { std.num.parse_f64(a[3]) ?? 100.0 } else { 100.0 }
         std.sys.Fs.make_dir_all(out)?
         let t0 = std.sys.Clock.now()
-        let w = page.open(film)?
+        let w = page.open(film, ".")?
         let t1 = std.sys.Clock.now()
         std.sys.Stdio.eprintln("open: ${(t1 - t0) / 1000000} ms, ${w.vm.host.doc.nodes.len()} nodes, length ${w.length} s")
         let frames = std.bytes.Bytes.new()

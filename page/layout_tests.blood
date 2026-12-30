@@ -438,3 +438,29 @@ test "flex: a text item laid out twice keeps one set of lines" {
     layout(mut d, mut f, 800.0, 600.0)
     assert d.runs.len() == 1
 }
+
+test "width: fit-content is as wide as the content, centred by auto margins" {
+    let (d, body) = t_doc()
+    let a = t_el(mut d, body)
+    let ca = t_el(mut d, a)
+    let b = t_el(mut d, body)
+    let cb = t_el(mut d, b)
+    t_styles(mut d)
+    // between left: 0 and right: 0, where auto would fill
+    d.style[a.to_u64()].position = .Absolute
+    d.style[a.to_u64()].left = t_px(0.0)
+    d.style[a.to_u64()].right = t_px(0.0)
+    d.style[a.to_u64()].w_fit = 1
+    d.style[a.to_u64()].ml = .Auto
+    d.style[a.to_u64()].mr = .Auto
+    d.style[ca.to_u64()].w = t_px(200.0)
+    d.style[ca.to_u64()].h = t_px(10.0)
+    d.style[b.to_u64()].w_fit = 1
+    d.style[b.to_u64()].ml = .Auto
+    d.style[b.to_u64()].mr = .Auto
+    d.style[cb.to_u64()].w = t_px(300.0)
+    d.style[cb.to_u64()].h = t_px(10.0)
+    t_run(mut d)
+    assert t_at(d, a) == (300.0, 0.0, 200.0, 10.0)
+    assert t_at(d, b) == (250.0, 0.0, 300.0, 10.0)
+}

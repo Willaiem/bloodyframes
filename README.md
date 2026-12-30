@@ -31,13 +31,15 @@ Running it again skips what is already there. If LLVM is in another place, set `
 
 A project is a folder with `index.html`, `compositions/` and `assets/`. The road films in 60 fps with a canvas map and GSAP are the best tested. A `<video>` clip can have an offset (`data-media-start`), a speed (`data-playback-rate`) and `loop`. The Czech film was compared with Chrome from start to end, the Austrian and the Polish one in 12 frames each from their first 95 seconds.
 
+HyperFrames renders system fonts as web fonts that look like them, and `fonts/` has the same files: Roboto for Segoe UI, Inter for Arial, Helvetica, Verdana and similar, EB Garamond for Georgia, Times New Roman and similar (`page/stand_in.blood` has the list). They are the subsets with Latin and Polish letters. A character that they lack comes from Arial, Times New Roman or Segoe UI Symbol in `C:/Windows/Fonts`. The fonts are under the SIL Open Font License, see `fonts/OFL.txt`.
+
 When a page uses something that the engine cannot draw, `render.sh` names it and stops. `ANYWAY=1` renders the film without it. Missing now:
 
 - `background: url()`, `background-clip: text`, `mask-image`, colour hints in gradients, inset shadows, borders other than solid
 - `<svg>` and `<iframe>`
 - `<video>` with transparency or HDR, without `data-start`, or with a `src` that a script sets
-- fonts of the system: text needs a font file in the project
-- list markers, `width: fit-content`, `text-wrap: pretty`
+- system fonts other than those below: text needs a font file in the project
+- list items with `display: list-item`, `text-wrap: pretty`
 - in JavaScript: BigInt, Proxy, modules, `eval`, Intl
 
 The player draws only 1920x1080, and `render.sh` stops at any other size. The frame rate comes from the project.

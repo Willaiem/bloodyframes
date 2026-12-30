@@ -1,0 +1,111 @@
+namespace page
+
+// Fonts for families without @font-face. HyperFrames renders a system font as a web font that looks like it, and these
+// are the same files (folder fonts/). What they lack comes from the Windows fonts that Chrome takes.
+
+priv struct StandIn { file: str, family: str, lo: f64, hi: f64, italic: bool }
+
+/// The family of fonts/ that replaces a font family, or "".
+priv fn stand_in_for(family: str) -> str {
+    match lower(family) {
+        "segoe ui" => "roboto"
+        "roboto" => "roboto"
+        "georgia" => "eb-garamond"
+        "garamond" => "eb-garamond"
+        "eb garamond" => "eb-garamond"
+        "times" => "eb-garamond"
+        "times new roman" => "eb-garamond"
+        "cambria" => "eb-garamond"
+        "palatino" => "eb-garamond"
+        "palatino linotype" => "eb-garamond"
+        "book antiqua" => "eb-garamond"
+        "inter" => "inter"
+        "arial" => "inter"
+        "helvetica" => "inter"
+        "helvetica neue" => "inter"
+        "verdana" => "inter"
+        "tahoma" => "inter"
+        "trebuchet ms" => "inter"
+        "calibri" => "inter"
+        "noto sans" => "inter"
+        _ => ""
+    }
+}
+
+/// The files for a family. Of files with the same weights the later one wins for a character that both have.
+priv fn stand_in_files(family: str) -> Vec<StandIn> {
+    let out: Vec<StandIn> = []
+    let win = "C:/Windows/Fonts"
+    if family == "sans-serif" {
+        out.push(StandIn { file: "${win}/arial.ttf", family: family.clone(), lo: 400.0, hi: 400.0, italic: false })
+        out.push(StandIn { file: "${win}/arialbd.ttf", family: family.clone(), lo: 700.0, hi: 700.0, italic: false })
+        out.push(StandIn { file: "${win}/ariblk.ttf", family: family.clone(), lo: 900.0, hi: 900.0, italic: false })
+        return out
+    }
+    if family == "serif" {
+        out.push(StandIn { file: "${win}/times.ttf", family: family.clone(), lo: 400.0, hi: 400.0, italic: false })
+        out.push(StandIn { file: "${win}/timesbd.ttf", family: family.clone(), lo: 700.0, hi: 700.0, italic: false })
+        return out
+    }
+    if family == LAST_FAMILY {
+        out.push(StandIn { file: "${win}/seguisym.ttf", family: family.clone(), lo: 400.0, hi: 400.0, italic: false })
+        return out
+    }
+    let base = stand_in_for(family)
+    if base.is_empty() { return out }
+    let garamond = base == "eb-garamond"
+    out.push(StandIn { file: "fonts/${base}-italic.ttf", family: family.clone(), lo: 400.0, hi: 700.0, italic: true })
+    let weights: Vec<f64> = if garamond { [400.0, 700.0] } else { [400.0, 700.0, 900.0] }
+    for w in weights { out.push(StandIn { file: "fonts/${base}.ttf", family: family.clone(), lo: w, hi: w, italic: false }) }
+    out.push(StandIn { file: "fonts/${base}.ttf", family: family.clone(), lo: if garamond { 400.0 } else { 100.0 }, hi: if garamond { 800.0 } else { 900.0 }, italic: false })
+    for w in weights { out.push(StandIn { file: "fonts/${base}-latin-${w.to_u64()}.ttf", family: family.clone(), lo: w, hi: w, italic: false }) }
+    out
+}
+
+/// `home` is the folder of this program, with fonts/ in it.
+/// Loads stand-ins for the families that the page's elements use and that have no @font-face.
+priv fn load_stand_ins(mut p: Page, home: str) needs { std.sys.Fs } {
+    let want: Vec<str> = []
+    for s in p.doc.style {
+        for f in s.family {
+            let k = lower(f)
+            if !want.contains(k) { want.push(k) }
+        }
+    }
+    let missing: Vec<str> = []
+    for k in want { if !stand_in_for(k).is_empty() && !p.fonts.has_family(k) { missing.push(k.clone()) } }
+    if missing.is_empty() { return }
+    for k in ["sans-serif", "serif", LAST_FAMILY] { if !p.fonts.has_family(k) { missing.push(k.clone()) } }
+    let known: Map<str, font.Face> = Map.new()
+    for k in missing {
+        for q in stand_in_files(k) {
+            let path = if q.file.contains(":") { q.file.clone() } else { "${home}/${q.file}" }
+            if !known.contains(path) {
+                let bytes = std.sys.Fs.read(path) catch { _ => {
+                    p.tables.note("a font file that is missing: ${path}")
+                    continue
+                } }
+                let face = font.load(bytes) catch { font.Error { what } => {
+                    p.tables.note("a font that cannot be read: ${path} (${what})")
+                    continue
+                } }
+                known.insert(path.clone(), face)
+            }
+            if known.get_cloned(path) is .Some(face) {
+                face.weight_min = q.lo
+                face.weight_max = q.hi
+                face.italic = q.italic
+                let name = path[path_name(path)..path.len()].clone()
+                p.fonts.add_file(q.family, face, "@fonts/${name}")
+                p.fonts.faces[p.fonts.faces.len() - 1].from = path.clone()
+            }
+        }
+    }
+}
+
+/// Where the file name starts in a path.
+priv fn path_name(path: str) -> u64 {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '/' { i -= 1 }
+    i
+}

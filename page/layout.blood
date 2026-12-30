@@ -143,7 +143,7 @@ priv fn clamp_lu(v: i64, lo: i64, hi: i64) -> i64 {
 /// d.runs. `w` and `h` are the viewport.
 pub fn layout(mut d: Doc, mut fonts: Fonts, w: f64, h: f64) {
     let l = new_lay(d, w, h)
-    prepare(mut l, mut d, fonts)
+    prepare(mut l, mut d, mut fonts)
     let html = d.first_element(d.root)
     if html != NONE && l.dsp[html.to_u64()] != .None {
         let c = Cons { cbw: l.vw, cbh: l.vh, bfc: true }
@@ -172,7 +172,7 @@ pub fn layout_part(mut d: Doc, mut fonts: Fonts, node: u32) {
         return
     }
     let l = new_lay(d, d.view_w, d.view_h)
-    prepare(mut l, mut d, fonts)
+    prepare(mut l, mut d, mut fonts)
     let a = d.area[node.to_u64()]
     let ni = node.to_u64()
     let c = Cons { cbw: lu_round(a.w), cbh: UNSET, fixed_w: lu_round(a.w), fixed_h: lu_round(a.h), bfc: true, stretch_h: true }
@@ -231,7 +231,7 @@ priv fn new_lay(d: Doc, w: f64, h: f64) -> Lay {
 
 /// Finds the display of every node after blockification, the children that have boxes (display: contents
 /// opened), the containing blocks for positioned children, and the face of every element.
-priv fn prepare(mut l: Lay, mut d: Doc, fonts: Fonts) {
+priv fn prepare(mut l: Lay, mut d: Doc, mut fonts: Fonts) {
     let stack: Vec<u32> = []
     let root = d.root
     let ord: u32 = 0
@@ -277,7 +277,7 @@ priv fn prepare(mut l: Lay, mut d: Doc, fonts: Fonts) {
             let makes = s.position != .Static || s.transform != "none"
             l.acb[ni] = if makes && dd != .Contents { n } else { pa }
             l.fcb[ni] = if s.transform != "none" && dd != .Contents { n } else { pf }
-            l.face[ni] = face_of(fonts, s)
+            l.face[ni] = face_of(mut fonts, s)
             if s.wrap == .Pretty { unsupported(mut d, "text-wrap", "pretty") }
         } else {
             continue
@@ -331,8 +331,8 @@ priv fn blockify(d: Display) -> Display {
     }
 }
 
-priv fn face_of(fonts: Fonts, s: Computed) -> u32 {
-    let f = fonts.find(s.family, s.weight, s.italic)
+priv fn face_of(mut fonts: Fonts, s: Computed) -> u32 {
+    let f = fonts.set(s.family, s.weight, s.italic)
     if f == NONE && fonts.faces.len() > 0 { 0 } else { f }
 }
 
@@ -406,6 +406,10 @@ priv fn height_prop(s: Computed, v: Len, cbh: i64, e: Edges) -> i64 {
     let r = len_of(v, cbh)
     if r == UNSET { return UNSET }
     if s.border_box { std.num.max(r, eh(e)) } else { std.num.max(r, 0) + eh(e) }
+}
+/// The width of a box as wide as its content, by its narrowest and widest layout.
+priv fn fit_width(s: Computed, narrow: i64, wide: i64, avail: i64) -> i64 {
+    if s.w_fit == 2 { narrow } else if s.w_fit == 3 { wide } else { std.num.min(std.num.max(narrow, avail), wide) }
 }
 /// min and max of width as border box sizes: (min, max), max UNSET for none.
 priv fn wlimits(s: Computed, cbw: i64, e: Edges) -> (i64, i64) {
@@ -504,10 +508,10 @@ priv fn lay_box(mut l: Lay, mut d: Doc, mut f: Fonts, n: u32, c: Cons) {
     let (wlo, whi) = wlimits(s, c.cbw, e)
     let w = if c.fixed_w != UNSET { c.fixed_w } else {
         let sw = width_prop(s, s.w, c.cbw, e)
-        let raw = if sw != UNSET { sw } else if c.shrink {
+        let raw = if sw != UNSET { sw } else if c.shrink || s.w_fit != 0 {
             let (imn, imx) = intrinsic(mut l, mut d, mut f, n)
             let avail = cbw0 - l.ml[ni] - l.mr[ni]
-            std.num.min(std.num.max(imn, avail), imx)
+            fit_width(s, imn, imx, avail)
         } else { cbw0 - l.ml[ni] - l.mr[ni] }
         clamp_lu(raw, wlo, whi)
     }
@@ -770,12 +774,12 @@ priv fn lay_oof(mut l: Lay, mut d: Doc, mut f: Fonts, n: u32, cb: u32) {
         w = rs.0
     } else if sw != UNSET {
         w = clamp_lu(sw, wlo, whi)
-    } else if left != UNSET && right != UNSET {
+    } else if left != UNSET && right != UNSET && s.w_fit == 0 {
         w = clamp_lu(cbw - left - right - ml - mr, wlo, whi)
     } else {
         let (imn, imx) = intrinsic(mut l, mut d, mut f, n)
         let avail = cbw - (if left == UNSET { 0 } else { left }) - (if right == UNSET { 0 } else { right }) - ml - mr
-        w = clamp_lu(std.num.min(std.num.max(imn, avail), imx), wlo, whi)
+        w = clamp_lu(fit_width(s, imn, imx, avail), wlo, whi)
     }
     w = std.num.max(w, ew(e))
     // horizontal place

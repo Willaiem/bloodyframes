@@ -112,13 +112,14 @@ pub fn video_probe(mut v: VideoFile, text: str) {
     v.filter = f
 }
 
-/// The picture shown `local` seconds after the start of a clip, as HyperFrames chooses it: the film's frames count from the
-/// start of the clip, and each shows the last picture that began by then. The last picture stays. None before the first.
-pub fn VideoFile.picture(v: VideoFile, local: f64, from: f64, rate: f64, loops: bool, fps: f64) -> Option<u64> {
+/// The picture shown `local` seconds after the start of a clip: the last one that began by then, as in Chrome. The last picture
+/// stays. None before the first. (HyperFrames' own renderer counts whole film frames from the start of the clip, so there a clip
+/// that starts between two frames can be one picture behind.)
+pub fn VideoFile.picture(v: VideoFile, local: f64, from: f64, rate: f64, loops: bool) -> Option<u64> {
     let s = std.f64.max(0.0, local) * rate
     let round = v.length - from
     if loops && round > 0.0 && s >= round { s = s % round }
-    let t = from + std.f64.floor((s + 1e-5) * fps) / fps + 1e-5
+    let t = from + s + 1e-5
     // the first picture that begins later
     let a: u64 = 0
     let b = v.at.len()
