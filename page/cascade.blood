@@ -813,8 +813,10 @@ pub fn k_copy_prop(mut c: Computed, p: Computed, prop: u16) {
     else if prop == P_BACKGROUND_COLOR { c.back_color = p.back_color }
     else if prop == P_BACKGROUND_IMAGE {
         c.back = p.back.clone()
-        c.back_corner = p.back_corner
     }
+    else if prop == P_BACKGROUND_SIZE { c.back_size = p.back_size.clone() }
+    else if prop == P_BACKGROUND_POSITION { c.back_pos = p.back_pos.clone() }
+    else if prop == P_BACKGROUND_REPEAT { c.back_repeat = p.back_repeat.clone() }
     else if prop == P_BOX_SHADOW { c.box_shadow = p.box_shadow.clone() }
     else if prop == P_OVERFLOW_X { c.overflow_x = p.overflow_x }
     else if prop == P_OVERFLOW_Y { c.overflow_y = p.overflow_y }

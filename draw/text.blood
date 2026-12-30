@@ -259,7 +259,7 @@ priv fn Worker.fill_glyph(mut w: Worker, key: u64, area: IRect, c: u32) {
             w.raster.cov[k] = g.data[base + k].to_u32()
         }
         clip_row(w.cur, w.masks, y, w.one, w.raster.cov, area.x0, mut w.fruns, mut w.fcov)
-        blit_solid(mut w.stack[top], y, w.fruns, w.fcov, c)
+        blit(mut w.stack[top], mut w.grad, y, w.fruns, w.fcov, c)
     }
 }
 

@@ -329,11 +329,7 @@ priv fn Painter.own_box(k: Painter, mut p: Page, n: u32, m: Mat, mut o: Vec<f32>
             o.push(6.0)
         }
         if s.back_color.a > 0.0 { pt_fill(mut o, m, s.back_color, 0.0, a.x, a.y, a.w, a.h, r) }
-        match s.back {
-            .None => {},
-            .Linear { .. } => p.tables.note("background: linear-gradient()"),
-            .Url { .. } => p.tables.note("background: url()"),
-        }
+        if s.back.len() > 0 { gr_layers(mut o, mut p.tables, s, m, a, r) }
         let b = s.border
         let col = s.border_color
         let same = b.t == b.r && b.t == b.b && b.t == b.l && col[0] == col[1] && col[0] == col[2] && col[0] == col[3]

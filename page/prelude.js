@@ -824,9 +824,24 @@
     for (const k of ["getImageData", "putImageData", "createImageData", "createPattern", "isPointInPath", "isPointInStroke", "drawFocusIfNeeded", "scrollPathIntoView", "getContextAttributes"]) {
       if (!(k in p)) hide(p, k, function () { note("canvas " + k); if (k === "getImageData" || k === "createImageData") { const w = arguments[k === "createImageData" ? 0 : 2] | 0, h = arguments[k === "createImageData" ? 1 : 3] | 0; return { width: w, height: h, data: new Uint8ClampedArray(Math.max(0, w * h * 4)), colorSpace: "srgb" }; } if (k === "isPointInPath" || k === "isPointInStroke") return false; if (k === "createPattern") return H.paintObject(2); return undefined; });
     }
-    for (const k of ["createLinearGradient", "createRadialGradient", "createConicGradient"]) {
-      if (!(k in p)) hide(p, k, function () { const g = H.paintObject(1); hide(g, "addColorStop", function () {}); return g; });
+    class CanvasGradient {
+      addColorStop(at, color) {
+        at = +at; if (!Number.isFinite(at)) throw new TypeError("The provided double value is non-finite.");
+        if (at < 0 || at > 1) throw domError("IndexSizeError", "The provided value (" + at + ") is outside the range (0.0, 1.0).");
+        if (!H.gradientStop(this, at, String(color))) throw domError("SyntaxError", "The value provided ('" + color + "') could not be parsed as a color.");
+      }
     }
+    hide(G, "CanvasGradient", CanvasGradient);
+    const gradient = (kind, n, v) => {
+      if (v.length < n) throw new TypeError(n + " arguments required, but only " + v.length + " present.");
+      const g = Array.from(v).slice(0, n).map(Number); if (!g.every(Number.isFinite)) throw new TypeError("The provided double value is non-finite.");
+      if (kind === 1 && (g[2] < 0 || g[5] < 0)) throw domError("IndexSizeError", "The radius provided is negative.");
+      return Object.setPrototypeOf(H.gradient(kind, ...g, 0, 0, 0), CanvasGradient.prototype);
+    };
+    hide(p, "createLinearGradient", function () { return gradient(0, 4, arguments); });
+    hide(p, "createRadialGradient", function () { return gradient(1, 6, arguments); });
+    hide(p, "createConicGradient", function () { return gradient(2, 3, arguments); });
+
   }
   if (!G.Path2D) note("Path2D");
 

@@ -45,7 +45,7 @@ priv fn mark(v: [f32], w: page.World) -> u64 {
     let i: u64 = 0
     while i < v.len() && v[i] != 0.0 {
         let op = v[i].to_u64()
-        let head: u64 = if op == 1 { 13 } else if op == 2 { 16 + v[i + 4].to_u64() } else if op == 7 { 9 } else if op == 8 { 2 } else { 1 }
+        let head: u64 = if op == 1 { 13 } else if op == 2 { 16 + v[i + 4].to_u64() } else if op == 7 { 9 } else if op == 8 { 2 } else if op == 9 { 17 + 5 * v[i + 16].to_u64() } else { 1 }
         for k in i..i + head { b.push_u32_le(v[k].to_bits()) }
         i += head
         if op == 1 || op == 2 || op == 7 {

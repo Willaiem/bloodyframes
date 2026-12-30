@@ -65,7 +65,10 @@ pub const P_OBJECT_FIT: u16 = 75
 pub const P_TRANSFORM: u16 = 76
 pub const P_TRANSFORM_ORIGIN: u16 = 77
 pub const P_CLIP_PATH: u16 = 78
-pub const P_COUNT: u16 = 79
+pub const P_BACKGROUND_SIZE: u16 = 79
+pub const P_BACKGROUND_POSITION: u16 = 80
+pub const P_BACKGROUND_REPEAT: u16 = 81
+pub const P_COUNT: u16 = 82
 // Shorthands
 pub const P_MARGIN: u16 = 100
 pub const P_PADDING: u16 = 101
@@ -181,6 +184,10 @@ pub fn prop_id(name: str) -> u16 {
         "outline-offset" => P_OUTLINE_OFFSET
         "background-color" => P_BACKGROUND_COLOR
         "background-image" => P_BACKGROUND_IMAGE
+        "background-size" => P_BACKGROUND_SIZE
+        "-webkit-background-size" => P_BACKGROUND_SIZE
+        "background-position" => P_BACKGROUND_POSITION
+        "background-repeat" => P_BACKGROUND_REPEAT
         "box-shadow" => P_BOX_SHADOW
         "-webkit-box-shadow" => P_BOX_SHADOW
         "overflow-x" => P_OVERFLOW_X
@@ -287,7 +294,7 @@ priv fn v_known_unsupported(name: str) -> bool {
         "animation-direction", "animation-fill-mode", "animation-play-state", "animation-composition", "animation-timeline",
         "transition", "transition-property", "transition-duration", "transition-delay", "transition-timing-function", "transition-behavior",
         "aspect-ratio", "backdrop-filter", "backface-visibility", "background-attachment", "background-blend-mode", "background-clip",
-        "background-origin", "background-position", "background-position-x", "background-position-y", "background-repeat", "background-size",
+        "background-origin", "background-position-x", "background-position-y",
         "border-collapse", "border-image", "border-image-source", "border-image-slice", "border-image-width", "border-image-outset", "border-image-repeat",
         "border-spacing", "border-block", "border-inline", "border-block-start", "border-block-end", "border-inline-start", "border-inline-end",
         "box-decoration-break", "break-before", "break-after", "break-inside", "caption-side", "clear", "clip", "column-count", "column-fill",
@@ -401,6 +408,9 @@ pub fn prop_name(p: u16) -> str {
         76 => "transform"
         77 => "transform-origin"
         78 => "clip-path"
+        79 => "background-size"
+        80 => "background-position"
+        81 => "background-repeat"
         _ => ""
     }
 }
@@ -412,7 +422,7 @@ pub fn prop_inherited(p: u16) -> bool { p <= P_LAST_INHERITED }
 pub fn prop_layout(p: u16) -> bool {
     !(p == P_COLOR || p == P_TEXT_SHADOW || p == P_VISIBILITY || p == P_OPACITY || p == P_Z_INDEX || (p >= P_BORDER_TOP_COLOR && p < P_BORDER_TOP_COLOR + 4)
         || (p >= P_RADIUS_TL && p < P_RADIUS_TL + 4) || p == P_OUTLINE_STYLE || p == P_OUTLINE_WIDTH || p == P_OUTLINE_COLOR || p == P_OUTLINE_OFFSET
-        || p == P_BACKGROUND_COLOR || p == P_BACKGROUND_IMAGE || p == P_BOX_SHADOW || p == P_OBJECT_FIT || p == P_TRANSFORM || p == P_TRANSFORM_ORIGIN || p == P_CLIP_PATH)
+        || p == P_BACKGROUND_COLOR || p == P_BACKGROUND_IMAGE || (p >= P_BACKGROUND_SIZE && p <= P_BACKGROUND_REPEAT) || p == P_BOX_SHADOW || p == P_OBJECT_FIT || p == P_TRANSFORM || p == P_TRANSFORM_ORIGIN || p == P_CLIP_PATH)
 }
 
 /// A longhand with its value text, from a declaration or a shorthand.
@@ -579,6 +589,9 @@ pub fn v_short_longhands(p: u16, mut out: Vec<u16>) {
     } else if p == P_BACKGROUND {
         out.push(P_BACKGROUND_COLOR)
         out.push(P_BACKGROUND_IMAGE)
+        out.push(P_BACKGROUND_SIZE)
+        out.push(P_BACKGROUND_POSITION)
+        out.push(P_BACKGROUND_REPEAT)
     } else if p == P_FONT {
         out.push(P_FONT_STYLE)
         out.push(P_FONT_WEIGHT)
@@ -770,51 +783,73 @@ priv fn v_is_image_fn(src: str, t: Tok) -> bool {
 }
 
 priv fn v_background_short(src: str, toks: Vec<Tok>, comps: Vec<(u64, u64)>, important: bool, mut out: Vec<LDecl>) -> bool {
-    // only the last layer has a colour
-    let last_comma: u64 = 0
-    let layers: u64 = 1
-    for i in 0..comps.len() {
-        if toks[comps[i].0].k == .Comma {
-            last_comma = i + 1
-            layers += 1
-        }
-    }
+    if comps.is_empty() { return false }
     let color = "initial"
-    let image = "initial"
+    let images = ""
+    let sizes = ""
+    let places = ""
+    let repeats = ""
     let rest = ""
-    for i in last_comma..comps.len() {
-        let cp = comps[i]
-        let t = toks[cp.0]
-        let text = v_comp_text(src, toks, cp)
-        let lt = lower(text)
-        if v_is_image_fn(src, t) || lt == "none" {
-            image = text
-        } else if v_color_any(src, toks, cp) {
-            color = text
-        } else {
-            if !rest.is_empty() { rest.push(" ") }
-            rest.push(text)
-        }
-    }
-    if layers > 1 {
-        // the images of all layers go to background-image, which reports the layers it cannot draw
-        let imgs = ""
-        for cp in comps {
-            if v_is_image_fn(src, toks[cp.0]) {
-                if !imgs.is_empty() { imgs.push(", ") }
-                imgs.push(v_comp_text(src, toks, cp))
+    let has_image = false
+    let i: u64 = 0
+    let first = true
+    while i <= comps.len() {
+        // one layer
+        let image = ""
+        let size = ""
+        let place = ""
+        let repeat = ""
+        let after_slash = false
+        while i < comps.len() && toks[comps[i].0].k != .Comma {
+            let cp = comps[i]
+            i += 1
+            let t = toks[cp.0]
+            let text = v_comp_text(src, toks, cp)
+            let lt = lower(text)
+            if t.k == .Delim && t.ch == '/' {
+                if after_slash || place.is_empty() { return false }
+                after_slash = true
+            } else if v_is_image_fn(src, t) || lt == "none" {
+                if !image.is_empty() { return false }
+                image = text
+                if lt != "none" { has_image = true }
+            } else if v_color_any(src, toks, cp) {
+                // only the last layer has a colour
+                if color != "initial" { return false }
+                color = text
+            } else if lt.starts_with("repeat") || lt == "no-repeat" || lt == "space" || lt == "round" {
+                if !repeat.is_empty() { repeat.push(" ") }
+                repeat.push(lt)
+            } else if lt == "scroll" || lt == "padding-box" || lt == "border-box" || lt == "content-box" || lt == "fixed" || lt == "local" || lt == "text" {
+                if !rest.is_empty() { rest.push(" ") }
+                rest.push(lt)
+            } else if after_slash {
+                if !size.is_empty() { size.push(" ") }
+                size.push(text)
+            } else {
+                if !place.is_empty() { place.push(" ") }
+                place.push(text)
             }
         }
-        if !imgs.is_empty() { image = imgs }
+        if !first {
+            images.push(", ")
+            sizes.push(", ")
+            places.push(", ")
+            repeats.push(", ")
+        }
+        first = false
+        images.push(if image.is_empty() { "none" } else { image })
+        sizes.push(if size.is_empty() { "auto" } else { size })
+        places.push(if place.is_empty() { "0% 0%" } else { place })
+        repeats.push(if repeat.is_empty() { "repeat" } else { repeat })
+        i += 1
     }
     out.push(LDecl { prop: P_BACKGROUND_COLOR, value: color, important })
-    let has_image = image != "initial" && lower(image) != "none"
-    out.push(LDecl { prop: P_BACKGROUND_IMAGE, value: image, important })
-    if !rest.is_empty() && has_image {
-        let lr = lower(rest)
-        let neutral = lr == "repeat" || lr == "scroll" || lr == "0 0" || lr == "0% 0%" || lr == "left top" || lr == "top left"
-        if !neutral { out.push(LDecl { prop: P_UNSUPPORTED, value: rest, important, name: "background" }) }
-    }
+    out.push(LDecl { prop: P_BACKGROUND_IMAGE, value: images, important })
+    out.push(LDecl { prop: P_BACKGROUND_SIZE, value: sizes, important })
+    out.push(LDecl { prop: P_BACKGROUND_POSITION, value: places, important })
+    out.push(LDecl { prop: P_BACKGROUND_REPEAT, value: repeats, important })
+    if !rest.is_empty() && has_image && rest != "scroll" { out.push(LDecl { prop: P_UNSUPPORTED, value: rest, important, name: "background" }) }
     true
 }
 
@@ -945,8 +980,7 @@ pub fn v_neutral(name: str, value: str) -> bool {
     if l == "border-box" && name == "background-origin" { return false }
     if l == "padding-box" && name == "background-origin" { return true }
     if l == "border-box" && name == "background-clip" { return true }
-    if (l == "repeat" || l == "scroll") && (name == "background-repeat" || name == "background-attachment") { return true }
-    if (l == "0 0" || l == "0% 0%" || l == "left top") && name == "background-position" { return true }
+    if l == "scroll" && name == "background-attachment" { return true }
     false
 }
 
@@ -1336,11 +1370,54 @@ pub fn apply_value(mut c: Computed, p: Computed, prop: u16, value: str, x: VCtx,
     }
     if prop == P_BACKGROUND_IMAGE {
         if k0 == "none" {
-            c.back = .None
-            c.back_corner = 0
+            c.back = []
             return true
         }
         return v_background_image(mut c, value, toks, comps, x, em, mut un)
+    }
+    if prop == P_BACKGROUND_SIZE || prop == P_BACKGROUND_POSITION || prop == P_BACKGROUND_REPEAT {
+        let sizes: Vec<BackSize> = []
+        let places: Vec<[Len; 2]> = []
+        let repeats: Vec<[u8; 2]> = []
+        let a: u64 = 0
+        while a <= comps.len() {
+            let b = a
+            while b < comps.len() && toks[comps[b].0].k != .Comma { b += 1 }
+            if a == b { return false }
+            if prop == P_BACKGROUND_POSITION {
+                let .Some(at) = v_position(value, toks, comps, a, b, x, em, mut un) else { return false }
+                places.push(at)
+            } else if b - a > 2 { return false } else if prop == P_BACKGROUND_SIZE {
+                let z = BackSize { w: .Auto, h: .Auto, fit: 0 }
+                let w0 = lower(v_comp_text(value, toks, comps[a]))
+                if w0 == "cover" || w0 == "contain" {
+                    if b - a != 1 { return false }
+                    z.fit = if w0 == "cover" { 1 } else { 2 }
+                } else {
+                    for k in a..b {
+                        if lower(v_comp_text(value, toks, comps[k])) == "auto" { continue }
+                        let .Some(l) = v_len(value, toks, comps[k], x, em, mut un) else { return false }
+                        if k == a { z.w = l } else { z.h = l }
+                    }
+                }
+                sizes.push(z)
+            } else {
+                let r: [u8; 2] = [0, 0]
+                for k in a..b {
+                    let w = lower(v_comp_text(value, toks, comps[k]))
+                    if (w == "repeat-x" || w == "repeat-y") && b - a == 1 {
+                        r = if w == "repeat-x" { [0, 1] } else { [1, 0] }
+                        break
+                    }
+                    let v: u8 = if w == "repeat" { 0 } else if w == "no-repeat" { 1 } else if w == "round" { 2 } else if w == "space" { 3 } else { return false }
+                    if k == a { r = [v, v] } else { r[1] = v }
+                }
+                repeats.push(r)
+            }
+            a = b + 1
+        }
+        if prop == P_BACKGROUND_SIZE { c.back_size = sizes } else if prop == P_BACKGROUND_POSITION { c.back_pos = places } else { c.back_repeat = repeats }
+        return true
     }
     if prop == P_OVERFLOW_X || prop == P_OVERFLOW_Y {
         let o: Overflow = match k0 {
@@ -2396,111 +2473,230 @@ priv fn v_shadows(src: str, toks: Vec<Tok>, comps: Vec<(u64, u64)>, x: VCtx, em:
     true
 }
 
+/// A <position>: one to four words or lengths, comps[a..b].
+priv fn v_position(src: str, toks: Vec<Tok>, comps: Vec<(u64, u64)>, a: u64, b: u64, x: VCtx, em: f64, mut un: Vec<Attr>) -> Option<[Len; 2]> {
+    if b <= a || b - a > 4 { return .None }
+    let h: Len = .Auto
+    let v: Len = .Auto
+    // plain lengths and "center" in the order written
+    let loose: Vec<Len> = []
+    let k = a
+    while k < b {
+        let t = toks[comps[k].0]
+        if t.k == .Ident {
+            let w = lower(tok_text(src, t))
+            k += 1
+            if w == "center" {
+                loose.push(.Pct(50.0))
+                continue
+            }
+            let far = w == "right" || w == "bottom"
+            if !far && w != "left" && w != "top" { return .None }
+            let l: Len = if far { .Pct(100.0) } else { .Pct(0.0) }
+            // "right 10px" only with three or four values; with two the length is of the other axis
+            if b - a > 2 && k < b && toks[comps[k].0].k != .Ident {
+                let .Some(o) = v_len(src, toks, comps[k], x, em, mut un) else { return .None }
+                l = if !far { o } else { match o {
+                    .Px(p) => .Calc { px: 0.0 - p, pct: 100.0 }
+                    .Pct(p) => .Pct(100.0 - p)
+                    .Calc { px, pct } => .Calc { px: 0.0 - px, pct: 100.0 - pct }
+                    .Auto => .Pct(100.0)
+                } }
+                k += 1
+            }
+            if w == "left" || w == "right" {
+                if h != .Auto { return .None }
+                h = l
+            } else {
+                if v != .Auto { return .None }
+                v = l
+            }
+        } else {
+            let .Some(l) = v_len(src, toks, comps[k], x, em, mut un) else { return .None }
+            loose.push(l)
+            k += 1
+        }
+    }
+    for l in loose {
+        if h == .Auto { h = l } else if v == .Auto { v = l } else { return .None }
+    }
+    .Some([if h == .Auto { .Pct(50.0) } else { h }, if v == .Auto { .Pct(50.0) } else { v }])
+}
+
 priv fn v_background_image(mut c: Computed, src: str, toks: Vec<Tok>, comps: Vec<(u64, u64)>, x: VCtx, em: f64, mut un: Vec<Attr>) -> bool {
-    // several layers: the first one is drawn, the others reported
-    let layers: u64 = 1
-    for cp in comps {
-        if toks[cp.0].k == .Comma { layers += 1 }
+    let layers: Vec<Back> = []
+    let i: u64 = 0
+    while i < comps.len() {
+        let .Some(b) = v_back(src, toks, comps[i], c.color, x, em, mut un) else { return false }
+        layers.push(b)
+        i += 1
+        if i < comps.len() {
+            if toks[comps[i].0].k != .Comma || i + 1 == comps.len() { return false }
+            i += 1
+        }
     }
-    let cp = comps[0]
+    c.back = layers
+    true
+}
+
+/// One background picture.
+priv fn v_back(src: str, toks: Vec<Tok>, cp: (u64, u64), current: Rgba, x: VCtx, em: f64, mut un: Vec<Attr>) -> Option<Back> {
     let t = toks[cp.0]
-    if layers > 1 { note_unsupported(mut un, "background-image", "several layers") }
-    if t.k == .Url {
-        c.back = .Url(tok_text(src, t))
-        c.back_corner = 0
-        return true
-    }
-    if t.k != .Func { return false }
+    if t.k == .Url { return .Some(.Url(tok_text(src, t))) }
+    if t.k == .Ident && lower(tok_text(src, t)) == "none" { return .Some(.None) }
+    if t.k != .Func { return .None }
     let f = lower(tok_text(src, t))
     if f == "url" {
         let k = v_ws(toks, cp.0 + 1, cp.1)
-        if k < cp.1 && toks[k].k == .Str {
-            c.back = .Url(tok_text(src, toks[k]))
-            c.back_corner = 0
-            return true
-        }
-        return false
+        if k < cp.1 && toks[k].k == .Str { return .Some(.Url(tok_text(src, toks[k]))) }
+        return .None
     }
-    if f == "linear-gradient" || f == "-webkit-linear-gradient" {
-        return v_linear(mut c, src, toks, cp, x, em, mut un, f == "-webkit-linear-gradient")
+    let repeat = f.starts_with("repeating-") || f.starts_with("-webkit-repeating-")
+    let kind = if repeat { f.replace("repeating-", "") } else { f.clone() }
+    if kind == "linear-gradient" || kind == "-webkit-linear-gradient" || kind == "radial-gradient" || kind == "conic-gradient" {
+        return v_gradient(src, toks, cp, kind, repeat, current, x, em, mut un)
     }
     if v_is_image_fn(src, t) {
         note_unsupported(mut un, "background-image", "${f}()")
-        c.back = .None
-        return true
+        return .Some(.None)
     }
-    false
+    .None
 }
 
-priv fn v_linear(mut c: Computed, src: str, toks: Vec<Tok>, cp: (u64, u64), x: VCtx, em: f64, mut un: Vec<Attr>, webkit: bool) -> bool {
+priv fn v_gradient(src: str, toks: Vec<Tok>, cp: (u64, u64), kind: str, repeat: bool, current: Rgba, x: VCtx, em: f64, mut un: Vec<Attr>) -> Option<Back> {
     let inner: Vec<(u64, u64)> = []
     let close = if toks[cp.1 - 1].k == .RParen { cp.1 - 1 } else { cp.1 }
     v_comps(toks, cp.0 + 1, close, mut inner)
+    if inner.is_empty() { return .None }
     // groups between commas: [start, end) in `inner`
     let bounds: Vec<u64> = [0]
     for i in 0..inner.len() {
         if toks[inner[i].0].k == .Comma { bounds.push(i + 1) }
     }
     bounds.push(inner.len() + 1)
-    let groups = bounds.len() - 1
-    let angle: f64 = 180.0
-    let corner: u8 = 0
-    let first: u64 = 0
-    let g0e = bounds[1] - 1
-    if g0e > 0 {
-        let t = toks[inner[0].0]
-        if t.k == .Dim && g0e == 1 && v_angle(src, t) is .Some(deg) {
-            angle = if webkit { 90.0 - deg } else { deg }
-            first = 1
-        } else if t.k == .Ident && lower(tok_text(src, t)) == "to" {
-            let h: i64 = 0
-            let v: i64 = 0
-            for k in 1..g0e {
-                let w = lower(v_comp_text(src, toks, inner[k]))
-                if w == "left" { h = -1 } else if w == "right" { h = 1 } else if w == "top" { v = -1 } else if w == "bottom" { v = 1 } else { return false }
-            }
-            if h == 0 && v == 0 { return false }
-            if h == 0 { angle = if v < 0 { 0.0 } else { 180.0 } } else if v == 0 { angle = if h > 0 { 90.0 } else { 270.0 } } else {
-                corner = if h > 0 && v < 0 { 1 } else if h > 0 && v > 0 { 2 } else if h < 0 && v > 0 { 3 } else { 4 }
-                angle = if corner == 1 { 45.0 } else if corner == 2 { 135.0 } else if corner == 3 { 225.0 } else { 315.0 }
-            }
-            first = 1
-        } else if webkit && t.k == .Ident {
-            let w = lower(tok_text(src, t))
-            angle = if w == "left" { 90.0 } else if w == "right" { 270.0 } else if w == "top" { 180.0 } else if w == "bottom" { 0.0 } else { return false }
-            first = 1
+    let end = bounds[1] - 1
+    for k in 0..end {
+        let t = toks[inner[k].0]
+        if t.k == .Ident && lower(tok_text(src, t)) == "in" {
+            note_unsupported(mut un, "background-image", "a gradient with a colour space")
+            return .Some(.None)
         }
     }
+    let conic = kind == "conic-gradient"
+    let first = v_color(src, toks, inner[0].0, inner[0].1, current) is .None
+    let .Some(stops) = v_stops(src, toks, inner, bounds, if first { 1 } else { 0 }, conic, current, x, em, mut un) else { return .None }
+    if kind == "linear-gradient" || kind == "-webkit-linear-gradient" {
+        let angle: f64 = 180.0
+        let corner: u8 = 0
+        if first {
+            let .Some((an, co)) = v_direction(src, toks, inner, end, kind == "-webkit-linear-gradient") else { return .None }
+            angle = an
+            corner = co
+        }
+        return .Some(.Linear { angle, corner, stops, repeat })
+    }
+    let px: Len = .Pct(50.0)
+    let py: Len = .Pct(50.0)
+    // "... at <position>"
+    let at = end
+    if first {
+        for k in 0..end {
+            let t = toks[inner[k].0]
+            if at == end && t.k == .Ident && lower(tok_text(src, t)) == "at" { at = k }
+        }
+        if at < end {
+            let .Some(p) = v_position(src, toks, inner, at + 1, end, x, em, mut un) else { return .None }
+            px = p[0]
+            py = p[1]
+        }
+    } else { at = 0 }
+    if conic {
+        let from: f64 = 0.0
+        if at == 2 && lower(v_comp_text(src, toks, inner[0])) == "from" {
+            let .Some(deg) = v_angle(src, toks[inner[1].0]) else { return .None }
+            from = deg
+        } else if at != 0 { return .None }
+        return .Some(.Conic { from, x: px, y: py, stops, repeat })
+    }
+    let shape: u8 = 0 // 1 circle, 2 ellipse
+    let size: u8 = 0
+    let lens: Vec<Len> = []
+    for k in 0..at {
+        let t = toks[inner[k].0]
+        if t.k == .Ident {
+            let w = lower(tok_text(src, t))
+            if w == "circle" { shape = 1 } else if w == "ellipse" { shape = 2 } else if w == "farthest-corner" { size = 0 } else if w == "closest-side" { size = 1 } else if w == "closest-corner" { size = 2 } else if w == "farthest-side" { size = 3 } else { return .None }
+        } else {
+            let .Some(l) = v_len(src, toks, inner[k], x, em, mut un) else { return .None }
+            lens.push(l)
+        }
+    }
+    if lens.len() > 2 || (lens.len() == 2 && shape == 1) || (lens.len() == 1 && shape == 2) { return .None }
+    let rx: Len = .Auto
+    let ry: Len = .Auto
+    if lens.len() > 0 {
+        size = 4
+        rx = lens[0]
+        ry = lens[lens.len() - 1]
+    }
+    .Some(.Radial { circle: shape == 1 || lens.len() == 1, size, rx, ry, x: px, y: py, stops, repeat })
+}
+
+/// The angle and corner of a linear gradient from its first group, inner[0..end].
+priv fn v_direction(src: str, toks: Vec<Tok>, inner: Vec<(u64, u64)>, end: u64, webkit: bool) -> Option<(f64, u8)> {
+    let t = toks[inner[0].0]
+    if end == 1 && v_angle(src, t) is .Some(deg) { return .Some((if webkit { 90.0 - deg } else { deg }, 0u8)) }
+    if t.k != .Ident { return .None }
+    if webkit {
+        if end != 1 { return .None }
+        let w = lower(tok_text(src, t))
+        return if w == "left" { .Some((90.0, 0u8)) } else if w == "right" { .Some((270.0, 0u8)) } else if w == "top" { .Some((180.0, 0u8)) } else if w == "bottom" { .Some((0.0, 0u8)) } else { .None }
+    }
+    if lower(tok_text(src, t)) != "to" || end < 2 || end > 3 { return .None }
+    let h: i64 = 0
+    let v: i64 = 0
+    for k in 1..end {
+        let w = lower(v_comp_text(src, toks, inner[k]))
+        if w == "left" { h = -1 } else if w == "right" { h = 1 } else if w == "top" { v = -1 } else if w == "bottom" { v = 1 } else { return .None }
+    }
+    if h == 0 { return .Some((if v < 0 { 0.0 } else { 180.0 }, 0u8)) }
+    if v == 0 { return .Some((if h > 0 { 90.0 } else { 270.0 }, 0u8)) }
+    if h > 0 { return if v < 0 { .Some((45.0, 1u8)) } else { .Some((135.0, 2u8)) } }
+    if v > 0 { .Some((225.0, 3u8)) } else { .Some((315.0, 4u8)) }
+}
+
+/// The colour stops in the groups from `first` on.
+priv fn v_stops(src: str, toks: Vec<Tok>, inner: Vec<(u64, u64)>, bounds: Vec<u64>, first: u64, conic: bool, current: Rgba, x: VCtx, em: f64, mut un: Vec<Attr>) -> Option<Vec<GradStop>> {
     let stops: Vec<GradStop> = []
-    for gi in first..groups {
+    for gi in first..bounds.len() - 1 {
         let a = bounds[gi]
         let b = bounds[gi + 1] - 1
-        if a >= b { return false }
+        if a >= b { return .None }
         let col: Option<Rgba> = .None
         let ats: Vec<Len> = []
         for q in a..b {
             let cpq = inner[q]
-            if v_color(src, toks, cpq.0, cpq.1, c.color) is .Some(v) {
-                if col is .Some(_) { return false }
+            if v_color(src, toks, cpq.0, cpq.1, current) is .Some(v) {
+                if col is .Some(_) { return .None }
                 col = .Some(v)
+            } else if conic && v_angle(src, toks[cpq.0]) is .Some(deg) {
+                ats.push(.Pct(deg / 3.6))
             } else {
-                let l = v_len(src, toks, cpq, x, em, mut un) ?? .Auto
-                if l == .Auto { return false }
+                let .Some(l) = v_len(src, toks, cpq, x, em, mut un) else { return .None }
                 ats.push(l)
             }
         }
+        if ats.len() > 2 { return .None }
         if col is .Some(cv) {
             if ats.is_empty() { stops.push(GradStop { at: .Auto, color: cv }) }
             for l in ats { stops.push(GradStop { at: l, color: cv }) }
         } else {
-            note_unsupported(mut un, "linear-gradient()", "colour hint")
+            note_unsupported(mut un, "background-image", "a gradient with a colour hint")
         }
     }
-    if stops.is_empty() { return false }
+    if stops.is_empty() { return .None }
     if stops.len() == 1 { stops.push(stops[0]) }
-    c.back = .Linear { angle, stops }
-    c.back_corner = corner
-    true
+    .Some(stops)
 }
 
 priv fn v_origin(mut c: Computed, src: str, toks: Vec<Tok>, comps: Vec<(u64, u64)>, x: VCtx, em: f64, mut un: Vec<Attr>) -> bool {
@@ -2775,6 +2971,24 @@ pub fn computed_value_text(c: Computed, prop: u16, flex_item: bool) -> str {
     if prop == P_OUTLINE_OFFSET { return fmt_px(c.outline_offset) }
     if prop == P_BACKGROUND_COLOR { return fmt_color(c.back_color) }
     if prop == P_BACKGROUND_IMAGE { return v_back_text(c) }
+    if prop == P_BACKGROUND_SIZE {
+        let out: Vec<str> = []
+        for z in c.back_size { out.push(if z.fit == 1 { "cover" } else if z.fit == 2 { "contain" } else if z.h == .Auto { fmt_len(z.w) } else { "${fmt_len(z.w)} ${fmt_len(z.h)}" }) }
+        return if out.is_empty() { "auto" } else { std.text.join(out, ", ") }
+    }
+    if prop == P_BACKGROUND_POSITION {
+        let out: Vec<str> = []
+        for z in c.back_pos { out.push("${fmt_len(z[0])} ${fmt_len(z[1])}") }
+        return if out.is_empty() { "0% 0%" } else { std.text.join(out, ", ") }
+    }
+    if prop == P_BACKGROUND_REPEAT {
+        let names = ["repeat", "no-repeat", "round", "space"]
+        let out: Vec<str> = []
+        for z in c.back_repeat {
+            out.push(if z[0] == z[1] { names[z[0].to_u64()].clone() } else if z[0] == 0 && z[1] == 1 { "repeat-x" } else if z[0] == 1 && z[1] == 0 { "repeat-y" } else { "${names[z[0].to_u64()]} ${names[z[1].to_u64()]}" })
+        }
+        return if out.is_empty() { "repeat" } else { std.text.join(out, ", ") }
+    }
     if prop == P_BOX_SHADOW { return fmt_shadows(c.box_shadow, true) }
     if prop == P_OVERFLOW_X { return v_overflow_text(c.overflow_x) }
     if prop == P_OVERFLOW_Y { return v_overflow_text(c.overflow_y) }
@@ -2842,31 +3056,46 @@ priv fn v_transform_text(t: str) -> str {
 }
 
 priv fn v_back_text(c: Computed) -> str {
-    match c.back {
+    let out: Vec<str> = []
+    for b in c.back { out.push(v_layer_text(b)) }
+    if out.is_empty() { "none" } else { std.text.join(out, ", ") }
+}
+priv fn v_layer_text(b: Back) -> str {
+    match b {
         .None => "none"
         .Url(u) => "url(\"${u}\")"
-        .Linear { angle, stops } => {
-            let out = "linear-gradient("
-            if c.back_corner != 0 {
-                out.push(if c.back_corner == 1 { "to right top, " } else if c.back_corner == 2 { "to right bottom, " } else if c.back_corner == 3 { "to left bottom, " } else { "to left top, " })
-            } else if angle != 180.0 {
-                out.push(fmt_num(angle))
-                out.push("deg, ")
+        .Linear { angle, corner, stops, repeat } => {
+            let head = if corner == 1 { "to right top, " } else if corner == 2 { "to right bottom, " } else if corner == 3 { "to left bottom, " } else if corner == 4 { "to left top, " } else if angle != 180.0 { "${fmt_num(angle)}deg, " } else { "" }
+            "${if repeat { "repeating-" } else { "" }}linear-gradient(${head}${v_stops_text(stops)})"
+        }
+        .Radial { circle, size, rx, ry, x, y, stops, repeat } => {
+            let head = if size == 4 { if circle { fmt_len(rx) } else { "${fmt_len(rx)} ${fmt_len(ry)}" } } else {
+                let name = if size == 1 { "closest-side" } else if size == 2 { "closest-corner" } else if size == 3 { "farthest-side" } else { "" }
+                if circle { if name.is_empty() { "circle" } else { "circle ${name}" } } else { name }
             }
-            let first = true
-            for s in stops {
-                if !first { out.push(", ") }
-                first = false
-                out.push(fmt_color(s.color))
-                if s.at != .Auto {
-                    out.push(" ")
-                    out.push(fmt_len(s.at))
-                }
-            }
-            out.push(")")
-            out
+            if x != (.Pct { v: 50.0 }) || y != (.Pct { v: 50.0 }) { head = "${head} at ${fmt_len(x)} ${fmt_len(y)}".trim() }
+            if !head.is_empty() { head.push(", ") }
+            "${if repeat { "repeating-" } else { "" }}radial-gradient(${head}${v_stops_text(stops)})"
+        }
+        .Conic { from, x, y, stops, repeat } => {
+            let head = if from != 0.0 { "from ${fmt_num(from)}deg" } else { "" }
+            if x != (.Pct { v: 50.0 }) || y != (.Pct { v: 50.0 }) { head = "${head} at ${fmt_len(x)} ${fmt_len(y)}".trim() }
+            if !head.is_empty() { head.push(", ") }
+            "${if repeat { "repeating-" } else { "" }}conic-gradient(${head}${v_stops_text(stops)})"
         }
     }
+}
+priv fn v_stops_text(stops: Vec<GradStop>) -> str {
+    let out = ""
+    for s in stops {
+        if !out.is_empty() { out.push(", ") }
+        out.push(fmt_color(s.color))
+        if s.at != .Auto {
+            out.push(" ")
+            out.push(fmt_len(s.at))
+        }
+    }
+    out
 }
 
 priv fn v_family_needs_quotes(f: str) -> bool {

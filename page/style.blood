@@ -22,7 +22,18 @@ namespace page
 @derive(Copy, Eq) pub enum Height { Normal, Px { v: f64 }, Times { v: f64 } } // line-height
 @derive(Copy, Eq) pub struct Shadow { pub x: f64, pub y: f64, pub blur: f64, pub spread: f64, pub color: Rgba, pub inset: bool }
 @derive(Copy, Eq) pub struct GradStop { pub at: Len, pub color: Rgba } // Auto: no place given
-@derive(Eq) pub enum Back { None, Linear { angle: f64, stops: Vec<GradStop> }, Url { src: str } } // angle in degrees, 0 is to the top, clockwise
+/// One background picture. Angles in degrees, 0 is to the top, clockwise. Stops of a conic gradient are in % of the turn.
+@derive(Eq) pub enum Back {
+    None
+    /// corner: 0 none, 1 top right, 2 bottom right, 3 bottom left, 4 top left. The angle then depends on the box.
+    Linear { angle: f64, corner: u8, stops: Vec<GradStop>, repeat: bool }
+    /// size: 0 farthest-corner, 1 closest-side, 2 closest-corner, 3 farthest-side, 4 the lengths rx and ry
+    Radial { circle: bool, size: u8, rx: Len, ry: Len, x: Len, y: Len, stops: Vec<GradStop>, repeat: bool }
+    Conic { from: f64, x: Len, y: Len, stops: Vec<GradStop>, repeat: bool }
+    Url { src: str }
+}
+/// background-size. fit: 0 the lengths, 1 cover, 2 contain
+@derive(Copy, Eq) pub struct BackSize { pub w: Len, pub h: Len, pub fit: u8 }
 /// inset(t r b l round radius)
 @derive(Copy, Eq) pub struct Inset { pub t: Len, pub r: Len, pub b: Len, pub l: Len, pub round: f64 }
 
@@ -45,7 +56,11 @@ pub struct Computed {
     pub outline: Line = .None, pub outline_w: f64 = 3.0, pub outline_color: Rgba = BLACK, pub outline_offset: f64 = 0.0
     pub color: Rgba = BLACK
     pub back_color: Rgba = CLEAR
-    pub back: Back = .None
+    /// background-image, the top one first; size, position and repeat go round when there are fewer of them
+    pub back: Vec<Back> = []
+    pub back_size: Vec<BackSize> = []
+    pub back_pos: Vec<[Len; 2]> = []
+    pub back_repeat: Vec<[u8; 2]> = [] // across and down: 0 repeat, 1 no-repeat, 2 round, 3 space
     pub box_shadow: Vec<Shadow> = []
     pub text_shadow: Vec<Shadow> = [] // inherited
     pub clips_x: bool = false, pub clips_y: bool = false // overflow is not visible
@@ -69,8 +84,6 @@ pub struct Computed {
     pub gap_row_normal: bool = true, pub gap_col_normal: bool = true
     /// The CSS text of display when `display` cannot say it (grid, table, list-item...), else "".
     pub display_text: str = ""
-    /// A linear gradient to a corner: 0 none, 1 top right, 2 bottom right, 3 bottom left, 4 top left. The angle then depends on the box.
-    pub back_corner: u8 = 0
 }
 pub const BLACK: Rgba = Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
 pub const CLEAR: Rgba = Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }

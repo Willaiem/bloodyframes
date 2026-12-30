@@ -1,0 +1,64 @@
+namespace page
+
+/// Where command 9 starts, from `from` on.
+priv fn find9(c: Vec<f32>, from: u64) -> u64 {
+    let i = from
+    while c[i] != 9.0 { i += 1 }
+    i
+}
+priv fn draw_div(style: str) -> Vec<f32> {
+    let p = Page.new(parse_html("<html><body style='margin:0'><div style='width:200px;height:100px;$style'></div></body></html>"), ".")
+    let out: Vec<f32> = []
+    let k = Painter.new()
+    paint(mut k, mut p, mut out)
+    assert p.doc.unsupported.len() == 0
+    out
+}
+
+test "a CSS gradient comes before the fill of its box" {
+    let c = draw_div("background:linear-gradient(red 20%,blue)")
+    let i = find9(c, 0)
+    // linear, no repeat, premultiplied, from the top to the bottom
+    assert c[i + 1] == 0.0 && c[i + 2] == 0.0 && c[i + 3] == 1.0
+    assert c[i + 11] == 0.0 && c[i + 13] == 100.0
+    assert c[i + 16] == 2.0 && c[i + 17] == 0.2f32 && c[i + 18] == 1.0 && c[i + 22] == 1.0 && c[i + 25] == 1.0
+    assert c[i + 27] == 1.0
+}
+
+test "stops outside of the line move its ends" {
+    let c = draw_div("background:linear-gradient(90deg,red -50px,lime,blue 250px)")
+    let i = find9(c, 0)
+    assert c[i + 10] == -50.0 && c[i + 12] == 250.0
+    assert c[i + 16] == 3.0 && c[i + 17] == 0.0 && c[i + 22] == 0.5 && c[i + 27] == 1.0
+}
+
+test "tiles of a flat gradient and of diagonal stripes are one fill" {
+    let c = draw_div("background:linear-gradient(#000 1px,transparent 1px) 0 0/40px 40px")
+    let i = find9(c, 0)
+    assert c[i + 2] == 1.0 && c[i + 11] == 0.0 && c[i + 13] == 40.0
+    let s = draw_div("background:linear-gradient(45deg,#fff 25%,transparent 25%,transparent 50%,#fff 50%,#fff 75%,transparent 75%,transparent) 0 0/40px 40px")
+    let j = find9(s, 0)
+    assert s[j + 2] == 1.0
+    let fills: u64 = 0
+    for v in s { if v == 9.0 { fills += 1 } }
+    assert fills == 1
+}
+
+test "background longhands read back" {
+    let p = Page.new(parse_html("<html><body><p id=a style='background:radial-gradient(circle at 10px 20%,red,blue) right 5px top/50% auto no-repeat,repeating-linear-gradient(45deg,red,blue 9px) #123456'>x</p></body></html>"), ".")
+    p.ensure_layout()
+    let a = p.doc.by_id("a")
+    assert p.computed(a, "background-image") == "radial-gradient(circle at 10px 20%, rgb(255, 0, 0), rgb(0, 0, 255)), repeating-linear-gradient(45deg, rgb(255, 0, 0), rgb(0, 0, 255) 9px)"
+    assert p.computed(a, "background-repeat") == "no-repeat, repeat"
+    assert p.computed(a, "background-size") == "50%, auto"
+    assert p.computed(a, "background-color") == "rgb(18, 52, 86)"
+}
+
+test "canvas gradients keep the order of their stops and refuse bad colours" {
+    let vm = js.Vm.create(Page.new(parse_html("<html><body><canvas id=c width=100 height=50></canvas></body></html>"), "."))
+    install_web(mut vm)?
+    let _ = vm.run("const x = document.getElementById('c').getContext('2d'); const g = x.createLinearGradient(0, 0, 50, 0); g.addColorStop(1, 'blue'); g.addColorStop(0, 'red'); let bad = 0; try { g.addColorStop(2, 'red') } catch (e) { bad++ } try { g.addColorStop(0, 'nothing') } catch (e) { bad++ } if (bad !== 2) throw new Error('accepted'); x.translate(5, 0); x.fillStyle = g; x.fillRect(0, 0, 50, 50);", "t.js")?
+    let c = vm.host.ctxs[0].cmds
+    assert c[0] == 9.0 && c[3] == 0.0 && c[8] == 5.0 && c[12] == 50.0 && c[16] == 2.0
+    assert c[17] == 0.0 && c[18] == 1.0 && c[22] == 1.0 && c[25] == 1.0 && c[27] == 1.0
+}

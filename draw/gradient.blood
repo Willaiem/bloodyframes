@@ -1,0 +1,138 @@
+namespace draw
+
+/// The gradient of command 9, for the fill, stroke or text that follows it.
+pub struct Gradient {
+    pub on: bool
+    pub kind: u32 // 0 linear, 1 two circles, 2 turn around a point
+    pub repeat: bool
+    /// from the frame to the gradient's own coordinates
+    pub back: Mat
+    pub g: [f32; 6]
+    /// place and premultiplied colour of each stop, 5 numbers, or straight colours when `premul` is off
+    pub stops: Vec<f32>
+    pub premul: bool
+    /// opacity of the command, 0 to 1
+    pub alpha: f32
+    pub row: Vec<u32>
+}
+
+pub fn Gradient.none() -> Gradient {
+    Gradient { on: false, kind: 0, repeat: false, back: Mat.identity(), g: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], stops: [], premul: true, alpha: 1.0, row: [] }
+}
+
+/// Reads command 9 at `i`; gives the place after it.
+pub fn Worker.gradient_op(mut w: Worker, ops: [f32], i: u64) -> u64 {
+    let n = ops[i + 16].to_u64()
+    w.grad.kind = ops[i + 1].to_u32()
+    w.grad.repeat = ops[i + 2] == 1.0
+    w.grad.premul = ops[i + 3] == 1.0
+    let m = Mat.from(ops, i + 4)
+    w.grad.on = m.det() != 0.0 && n > 0
+    w.grad.back = m.invert()
+    for k in 0..6 { w.grad.g[k] = ops[i + 10 + k] }
+    w.grad.stops.clear()
+    for k in 0..n {
+        let e = i + 17 + 5 * k
+        let q: f32 = if w.grad.premul { ops[e + 4] } else { 1.0 }
+        w.grad.stops.push(ops[e])
+        for c in 1..4 { w.grad.stops.push(ops[e + c] * q) }
+        w.grad.stops.push(ops[e + 4])
+    }
+    i + 17 + 5 * n
+}
+
+/// The packed colour at place `t` of the gradient; -1e30 is outside of it.
+priv fn Gradient.color(g: Gradient, t0: f32) -> u32 {
+    if t0 <= -1e30 { return 0 }
+    let t = if g.repeat { t0 - t0.floor() } else { std.f32.clamp(t0, 0.0, 1.0) }
+    let n = g.stops.len() / 5
+    // the first stop past t
+    let k: u64 = 0
+    while k < n && g.stops[k * 5] <= t { k += 1 }
+    let c: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    if k == 0 || k == n {
+        let e = (if k == 0 { 0 } else { n - 1 }) * 5
+        for q in 0..4 { c[q] = g.stops[e + 1 + q] }
+    } else {
+        let e = k * 5
+        let p = (t - g.stops[e - 5]) / (g.stops[e] - g.stops[e - 5])
+        for q in 0..4 { c[q] = g.stops[e - 4 + q] + (g.stops[e + 1 + q] - g.stops[e - 4 + q]) * p }
+    }
+    let a = c[3] * g.alpha
+    let s = (if g.premul { g.alpha } else { a }) * 255.0
+    (c[0] * s + 0.5).to_u32() | ((c[1] * s + 0.5).to_u32() << 8) | ((c[2] * s + 0.5).to_u32() << 16) | ((a * 255.0 + 0.5).to_u32() << 24)
+}
+
+/// Place of the point x, y in the gradient's coordinates.
+priv fn Gradient.place(g: Gradient, x: f32, y: f32) -> f32 {
+    if g.kind == 0 {
+        let dx = g.g[2] - g.g[0]
+        let dy = g.g[3] - g.g[1]
+        return ((x - g.g[0]) * dx + (y - g.g[1]) * dy) / (dx * dx + dy * dy)
+    }
+    if g.kind == 2 {
+        let t = std.f32.atan2(y, x) / (2.0 * std.f32.PI)
+        if t < 0.0 { t += 1.0 }
+        return (t - g.g[0]) / (g.g[1] - g.g[0])
+    }
+    let dr = g.g[5] - g.g[2]
+    let dx = g.g[3] - g.g[0]
+    let dy = g.g[4] - g.g[1]
+    let px = x - g.g[0]
+    let py = y - g.g[1]
+    if dx == 0.0 && dy == 0.0 { return ((px * px + py * py).sqrt() - g.g[2]) / dr }
+    // the largest t whose circle, of radius 0 or more, goes through the point
+    let a = dx * dx + dy * dy - dr * dr
+    let b = px * dx + py * dy + g.g[2] * dr
+    let c = px * px + py * py - g.g[2] * g.g[2]
+    if a.abs() < 1e-6 {
+        if b == 0.0 { return -1e30 }
+        let t = c / (2.0 * b)
+        return if g.g[2] + t * dr >= 0.0 { t } else { -1e30 }
+    }
+    let d = b * b - a * c
+    if d < 0.0 { return -1e30 }
+    let q = d.sqrt()
+    let t1 = (b + q) / a
+    let t2 = (b - q) / a
+    let hi = std.f32.max(t1, t2)
+    let lo = std.f32.min(t1, t2)
+    if g.g[2] + hi * dr >= 0.0 { hi } else if g.g[2] + lo * dr >= 0.0 { lo } else { -1e30 }
+}
+
+/// Blends the final runs of row `y` into `t`: with the gradient when there is one, else with colour `c`.
+pub fn blit(mut t: Target, mut g: Gradient, y: i32, fruns: [u32], fcov: [u32], c: u32) {
+    if !g.on {
+        blit_solid(mut t, y, fruns, fcov, c)
+        return
+    }
+    if y < t.y0 || y >= t.y0 + t.h { return }
+    let base = (y - t.y0).to_u64() * t.w.to_u64()
+    let tx = t.x0.to_u64()
+    grow(mut g.row, (WIDTH + 64).to_u64(), 0u32)
+    let i: u64 = 0
+    while i + 2 < fruns.len() {
+        let a = fruns[i].to_u64()
+        let b = fruns[i + 1].to_u64()
+        let al = fruns[i + 2]
+        let fy = y.to_f32() + 0.5
+        // a row on which the colour does not change
+        let level = g.kind == 0 && (g.g[2] - g.g[0]) * g.back.a + (g.g[3] - g.g[1]) * g.back.b == 0.0
+        let first: u32 = 0
+        for x in a..b {
+            if level && x > a {
+                g.row[x] = first
+                continue
+            }
+            let fx = x.to_f32() + 0.5
+            first = g.color(g.place(g.back.x(fx, fy), g.back.y(fx, fy)))
+            g.row[x] = first
+        }
+        if al == MASK {
+            span_pixels_mask(mut t.px, base + a - tx, base + b - tx, g.row, a, fcov, a)
+        } else {
+            span_pixels(mut t.px, base + a - tx, base + b - tx, g.row, a, al)
+        }
+        i += 3
+    }
+}

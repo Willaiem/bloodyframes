@@ -28,7 +28,7 @@ impl Names {
     pub fn frame(&self, v: &[f32]) -> u128 {
         let mut h = Hash::new(); let mut i = 0;
         while i < v.len() {
-            let head = match v[i] as i32 { 1 => 13, 2 => 16 + v[i + 4] as usize, 3 => 1, 4 => 1, 5 | 6 => 1, 7 => 9, 8 => 2, x => panic!("op {x} at {i}") };
+            let head = match v[i] as i32 { 1 => 13, 2 => 16 + v[i + 4] as usize, 3 => 1, 4 => 1, 5 | 6 => 1, 7 => 9, 8 => 2, 9 => 17 + 5 * v[i + 16] as usize, x => panic!("op {x} at {i}") };
             h.floats(&v[i..i + head]);
             i += head + match v[i] as i32 {
                 1 | 2 | 7 => { let p = &v[i + head..]; if p[0] >= 0.0 { h.add(&self.paths[p[0] as usize].to_le_bytes()); 1 } else { let n = 2 + p[1] as usize; let mut q = Hash::new(); q.floats(&p[2..n]); h.add(&q.end().to_le_bytes()); n } }

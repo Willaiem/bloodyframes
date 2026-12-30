@@ -12,7 +12,7 @@ The engine must stay general: no code may know this film, and what is not suppor
 | `page/tree, css, selector, values, cascade, html` | `page` | HTML and CSS to a tree with computed styles |
 | `page/layout*` | `page` | places boxes and lines |
 | `page/canvas, web, run, prelude.js` | `page` | the browser objects that scripts use, canvas 2D, the HyperFrames timeline |
-| `page/paint, export` | `page` | drawing commands of a frame |
+| `page/paint, gradient, export` | `page` | drawing commands of a frame |
 | `draw/` | `draw` | our own renderer: commands to pixels |
 | `player/` | Rust | draws the same commands with fframes |
 
@@ -51,5 +51,8 @@ One frame is a list of f32 that ends with 0. `mat` is 6 numbers a b c d e f (x' 
 | 5 save, 6 restore | |
 | 7 clip | evenodd, inverse, mat, path |
 | 8 layer | opacity. Ends with a restore |
+| 9 gradient | kind (0 linear, 1 radial, 2 conic), repeat, premultiplied, mat from the gradient to the frame, 6 numbers, n, n times place r g b a. Colours the next fill, stroke or text instead of its r g b; the alpha of that command still counts |
+
+The 6 numbers of a gradient: linear x0 y0 x1 y1 0 0, radial x0 y0 r0 x1 y1 r1, conic start end 0 0 0 0 in turns around 0,0. Places go from 0 to 1 and never back. CSS mixes premultiplied colours, canvas does not.
 
 Path verbs: 0 move x y, 1 line x y, 2 cubic 6 numbers, 3 close, 4 rect x y w h, 5 round rect x y w h r, 6 circle x y r. Tables: strings, images (paths under the project), paths. `player/src/player.rs` draws exactly this with Skia.

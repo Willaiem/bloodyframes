@@ -46,6 +46,8 @@ pub struct Worker {
     pub row2: Vec<u32>
     pub ac1: Across
     pub stack: Vec<Target>
+    /// gradient of the next fill, stroke or text
+    pub grad: Gradient
     pub spare: Vec<Target>
     pub states: Vec<State>
     pub cur: State
@@ -108,12 +110,12 @@ pub struct Stats {
     /// time making blurred masks and glyph masks
     pub blur_ns: u64
     pub glyph_ns: u64
-    /// nanoseconds by command 0 to 8
-    pub ns: [u64; 9]
+    /// nanoseconds by command 0 to 9
+    pub ns: [u64; 10]
 }
 
 pub fn Stats.zero() -> Stats {
-    Stats { fills: 0, strokes: 0, texts: 0, images: 0, clips: 0, layers: 0, blurs: 0, blur_hits: 0, glyphs: 0, glyph_hits: 0, sprite_hits: 0, sprite_ns: 0, bands_kept: 0, resampled: 0, blur_ns: 0, glyph_ns: 0, ns: [0, 0, 0, 0, 0, 0, 0, 0, 0] }
+    Stats { fills: 0, strokes: 0, texts: 0, images: 0, clips: 0, layers: 0, blurs: 0, blur_hits: 0, glyphs: 0, glyph_hits: 0, sprite_hits: 0, sprite_ns: 0, bands_kept: 0, resampled: 0, blur_ns: 0, glyph_ns: 0, ns: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
 }
 
 /// Splits `bytes` among the worker's caches of blurs and glyphs.
@@ -137,7 +139,7 @@ pub fn Worker.new() -> Worker {
     let full = IRect { x0: 0, y0: 0, x1: WIDTH, y1: HEIGHT }
     Worker {
         raster: Raster.new(), poly: Poly.new(), poly2: Poly.new(), fruns: [], fcov: Vec.filled((WIDTH + 64).to_u64(), 0u32),
-        row: Vec.filled((WIDTH + 64).to_u64() * 4, 0u32), fa: [], fb: [], tx0: Taps.new(), tx1: Taps.new(), ac0: Across.new(), ac1: Across.new(), row2: [], stack: [], spare: [], states: [],
+        row: Vec.filled((WIDTH + 64).to_u64() * 4, 0u32), fa: [], fb: [], tx0: Taps.new(), tx1: Taps.new(), ac0: Across.new(), ac1: Across.new(), row2: [], grad: Gradient.none(), stack: [], spare: [], states: [],
         cur: State { area: full, mask: -1, masks: 0, layer: false, opacity: 1.0 }, masks: [], scratch: [], floats: [],
         text: TextCache.new(), blurs: BlurCache.new(), stats: Stats.zero(), slow: [], slow_ns: 0, band: 64, one: [], shapes: [], shape_n: 0, shape_i: 0, pass: 0, text_boxes: [], text_i: 0, nv12: false, yuv: [], tables_id: std.u64.MAX, boxes: [], op_box: IRect { x0: 0, y0: 0, x1: 0, y1: 0 }, prev_ops: [], prev_tables: std.u64.MAX, prev_boxes: [], dirty: [],
     }
@@ -281,7 +283,7 @@ pub fn Worker.fill_poly(mut w: Worker, evenodd: bool, c: u32) {
     for y in ya..yb + 1 {
         w.raster.sweep(y, evenodd)
         clip_row(w.cur, w.masks, y, w.raster.runs, w.raster.cov, area.x0, mut w.fruns, mut w.fcov)
-        blit_solid(mut w.stack[top], y, w.fruns, w.fcov, c)
+        blit(mut w.stack[top], mut w.grad, y, w.fruns, w.fcov, c)
     }
 }
 
@@ -301,7 +303,7 @@ pub fn Worker.fill_mask(mut w: Worker, mask: [u8], area: IRect, c: u32) {
             w.raster.cov[k] = mask[base + k].to_u32()
         }
         clip_row(w.cur, w.masks, y, w.one, w.raster.cov, area.x0, mut w.fruns, mut w.fcov)
-        blit_solid(mut w.stack[top], y, w.fruns, w.fcov, c)
+        blit(mut w.stack[top], mut w.grad, y, w.fruns, w.fcov, c)
     }
 }
 
@@ -356,6 +358,7 @@ priv fn Worker.stroke_op(mut w: Worker, ops: [f32], tables: Tables, i: u64) -> u
     if dev < 1.0 && blur <= 0.0 && dev > 0.0 {
         wid = 1.0 / s
         col = scale(c, (dev * 255.0 + 0.5).to_u32())
+        w.grad.alpha = w.grad.alpha * dev
     }
     if !w.take_shape() {
         w.poly2.clear()
@@ -593,6 +596,7 @@ pub fn Worker.run(mut w: Worker, ops: [f32], tables: Tables, pics: Pictures, fac
         w.shape_i = 0
         w.text_i = 0
         w.states.clear()
+        w.grad.on = false
         w.cur = State { area: full.meet(band), mask: -1, masks: 0, layer: false, opacity: 1.0 }
         if w.cur.area.is_empty() { w.cur.area = IRect { x0: 0, y0: 0, x1: 0, y1: 0 } }
         w.run_band(ops, tables, pics, faces)
@@ -648,6 +652,12 @@ priv fn Worker.find_dirty(mut w: Worker, ops: [f32]) -> bool {
     false
 }
 
+/// The opacity in the colour of the fill, stroke or text at `i`.
+priv fn gradient_alpha(ops: [f32], i: u64) -> f32 {
+    let op = ops[i].to_u32()
+    if op == 1 { ops[i + 11] } else if op == 2 { ops[i + 14 + ops[i + 4].to_u64()] } else if op == 3 { ops[i + 18] } else { 1.0 }
+}
+
 priv fn Worker.run_band(mut w: Worker, ops: [f32], tables: Tables, pics: Pictures, faces: Vec<font.Face>) {
     let i: u64 = 0
     let n = ops.len()
@@ -656,6 +666,7 @@ priv fn Worker.run_band(mut w: Worker, ops: [f32], tables: Tables, pics: Picture
         if op == 0 { break }
         let t0 = std.perf.now_ns()
         let start = i
+        if w.grad.on { w.grad.alpha = gradient_alpha(ops, i) }
         i = match op {
             1 => w.fill(ops, tables, i),
             2 => w.stroke_op(ops, tables, i),
@@ -674,19 +685,21 @@ priv fn Worker.run_band(mut w: Worker, ops: [f32], tables: Tables, pics: Picture
                 w.layer(ops[i + 1])
                 i + 2
             },
+            9 => w.gradient_op(ops, i),
             _ => {
                 dbg("draw: unknown command $op at $i")
                 n
             },
         }
+        if op != 9 { w.grad.on = false }
         if w.pass == 0 {
             // what the command touches, for the next frame
-            let b = if op == 8 { IRect { x0: std.i32.MIN / 2, y0: std.i32.MIN / 2, x1: std.i32.MAX / 2, y1: std.i32.MAX / 2 } } else { w.op_box }
+            let b = if op == 8 || op == 9 { IRect { x0: std.i32.MIN / 2, y0: std.i32.MIN / 2, x1: std.i32.MAX / 2, y1: std.i32.MAX / 2 } } else { w.op_box }
             w.boxes.push(b)
             w.op_box = IRect { x0: 0, y0: 0, x1: 0, y1: 0 }
         }
         let dt = std.perf.now_ns() - t0
-        if op < 9 { w.stats.ns[op] += dt }
+        if op < 10 { w.stats.ns[op] += dt }
         if w.slow_ns > 0 && dt > w.slow_ns { w.slow.push("op $op at $start: ${dt / 1000} us") }
     }
 }

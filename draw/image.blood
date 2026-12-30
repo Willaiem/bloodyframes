@@ -201,6 +201,7 @@ pub fn next_op(ops: [f32], i: u64) -> u64 {
         4 => i + 17,
         7 => skip_path(ops, i + 9),
         8 => i + 2,
+        9 => i + 17 + 5 * ops[i + 16].to_u64(),
         _ => i + 1,
     }
 }

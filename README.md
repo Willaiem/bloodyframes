@@ -29,11 +29,11 @@ Running it again skips what is already there. If LLVM is in another place, set `
 
 ## Which projects work
 
-A project is a folder with `index.html`, `compositions/` and `assets/`. The road films in 60 fps with a canvas map and GSAP are the best tested. Only the Czech film was compared with Chrome.
+A project is a folder with `index.html`, `compositions/` and `assets/`. The road films in 60 fps with a canvas map and GSAP are the best tested. The Czech film was compared with Chrome from start to end, the Austrian and the Polish one in 12 frames each from their first 95 seconds.
 
 When a page uses something that the engine cannot draw, `render.sh` names it and stops. `ANYWAY=1` renders the film without it. Missing now:
 
-- gradients, `background: url()`, inset shadows, borders other than solid
+- `background: url()`, `background-clip: text`, `mask-image`, colour hints in gradients, inset shadows, borders other than solid
 - `<video>`, `<svg>` and `<iframe>`
 - fonts of the system: text needs a font file in the project
 - list markers, `width: fit-content`, `text-wrap: pretty`

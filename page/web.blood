@@ -69,7 +69,7 @@ pub fn install_natives(mut vm: js.Vm<Page>) fails { js.JsError } {
         ("styleText", 1, wb_h_style_text), ("styleSetText", 2, wb_h_style_set_text), ("styleLength", 1, wb_h_style_length), ("styleItem", 2, wb_h_style_item),
         ("computed", 2, wb_h_computed), ("rect", 1, wb_h_rect), ("client", 1, wb_h_client), ("scroll", 1, wb_h_scroll), ("offset", 1, wb_h_offset),
         ("textRects", 2, wb_h_text_rects), ("picture", 1, wb_h_picture), ("mediaDuration", 1, wb_h_media_duration), ("matrix", 1, wb_h_matrix),
-        ("context", 2, wb_h_context), ("paintObject", 1, wb_h_paint_object), ("request", 3, wb_h_request), ("fontFace", 4, wb_h_font_face),
+        ("context", 2, wb_h_context), ("paintObject", 1, wb_h_paint_object), ("gradient", 7, wb_h_gradient), ("gradientStop", 3, wb_h_gradient_stop), ("request", 3, wb_h_request), ("fontFace", 4, wb_h_font_face),
         ("fontCheck", 1, wb_h_font_check), ("media", 1, wb_h_media), ("supports", 1, wb_h_supports), ("variables", 1, wb_h_variables),
     ]
     for (name, len, f) in fns { vm.define_method(h, name, len, f) }
@@ -482,6 +482,27 @@ priv fn wb_h_paint_object(mut vm: js.Vm<Page>, move this: js.Value, move a: js.A
     let o = vm.new_object()
     vm.set_tag(o, TAG_PAINT | k.to_u64())
     o
+}
+
+/// gradient(kind, six numbers): an object for fillStyle. Its tag is its number in Tables.grads plus 16.
+priv fn wb_h_gradient(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let g: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for k in 0..6 { g[k] = vm.arg_f64(a, k + 1) }
+    let kind = vm.arg_i32(a, 0).to_u8()
+    let o = vm.new_object()
+    vm.set_tag(o, TAG_PAINT | (vm.host.tables.grads.len() + 16))
+    vm.host.tables.grads.push(CanvasGrad { kind, g })
+    o
+}
+/// gradientStop(gradient, place, colour): false when the colour is not one.
+priv fn wb_h_gradient_stop(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let t = vm.tag(vm.arg(a, 0))
+    if t & WB_TAG_KIND != TAG_PAINT || t & WB_TAG_LOW < 16 { return wb_yes(false) }
+    let at = vm.arg_f64(a, 1)
+    let text = vm.arg_str(a, 2)
+    let .Some(c) = canvas_color(text) else { return wb_yes(false) }
+    vm.host.tables.grads[(t & WB_TAG_LOW) - 16].add(at, c)
+    wb_yes(true)
 }
 
 // ---------------------------------------------------------------- CanvasRenderingContext2D
@@ -1061,7 +1082,8 @@ priv fn wb_set_paint(mut vm: js.Vm<Page>, this: js.Value, a: js.Args, stroke: bo
     if v.is_object() {
         let t = vm.tag(v)
         if t & WB_TAG_KIND == TAG_PAINT {
-            let pnt: Paint = if t & WB_TAG_LOW == 2 { .Pattern } else { .Gradient }
+            let low = t & WB_TAG_LOW
+            let pnt: Paint = if low == 2 { .Pattern } else { .Gradient((low - 16).to_u32()) }
             if stroke { vm.host.ctxs[i].s.stroke = pnt } else { vm.host.ctxs[i].s.fill = pnt }
         }
         return wb_undef()

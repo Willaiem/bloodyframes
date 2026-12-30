@@ -7,6 +7,8 @@ pub struct Tables {
     pub strings: Vec<str> = []
     pub images: Vec<str> = []
     pub paths: Vec<Vec<f32>> = []
+    /// Gradients that scripts made for a canvas.
+    pub grads: Vec<CanvasGrad> = []
     /// Counts frames, for paths drawn in more than one.
     pub frame: u64 = 0
     /// Things a script used that are not drawn, by name, each once.
@@ -37,8 +39,8 @@ pub fn Tables.note(mut t: Tables, what: str) {
     t.unsupported.push(what.clone())
 }
 
-/// A fill or stroke style: a colour, or something the commands cannot express.
-@derive(Copy, Eq) pub enum Paint { Color(Rgba), Gradient, Pattern }
+/// A fill or stroke style: a colour, a gradient by its number in Tables.grads, or something the commands cannot express.
+@derive(Copy, Eq) pub enum Paint { Color(Rgba), Gradient(u32), Pattern }
 
 pub struct CtxState {
     pub m: Mat = IDENT
@@ -377,19 +379,27 @@ priv fn cv_inline(mut o: Vec<f32>, v: [f32]) {
     cv_extend(mut o, v)
 }
 
-/// The colour a paint gives, or .None (and a note) when it is not a colour.
+/// The colour a paint gives, black for a gradient (cv_grad then comes before the command), or .None when nothing is drawn.
 priv fn cv_paint(mut t: Tables, p: Paint) -> Option<Rgba> {
     match p {
         .Color(c) => .Some(c)
-        .Gradient => {
-            t.note("canvas gradient (createLinearGradient, createRadialGradient, createConicGradient)")
-            .None
-        }
+        .Gradient(g) => if t.grads[g.to_u64()].shows() { .Some(BLACK) } else { .None }
         .Pattern => {
             t.note("canvas pattern (createPattern)")
             .None
         }
     }
+}
+/// The gradient for the next command, if the paint is one. It lies in the coordinates of the context, not of the path.
+priv fn cv_grad(mut c: Ctx, t: Tables, p: Paint) {
+    if p is .Gradient(g) {
+        let m = c.s.m
+        t.grads[g.to_u64()].write(m, mut c.cmds)
+    }
+}
+/// A shadow takes the alpha of what is drawn, which a gradient can change from place to place.
+priv fn cv_grad_shadow(mut t: Tables, p: Paint) {
+    if p is .Gradient(g) { if !t.grads[g.to_u64()].opaque() { t.note("canvas shadow of a transparent gradient") } }
 }
 priv fn cv_checks(c: Ctx, mut t: Tables) {
     if c.s.composite != "source-over" { t.note("globalCompositeOperation ${c.s.composite}") }
@@ -405,7 +415,9 @@ priv fn cv_fill(mut c: Ctx, mut t: Tables, mut p: Path, m: Mat, evenodd: bool, k
     let .Some(col) = cv_paint(mut t, c.s.fill) else { return }
     cv_checks(c, mut t)
     let eo = if evenodd { 1.0 } else { 0.0 }
+    let paint = c.s.fill
     if cv_shadowed(c) {
+        cv_grad_shadow(mut t, paint)
         // the shadow comes from what is drawn, so it carries the paint's alpha
         c.cmds.push(1.0)
         cv_f(mut c.cmds, eo)
@@ -414,6 +426,7 @@ priv fn cv_fill(mut c: Ctx, mut t: Tables, mut p: Path, m: Mat, evenodd: bool, k
         cv_f(mut c.cmds, c.s.shadow_blur / 2.0)
         cv_path_ref(mut c.cmds, mut t, mut p, keep)
     }
+    cv_grad(mut c, t, paint)
     c.cmds.push(1.0)
     cv_f(mut c.cmds, eo)
     cv_mat(mut c.cmds, m)
@@ -436,13 +449,16 @@ priv fn cv_stroke(mut c: Ctx, mut t: Tables, mut p: Path, m: Mat, keep: bool) {
     cv_checks(c, mut t)
     if c.s.dash_offset != 0.0 && !c.s.dash.is_empty() { t.note("lineDashOffset") }
     if c.s.join == 0 && c.s.miter != 10.0 { t.note("miterLimit other than 10") }
+    let paint = c.s.stroke
     if cv_shadowed(c) {
+        cv_grad_shadow(mut t, paint)
         cv_stroke_head(mut c)
         cv_mat(mut c.cmds, cv_shadow_mat(c, m))
         cv_color(mut c.cmds, c.s.shadow, c.s.alpha * col.a)
         cv_f(mut c.cmds, c.s.shadow_blur / 2.0)
         cv_path_ref(mut c.cmds, mut t, mut p, keep)
     }
+    cv_grad(mut c, t, paint)
     cv_stroke_head(mut c)
     cv_mat(mut c.cmds, m)
     cv_color(mut c.cmds, col, c.s.alpha)
@@ -521,8 +537,13 @@ priv fn cv_restart(mut c: Ctx) {
 
 pub fn Ctx.fill_rect(mut c: Ctx, mut t: Tables, x: f64, y: f64, w: f64, h: f64) {
     if !cv_ok(x) || !cv_ok(y) || !cv_ok(w) || !cv_ok(h) || w == 0.0 || h == 0.0 { return }
-    if c.s.fill is .Color(col) {
-        if col.a >= 1.0 && c.s.alpha >= 1.0 && c.s.composite == "source-over" && c.s.filter == "none" && cv_covers(c, x, y, w, h) { cv_restart(mut c) }
+    {
+        let solid = match c.s.fill {
+            .Color(col) => col.a >= 1.0
+            .Gradient(g) => t.grads[g.to_u64()].covers()
+            .Pattern => false
+        }
+        if solid && c.s.alpha >= 1.0 && c.s.composite == "source-over" && c.s.filter == "none" && cv_covers(c, x, y, w, h) { cv_restart(mut c) }
     }
     let p = Path {}
     p.v.push(4.0)
@@ -609,7 +630,9 @@ pub fn Ctx.text(mut c: Ctx, mut t: Tables, text: str, x: f64, y0: f64, shift: f6
     let m = if squeeze < 1.0 { c.s.m.translate(x, y).scale(squeeze, 1.0).translate(0.0 - x, 0.0 - y) } else { c.s.m }
     let id = t.string(cv_text(text))
     let line = if stroke { c.s.line_width } else { 0.0 }
+    let paint = if stroke { c.s.stroke } else { c.s.fill }
     if cv_shadowed(c) {
+        cv_grad_shadow(mut t, paint)
         let sm = cv_shadow_mat(c, m)
         let sh = c.s.shadow
         let a = c.s.alpha * col.a
@@ -617,6 +640,7 @@ pub fn Ctx.text(mut c: Ctx, mut t: Tables, text: str, x: f64, y0: f64, shift: f6
         cv_text_cmd(mut c, id, x, y, sm, sh, a, line, b)
     }
     let a = c.s.alpha
+    cv_grad(mut c, t, paint)
     cv_text_cmd(mut c, id, x, y, m, col, a, line, 0.0)
     c.version += 1
 }
@@ -777,6 +801,12 @@ pub fn map_commands(src: [f32], m: Mat, alpha: f64, mut out: Vec<f32>) {
             out.push(8.0)
             cv_f(mut out, src[i + 1].to_f64() * alpha)
             i += 2
+        } else if op == 9 {
+            let e = i + 17 + 5 * src[i + 16].to_u64()
+            cv_extend(mut out, src[i..i + 4])
+            cv_map_mat(src, i + 4, m, mut out)
+            cv_extend(mut out, src[i + 10..e])
+            i = e
         } else {
             out.push(src[i])
             i += 1
