@@ -1,5 +1,4 @@
 Package {
     name: "bloodyframes"
-    version: "0.1.0"
-    ffi: Ffi { symbols: ["bf_*"] }
+    version: "0.2.0"
 }
