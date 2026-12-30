@@ -1,6 +1,6 @@
 namespace bloodyframes.repeat
 
-// repeat.exe <file with counts> < unique.h264 > film.h264
+// repeat.exe <file with counts> <file with part names> <folder with parts> > film.h264
 // The GPU encodes a picture once; this program adds the frames on which nothing moves. Line n of the file says how many
 // frames picture n stays on screen. A repeat is a normal H.264 P frame in which every block is "same as before", 11 bytes.
 // It needs a stream without B-frames (encoder option bf=0): one slice per picture, picture order type 2.
@@ -66,7 +66,7 @@ fn renumber(mut nal: [u8], s: Sps, number: u64) fails { Refused } {
 /// Position of the next 00 00 01 at or after `i`, or the length of `b`.
 fn next_start(b: [u8], from: u64) -> u64 { if from >= b.len() { b.len() } else { std.bytes.find(b, from, b.len(), [0u8, 0u8, 1u8]) } }
 
-struct State { sps: Sps, number: u64, picture: u64, frames: u64 }
+struct State { header: std.bytes.Bytes, sps: Sps, number: u64, picture: u64, frames: u64 }
 
 fn picture(mut st: State, counts: Vec<u64>, mut out: std.bytes.Bytes) fails { Refused } {
     if st.picture >= counts.len() { fail .Stream { why: "more pictures than counts" } }
@@ -81,7 +81,11 @@ fn unit(mut nal: [u8], mut st: State, counts: Vec<u64>, mut out: std.bytes.Bytes
     if kind == 12 { return } // filler
     if kind == 1 { st.number += 1; renumber(mut nal, st.sps, st.number % (1 << st.sps.fn_bits))? }
     if kind == 5 { st.number = 0 }
-    if kind == 7 { st.sps = read_sps(nal)? }
+    if kind == 7 {
+        // a player reads this only once, at the start of the film
+        if st.header.len() == 0 { st.header.push_bytes(nal) } else if st.header.view_of() != nal { fail .Stream { why: "parts from different encoders" } }
+        st.sps = read_sps(nal)?
+    }
     out.push_bytes([0u8, 0u8, 0u8, 1u8])
     out.push_bytes(nal)
     if kind == 8 { out.push_bytes([0u8, 0u8, 0u8, 1u8, 0x68u8, 0x53u8, 0x8eu8, 0x20u8]) } // parameter set 1: like set 0 but without arithmetic coding, for the repeats
@@ -106,16 +110,18 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
     provide { std.sys.Host } {
         let counts: Vec<u64> = []
         for l in std.sys.Fs.read_text(std.os.args()[0])?.lines() { if l.len() > 0 { counts.push(std.num.parse_u64(l)?) } }
-        let st = State { sps: Sps { fn_bits: 8, blocks: 0 }, number: 0, picture: 0, frames: 0 }
+        let st = State { header: std.bytes.Bytes.new(), sps: Sps { fn_bits: 8, blocks: 0 }, number: 0, picture: 0, frames: 0 }
+        let parts: Vec<str> = []
+        for l in std.sys.Fs.read_text(std.os.args()[1])?.lines() { if l.len() > 0 { parts.push(l.clone()) } }
+        let folder = std.os.args()[2]
+        let part: u64 = 0
         let b: Vec<u8> = []
-        let chunk = std.bytes.Bytes.with_capacity(1 << 20)
         let out = std.bytes.Bytes.with_capacity(1 << 24)
-        let more = true
-        while more {
-            // collect a few megabytes, so that a unit is rarely searched twice
-            let goal = b.len() + (1 << 22)
-            while more && b.len() < goal { chunk.clear(); more = std.sys.Stdio.read_in(mut chunk)? > 0; b.append_copy(std.bytes.Bytes.into_vec(move chunk)); chunk = std.bytes.Bytes.with_capacity(1 << 20) }
-            let done = units(mut b.view_of_mut(), !more, mut st, counts, mut out) catch { Refused.Stream { why } => { std.sys.Stdio.eprintln("repeat: $why"); return 1 } }
+        while part < parts.len() {
+            let file = std.sys.Fs.read("$folder/${parts[part]}.h264")?
+            b.push_bytes(file)
+            part += 1
+            let done = units(mut b.view_of_mut(), part == parts.len(), mut st, counts, mut out) catch { Refused.Stream { why } => { std.sys.Stdio.eprintln("repeat: $why"); return 1 } }
             std.sys.Stdio.write_out(out.view_of())?
             out.clear()
             b.drop_front(done)

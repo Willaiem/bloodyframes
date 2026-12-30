@@ -1,3 +1,4 @@
+mod parts;
 mod player;
 use fframes::{AudioMap, Duration, EncoderOptions, FFramesContext, Frame, RenderOptions, Shader, ShaderUniforms, Svgr, Video, YuvMatrix, cli, svgr};
 use fframes_skia_renderer::{SkiaFFramesRenderer, SkiaPipelineConcurrencyPolicy, SkiaPipelineConfig, render::CANVAS_HOOK, vulkan::SkiaVulkanCtx};
@@ -28,6 +29,8 @@ struct Flags {
     #[arg(long, global = true)] last: Option<f64>,
     /// render every distinct picture once and write here how long each stays, for repeat.exe
     #[arg(long, global = true)] repeats: Option<String>,
+    /// folder with parts of films encoded before; only the missing ones are rendered. Needs --repeats, and writes parts.txt and new.txt next to that file
+    #[arg(long, global = true)] cache: Option<String>,
     #[arg(long, default_value = ".", global = true)] project: String,
     /// h264_vulkan, h264_nvenc or libx264
     #[arg(long, default_value = "h264_vulkan", global = true)] encoder: String,
@@ -42,8 +45,9 @@ use cli::clap;
 
 fn main() -> std::process::ExitCode {
     let args = cli::parse::<Flags>(); let a = &args.app;
-    let scene = player::Scene::load(&a.film, &a.engine, &a.project, a.first, a.last, a.repeats.as_deref()); CANVAS_HOOK.set(player::draw).ok();
-    
+    let settings = format!("{} {} {}", a.encoder, a.enc, a.q);
+    let scene = player::Scene::load(&a.film, &a.engine, &a.project, a.first, a.last, a.repeats.as_deref(), a.cache.as_deref().map(|c| (c, settings.as_str()))); CANVAS_HOOK.set(player::draw).ok();
+    if scene.frames == 0 { return std::process::ExitCode::SUCCESS; }
     let film = Film { canvas: Shader::sksl("//canvas-hook"), frames: scene.frames };
     let (encoder, contexts, threads) = (a.encoder.clone(), a.contexts, a.threads);
     let gpu = if encoder.ends_with("_vulkan") { SkiaVulkanCtx::new_shared_with_encoder(1920, 1080) } else { SkiaVulkanCtx::new(1920, 1080) }.expect("Vulkan");

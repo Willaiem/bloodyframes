@@ -7,6 +7,8 @@ use fframes_skia_renderer::skia_safe::{
 };
 use std::{cell::RefCell, collections::HashMap, sync::{Mutex, OnceLock, atomic::{AtomicU64, Ordering::Relaxed}}};
 
+use crate::parts::{self, Hash, Names};
+
 /// Texts and pictures by number, written by tools/bake.mjs.
 #[derive(serde::Deserialize)]
 struct Tables { frames: usize, strings: Vec<String>, images: Vec<String> }
@@ -43,23 +45,31 @@ static SCENE: OnceLock<Scene> = OnceLock::new();
 const KEEP: usize = 300;
 
 impl Scene {
-    pub fn load(dir: &str, dll: &str, project: &str, from: f64, to: Option<f64>, repeats: Option<&str>) -> &'static Scene {
+    pub fn load(dir: &str, dll: &str, project: &str, from: f64, to: Option<f64>, repeats: Option<&str>, parts: Option<(&str, &str)>) -> &'static Scene {
         let read = |f: &str| std::fs::read(format!("{dir}/{f}")).unwrap_or_else(|e| panic!("{dir}/{f}: {e}"));
         let t: Tables = serde_json::from_slice(&read("tables.json")).expect("tables.json"); let engine = Engine::load(dll, read("film.json"));
         let h = engine.open(); let mut b = vec![0f32; ROOM]; let n = unsafe { (engine.paths)(h, b.as_mut_ptr(), ROOM) } as usize; assert!(n > 0 && n <= ROOM, "paths: {n}");
-        let (mut paths, mut i) = (Vec::new(), 0); while i < n { let k = b[i] as usize; paths.push(path(&b[i + 1..i + 1 + k])); i += 1 + k; }
-        let pictures = t.images.into_iter().map(|p| Picture { file: format!("{project}/{p}"), decoded: Mutex::new(None), used: AtomicU64::new(0) }).collect();
+        let (mut paths, mut names, mut i) = (Vec::new(), Vec::new(), 0); while i < n { let k = b[i] as usize; let v = &b[i + 1..i + 1 + k]; paths.push(path(v)); let mut q = Hash::new(); q.floats(v); names.push(q.end()); i += 1 + k; }
+        let files: Vec<String> = t.images.iter().map(|p| format!("{project}/{p}")).collect();
+        let names = parts.map(|_| Names { strings: t.strings.iter().map(|s| Hash::of(s.as_bytes())).collect(), images: parts::files(&files), paths: names });
+        let pictures = files.into_iter().map(|file| Picture { file, decoded: Mutex::new(None), used: AtomicU64::new(0) }).collect();
         let font = Data::new_copy(&std::fs::read(format!("{project}/assets/fonts/Overpass.ttf")).expect("font"));
         let first = (from * 60.0).round() as usize; let end = to.map_or(t.frames, |s| ((s * 60.0).round() as usize).min(t.frames)); assert!(end > first, "nothing to render");
         // A frame with the same commands as the one before it is drawn and encoded once. engine/repeat.blood puts the repeats back.
         let mut times: Vec<usize> = (first..end).collect();
         if let Some(file) = repeats {
-            let (mut before, mut counts) = (Vec::new(), Vec::<usize>::new()); times.clear();
+            let (mut before, mut counts) = (Vec::new(), Vec::<usize>::new()); let mut hashes = Vec::new(); times.clear();
             for f in first..end {
                 let n = engine.ask(h, f, &mut b); if b[..n] == before[..] { *counts.last_mut().unwrap() += 1; continue }
                 before.clear(); before.extend_from_slice(&b[..n]); times.push(f); counts.push(1);
+                if let Some(names) = &names { hashes.push(names.frame(&b[..n])); }
             }
             std::fs::write(file, counts.iter().map(|c| format!("{c}\n")).collect::<String>()).unwrap_or_else(|e| panic!("{file}: {e}"));
+            if let Some((cache, settings)) = parts {
+                let mut k = Hash::new(); k.add(font.as_bytes()); k.add(&std::fs::read(std::env::current_exe().unwrap()).unwrap()); k.add(settings.as_bytes());
+                let out = std::path::Path::new(file).parent().unwrap().to_str().unwrap();
+                times = parts::plan(&hashes, k.end(), cache, out).into_iter().map(|i| times[i]).collect();
+            }
         }
         SCENE.set(Scene { frames: times.len(), times, engine, paths, strings: t.strings, pictures, clock: AtomicU64::new(1), font }).ok();
         SCENE.get().unwrap()
