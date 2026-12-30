@@ -61,10 +61,11 @@ The same film at 1080p, RTX 3080 and a 20-thread processor, 30 December 2026. Ot
 
 | | with Chrome recording | now |
 |---|---|---|
-| running the page | 331 s, 6 Chrome windows, 11.4 GB on disk | 31 to 36 s |
-| whole film, first render | 446 s | 115 to 130 s |
-| again after changing one title | 446 s | 48 s |
-| again with nothing changed | 446 s | 40 s |
+| running the page | 331 s, 6 Chrome windows, 11.4 GB on disk | 28 to 32 s |
+| whole film, first render | 446 s | 117 s |
+| again after changing a file that all scenes share | 446 s | 44 s, more when the pictures change |
+| again after changing one title | 446 s | 18 to 20 s |
+| again with nothing changed | 446 s | 10 to 12 s |
 
 An earlier version of this repository rendered the Czech film in about 50 s and a changed title in 9 s, but it needed Chrome and Node, and worked only with a hand-made copy of that film's map code. It is in the git history, commit `a0bd7c5`.
 
@@ -76,7 +77,17 @@ An earlier version of this repository rendered the Czech film in about 50 s and 
 4. `repeat.exe` joins the parts and adds the frames on which nothing moves, 11 bytes each, without encoding again.
 5. ffmpeg adds the sound without encoding the picture again.
 
-Texts, pictures, fonts, the player and the encoder settings are all in the hash, so a changed part is always rendered again. Above `CACHE_GB=6` the script deletes the parts that were not used for the longest time. It is safe to delete `out/cache` by hand. `FRESH=1` encodes everything again.
+Texts, pictures, fonts, the player and the encoder settings are all in the hash, so a changed part is always rendered again. Above `CACHE_GB=6` the script deletes the parts that were not used for the longest time. It is safe to delete `out/cache` by hand. `FRESH=1` runs the page and encodes everything again.
+
+## What a re-render runs again
+
+The recording of the last two whole films (`PAGES=2`) stays in `out/pages`, about 4 GB each, with a list of every file the page read. The next render compares the files:
+
+- Nothing changed: the page does not run.
+- A composition changed: only the seconds in which it is on screen run again, if it cannot affect the rest of the film. Its scripts may only build a `gsap.timeline` and put it in `window.__timelines`, its box may not move anything around it, and its `@font-face` rules must be the same as before. Any other word such as `window` or `document` in the file means a whole run.
+- Anything else changed, such as `index.html` or a file in `assets/`: the whole page runs.
+
+As a check, a partial run also makes one frame a second of the rest again and compares it with the stored one. A difference means that the whole page runs. A change that shows for less than a second somewhere else could slip through this check, so use `FRESH=1` if a film looks wrong. In the Czech film a changed title and a changed colour of a whole scene gave the same 58,794 frames as a whole run.
 
 ## Our own renderer
 
@@ -91,7 +102,7 @@ Texts, pictures, fonts, the player and the encoder settings are all in the hash,
 | SSIM against 40 Chrome screenshots | 0.9868 | 0.9868 | |
 
 ```
-KEEP=1 bash render.sh <project> out/film.mp4        # keeps the recording in out/<project>-<number>/rec
+KEEP=1 bash render.sh <project> out/film.mp4        # keeps the working folder, the recording is in out/pages
 out/movie.exe <recording> <project> <first frame> <last frame> <output.mp4> [threads] [h264_vulkan|h264_nvenc|null] [quality]
 ```
 

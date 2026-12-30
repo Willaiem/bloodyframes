@@ -43,6 +43,8 @@ pub struct Doc {
     pub css: Styles = Styles {}
     /// Width and height of the viewport, for vw, vh and @media.
     pub view_w: f64 = 1920.0, pub view_h: f64 = 1080.0
+    /// Files the page was made from: path under the project, and a hash of the content, the size of a picture, or "-" when it cannot be read.
+    pub reads: Map<str, str> = Map.new()
 }
 
 /// Notes a feature that is valid but not supported, once.
@@ -231,7 +233,18 @@ priv fn attr_changed(mut d: Doc, n: u32, key: str) {
         set_style_text(mut d, n, text)
         return
     }
+    // clips get and lose data-hf-clip-hidden all the time: a data- attribute that no sheet names changes no style
+    if key.starts_with("data-") && d.css.ready && !sheets_name(mut d, key) { return }
     d.style_dirty = true
+}
+
+/// Whether the text of any sheet has the name, kept per name until the sheets change.
+priv fn sheets_name(mut d: Doc, key: str) -> bool {
+    if d.css.named.lookup(key) is .Some(known) { return known }
+    let found = false
+    for t in d.css.built_from { found = found || t.contains(key) }
+    d.css.named.insert(key.clone(), found)
+    found
 }
 
 /// The `class` attribute split at white space.

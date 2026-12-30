@@ -1,14 +1,77 @@
 namespace page.record
 
-// record.exe <project folder> <out folder> [first second] [last second] [threads]
+// record.exe <project folder> <out folder> [first second] [last second] [threads] [version]
 // Runs a HyperFrames project and writes the drawing commands of every frame: scene.json (fps, size, sound, and [worker, position, length]
 // of each frame), w<n>.f32 (commands) and w<n>.json (tables) per thread. A frame with the commands of the one before points to the same place.
+// With a version (any text that names this program's build) the whole film is recorded and the out folder is kept for the next time, see made.json.
+// Then only what changed runs: nothing when all files are the same, and only the seconds of the changed compositions when those keep to themselves.
+// One frame a second of the rest is made again and compared, and a difference means that the whole film runs.
 // Build: blood build page.record.main -o out/record.exe
 
-priv const CHUNK: u64 = 240 // frames a thread takes at a time
+priv const CHUNK: u64 = 60 // frames a thread takes at a time
+priv const SAMPLE: u64 = 60 // one frame in so many is compared when a part of a film is recorded
 
 @derive(Copy) priv struct At { frame: u64, pos: u64, len: u64 }
-priv struct Part { at: Vec<At>, seek: u64, paint: u64, ok: bool, notes: Vec<str>, errors: Vec<str> }
+priv struct Part { at: Vec<At>, seek: u64, paint: u64, ok: bool, notes: Vec<str>, errors: Vec<str>, marks: Vec<[u64; 2]>, reads: Map<str, str>, size: u64 }
+/// Frames to run. With `only_look` they are not written, only their marks are given.
+@derive(Copy) priv struct Job { from: u64, to: u64, only_look: bool }
+
+/// made.json: what a kept recording was made from.
+@derive(std.Json)
+priv struct Made {
+    version: str
+    files: Vec<str>
+    sums: Vec<str>
+    /// composition files, and the frames where each can be seen
+    scenes: Vec<str>
+    own: Vec<bool>
+    fonts: Vec<str>
+    from: Vec<u64>
+    to: Vec<u64>
+    /// hash of what is drawn on every SAMPLE-th frame
+    marks: Vec<str>
+    workers: u64
+    /// numbers in all command files, and in those of the last whole run
+    size: u64
+    whole: u64
+    said: Vec<str>
+}
+
+/// Hash of a frame's commands with the texts, pictures, fonts and paths themselves, not their numbers.
+priv fn mark(v: [f32], w: page.World) -> u64 {
+    let h = std.hash.Xxh64.new(0)
+    let b = std.bytes.Bytes.new()
+    let t = w.vm.host.tables
+    let i: u64 = 0
+    while i < v.len() && v[i] != 0.0 {
+        let op = v[i].to_u64()
+        let head: u64 = if op == 1 { 13 } else if op == 2 { 16 + v[i + 4].to_u64() } else if op == 7 { 9 } else if op == 8 { 2 } else { 1 }
+        for k in i..i + head { b.push_u32_le(v[k].to_bits()) }
+        i += head
+        if op == 1 || op == 2 || op == 7 {
+            if v[i] >= 0.0 {
+                for x in t.paths[v[i].to_u64()] { b.push_u32_le(x.to_bits()) }
+                i += 1
+            } else {
+                let n = 2 + v[i + 1].to_u64()
+                for k in i + 2..i + n { b.push_u32_le(v[k].to_bits()) }
+                i += n
+            }
+        } else if op == 3 {
+            b.push_str(t.strings[v[i].to_u64()])
+            let packed = v[i + 5].to_u64()
+            if packed / 1024 < w.vm.host.fonts.faces.len() { b.push_str(w.vm.host.fonts.faces[packed / 1024].file) }
+            for k in i + 1..i + 20 { b.push_u32_le((if k == i + 5 { v[k] - (packed / 1024 * 1024).to_f32() } else { v[k] }).to_bits()) }
+            i += 20
+        } else if op == 4 {
+            b.push_str(t.images[v[i].to_u64()])
+            for k in i + 1..i + 16 { b.push_u32_le(v[k].to_bits()) }
+            i += 16
+        }
+    }
+    h.update(b.view_of())
+    h.finish()
+}
 
 priv fn quoted(mut b: std.bytes.Bytes, s: str) { std.json.push_str_with(mut b, s, std.json.PutStrOptions {}) }
 priv fn list(mut b: std.bytes.Bytes, name: str, v: Vec<str>) {
@@ -21,8 +84,8 @@ priv fn list(mut b: std.bytes.Bytes, name: str, v: Vec<str>) {
 }
 
 /// Records chunks until none is left, with a page of its own.
-priv fn work(k: u64, folder: str, out: str, f0: u64, f1: u64, next: std.sync.Atomic<u64>) -> Part needs { std.sys.Fs } {
-    let r = Part { at: [], seek: 0, paint: 0, ok: false, notes: [], errors: [] }
+priv fn work(k: u64, folder: str, out: str, jobs: Vec<Job>, next: std.sync.Atomic<u64>) -> Part needs { std.sys.Fs } {
+    let r = Part { at: [], seek: 0, paint: 0, ok: false, notes: [], errors: [], marks: [], reads: Map.new(), size: 0 }
     let w = page.open(folder) catch { page.OpenError { what } => {
         r.errors.push(what)
         return r
@@ -38,10 +101,11 @@ priv fn work(k: u64, folder: str, out: str, f0: u64, f1: u64, next: std.sync.Ato
     let pos: u64 = 0
     let good = true
     loop {
-        let c = f0 + next.fetch_add(1, .Relaxed) * CHUNK
-        if c >= f1 { break }
+        let c = next.fetch_add(1, .Relaxed)
+        if c >= jobs.len() { break }
+        let job = jobs[c]
         before.clear()
-        for f in c..std.num.min(c + CHUNK, f1) {
+        for f in job.from..job.to {
             let s0 = std.perf.now_ns()
             w.seek(f.to_f64() / w.fps)
             let s1 = std.perf.now_ns()
@@ -49,6 +113,8 @@ priv fn work(k: u64, folder: str, out: str, f0: u64, f1: u64, next: std.sync.Ato
             page.paint(mut painter, mut w.vm.host, mut cmds)
             r.seek += s1 - s0
             r.paint += std.perf.now_ns() - s1
+            if f % SAMPLE == SAMPLE / 2 { r.marks.push([f, mark(cmds, w)]) }
+            if job.only_look { continue }
             if same(cmds, before) {
                 r.at.push(At { frame: f, pos: pos - cmds.len(), len: cmds.len() })
                 continue
@@ -92,6 +158,8 @@ priv fn work(k: u64, folder: str, out: str, f0: u64, f1: u64, next: std.sync.Ato
     if !good { r.errors.push("cannot write to ${out}") }
     r.ok = good
     r.notes = w.unsupported()
+    r.size = pos
+    r.reads = w.vm.host.doc.reads.clone()
     for x in w.errors { r.errors.push("script: ${x}") }
     r
 }
@@ -104,24 +172,94 @@ priv fn same(a: [f32], b: [f32]) -> bool {
     true
 }
 
+/// The kept recording in `out`, if there is one of this version.
+priv fn read_made(out: str, version: str) -> Option<Made> needs { std.sys.Fs } {
+    let t = std.sys.Fs.read_text("${out}/made.json") catch { _ => { return .None } }
+    let m: Made = std.json.decode(t) catch { _ => { return .None } }
+    if m.version != version || m.files.len() != m.sums.len() { return .None }
+    .Some(m)
+}
+
+@derive(std.Json) priv struct Places { index: Vec<Vec<u64>> }
+
+/// Frames where the changed compositions can be seen, before or after the change; none when the whole film has to run.
+priv fn changed_frames(m: Made, scenes: Vec<page.Scene>, changed: Vec<str>, fps: f64, n: u64) -> Option<Vec<bool>> {
+    let hit: Vec<bool> = Vec.filled(n, false)
+    // the others have to stay where they were
+    if scenes.len() != m.scenes.len() { return .None }
+    for i in 0..scenes.len() {
+        let (from, to) = frames_of(scenes[i], fps, n)
+        if scenes[i].file != m.scenes[i] { return .None }
+        if !changed.contains(m.scenes[i]) && (from != m.from[i] || to != m.to[i]) { return .None }
+    }
+    for c in changed {
+        let known: u64 = 0
+        let fonts = ""
+        for i in 0..m.scenes.len() {
+            if m.scenes[i] != c { continue }
+            if !m.own[i] { return .None }
+            fonts = m.fonts[i].clone()
+            known += 1
+            for f in m.from[i]..std.num.min(m.to[i], n) { hit[f] = true }
+        }
+        for s in scenes {
+            if s.file != c { continue }
+            if !s.own || s.fonts != fonts { return .None }
+            known += 1
+            let (from, to) = frames_of(s, fps, n)
+            for f in from..to { hit[f] = true }
+        }
+        if known < 2 { return .None }
+    }
+    .Some(hit)
+}
+priv fn frames_of(s: page.Scene, fps: f64, n: u64) -> (u64, u64) {
+    let from = std.f64.floor(std.f64.max(0.0, s.start) * fps).to_u64()
+    let to = std.f64.ceil(std.f64.max(0.0, s.end) * fps).to_u64() + 1
+    (if from > 0 { from - 1 } else { 0 }, std.num.min(to, n))
+}
+
+/// Runs jobs on threads whose files start at number `base`.
+priv fn run_jobs(jobs: Vec<Job>, base: u64, threads: u64, folder: str, out: str) -> Vec<Part> needs { std.sys.Fs, std.tasks.Tasks } {
+    let next = std.sync.Atomic.new(0u64)
+    let ids: Vec<u64> = []
+    for k in 0..threads { ids.push(base + k) }
+    std.tasks.par_map_dynamic(ids, 1) { k => work(k, folder, out, jobs, next) }
+}
+
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
     provide { std.sys.Host } {
         let a = std.os.args()
         if a.len() < 2 {
-            std.sys.Stdio.eprintln("record.exe <project folder> <out folder> [first second] [last second] [threads]")
+            std.sys.Stdio.eprintln("record.exe <project folder> <out folder> [first second] [last second] [threads] [version]")
             return 2
         }
         let folder = a[0].clone()
         let out = a[1].clone()
+        let version = if a.len() > 5 { a[5].clone() } else { "" }
         std.sys.Fs.make_dir_all(out)?
         let t0 = std.perf.now_ns()
+        let old: Option<Made> = if version.is_empty() { Option.None } else { read_made(out, version) }
+        let changed: Vec<str> = []
+        if old is .Some(m) {
+            for i in 0..m.files.len() {
+                if page.read_sum(folder, m.files[i], m.sums[i]) != m.sums[i] { changed.push(m.files[i].clone()) }
+            }
+            if changed.is_empty() {
+                for x in m.said { std.sys.Stdio.eprintln(x) }
+                std.sys.Stdio.eprintln("PAGE nothing changed, checked ${m.files.len()} files in ${(std.perf.now_ns() - t0) / 1000000} ms")
+                return 0
+            }
+        }
         // the size, length and sound of the film
         let w = page.open(folder) catch { page.OpenError { what } => {
             std.sys.Stdio.eprintln(what)
             return 1
         } }
-        let first = if a.len() > 2 { std.num.parse_f64(a[2])? } else { 0.0 }
-        let last = if a.len() > 3 { std.num.parse_f64(a[3])? } else { w.length }
+        w.vm.host.ensure_layout()
+        let whole_film = !version.is_empty()
+        let first = if a.len() > 2 && !whole_film { std.num.parse_f64(a[2])? } else { 0.0 }
+        let last = if a.len() > 3 && !whole_film { std.num.parse_f64(a[3])? } else { w.length }
         let threads: u64 = if a.len() > 4 { std.num.parse_u64(a[4])? } else { 1 }
         let f0 = std.f64.round(first * w.fps).to_u64()
         let f1 = std.f64.round(std.f64.min(last, w.length) * w.fps).to_u64()
@@ -129,28 +267,93 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
             std.sys.Stdio.eprintln("no frames between ${first} and ${last} s")
             return 1
         }
-        let next = std.sync.Atomic.new(0u64)
-        let ids: Vec<u64> = []
-        for k in 0..threads { ids.push(k) }
-        let parts = provide { std.tasks.PoolTasks } {
-            std.tasks.par_map_dynamic(ids, 1) { k => work(k, folder, out, f0, f1, next) }
-        }
         let n = f1 - f0
+        let scenes = if whole_film { w.scenes() } else { [] }
         let where: Vec<[u64; 3]> = Vec.filled<[u64; 3]>(n, [0, 0, 0])
+        let marks: Vec<str> = Vec.filled((n + SAMPLE - 1) / SAMPLE, "")
+        let reads: Map<str, str> = Map.new()
+        let parts: Vec<Part> = []
+        let base: u64 = 0
+        let size: u64 = 0
+        let whole: u64 = 0
+        let ran = n
+        // until made.json is written again nothing in the folder may be reused
+        if whole_film { std.sys.Fs.write("${out}/made.json", [])? }
+        if old is .Some(m) {
+            let hit: Option<Vec<bool>> = if m.said.is_empty() && m.workers < 64 && m.size < m.whole * 2 { changed_frames(m, scenes, changed, w.fps, n) } else { Option.None }
+            if hit is .Some(h) {
+                let text = std.sys.Fs.read_text("${out}/scene.json")?
+                let places: Places = std.json.decode(text) catch { _ => { Places { index: [] } } }
+                if places.index.len() == n && m.marks.len() == marks.len() {
+                    let jobs: Vec<Job> = []
+                    let f: u64 = 0
+                    ran = 0
+                    while f < n {
+                        if h[f] {
+                            let to = f
+                            while to < n && h[to] && to - f < CHUNK { to += 1 }
+                            jobs.push(Job { from: f, to, only_look: false })
+                            ran += to - f
+                            f = to
+                        } else {
+                            if f % SAMPLE == SAMPLE / 2 { jobs.push(Job { from: f, to: f + 1, only_look: true }) }
+                            f += 1
+                        }
+                    }
+                    parts = provide { std.tasks.PoolTasks } { run_jobs(jobs, m.workers, threads, folder, out) }
+                    let same_rest = true
+                    for q in parts {
+                        same_rest = same_rest && q.ok && q.errors.is_empty()
+                        for x in q.marks { if !h[x[0]] && m.marks[x[0] / SAMPLE] != "${x[1]}" { same_rest = false } }
+                    }
+                    if same_rest {
+                        base = m.workers
+                        size = m.size
+                        whole = m.whole
+                        for i in 0..n { where[i] = [places.index[i][0], places.index[i][1], places.index[i][2]] }
+                        for i in 0..marks.len() { marks[i] = m.marks[i].clone() }
+                        for i in 0..m.files.len() { if !changed.contains(m.files[i]) { reads.insert(m.files[i].clone(), m.sums[i].clone()) } }
+                    } else {
+                        std.sys.Stdio.eprintln("PAGE the change shows in other parts of the film too, running all of it")
+                        parts = []
+                    }
+                }
+            }
+        }
+        if parts.is_empty() {
+            ran = n
+            // command files of earlier runs
+            for k in threads..64 + threads { if whole_film && std.sys.Fs.exists("${out}/w${k}.f32")? { std.sys.Fs.write("${out}/w${k}.f32", [])? } }
+            let jobs: Vec<Job> = []
+            let f = f0
+            while f < f1 {
+                jobs.push(Job { from: f, to: std.num.min(f + CHUNK, f1), only_look: false })
+                f += CHUNK
+            }
+            parts = provide { std.tasks.PoolTasks } { run_jobs(jobs, 0, threads, folder, out) }
+        }
         let seek: u64 = 0
         let paint: u64 = 0
         let ok = true
+        let bad = false
         let said: Vec<str> = []
         for k in 0..parts.len() {
-            for x in parts[k].at { where[x.frame - f0] = [k, x.pos, x.len] }
+            for x in parts[k].at { where[x.frame - f0] = [base + k, x.pos, x.len] }
+            if whole_film { for x in parts[k].marks { marks[x[0] / SAMPLE] = "${x[1]}" } }
+            for q in parts[k].reads.keys_view() { reads.insert(q.clone(), parts[k].reads.lookup(q) ?? "-") }
             seek += parts[k].seek
             paint += parts[k].paint
+            size += parts[k].size
             ok = ok && parts[k].ok
             for x in parts[k].notes { if !said.contains("NOT SUPPORTED ${x}") { said.push("NOT SUPPORTED ${x}") } }
-            for x in parts[k].errors { if !said.contains("ERROR ${x}") { said.push("ERROR ${x}") } }
+            for x in parts[k].errors {
+                bad = true
+                if !said.contains("ERROR ${x}") { said.push("ERROR ${x}") }
+            }
         }
+        let workers = base + threads
         let b = std.bytes.Bytes.new()
-        b.push_str("{\"frames\":${n},\"workers\":${threads},\"first\":${f0},\"fps\":${w.fps},\"width\":${w.width},\"height\":${w.height},\"audio\":[")
+        b.push_str("{\"frames\":${n},\"workers\":${workers},\"first\":${f0},\"fps\":${w.fps},\"width\":${w.width},\"height\":${w.height},\"audio\":[")
         for i in 0..w.media.len() {
             let m = w.media[i]
             if i > 0 { b.push_byte(',') }
@@ -186,6 +389,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
             mix.push(",aformat=sample_rates=48000:channel_layouts=stereo,adelay=${std.f64.round(std.f64.max(0.0, m.start - from) * 1000.0).to_u64()}:all=1[a${heard}];\n")
             heard += 1
         }
+        std.sys.write_text("${out}/mix.txt", "")?
         if heard > 0 {
             for i in 0..heard { mix.push("[a${i}]") }
             let long = n.to_f64() / w.fps
@@ -193,8 +397,24 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
             std.sys.write_text("${out}/inputs.txt", inputs)?
             std.sys.write_text("${out}/mix.txt", mix)?
         }
+        if whole_film && ok && !bad {
+            let m = Made { version, files: [], sums: [], scenes: [], own: [], fonts: [], from: [], to: [], marks, workers, size, whole: if whole > 0 { whole } else { size }, said: said.clone() }
+            for q in reads.keys_view() {
+                m.files.push(q.clone())
+                m.sums.push(reads.lookup(q) ?? "-")
+            }
+            for x in scenes {
+                let (from, to) = frames_of(x, w.fps, n)
+                m.scenes.push(x.file.clone())
+                m.own.push(x.own)
+                m.fonts.push(x.fonts.clone())
+                m.from.push(from)
+                m.to.push(to)
+            }
+            std.sys.write_text("${out}/made.json", std.json.encode(m))?
+        }
         for x in said { std.sys.Stdio.eprintln(x) }
-        std.sys.Stdio.eprintln("PAGE ${n} frames in ${(std.perf.now_ns() - t0) / 1000000} ms, seek ${seek / n / 1000} us, paint ${paint / n / 1000} us a frame")
+        std.sys.Stdio.eprintln("PAGE ${ran} of ${n} frames in ${(std.perf.now_ns() - t0) / 1000000} ms, seek ${seek / std.num.max(ran, 1) / 1000} us, paint ${paint / std.num.max(ran, 1) / 1000} us a frame")
         if ok { 0 } else { 1 }
     }
 }

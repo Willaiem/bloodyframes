@@ -119,3 +119,41 @@ test "canvas calls from a script reach the commands" {
     let f: u64 = 21
     assert c[f] == 1.0 && c[f + 13] == -1.0 && c[f + 15] == 6.0 && c[f + 16] == 5.0 && c[f + 17] == 6.0 && c[f + 18] == 4.0
 }
+
+test "a data- attribute restyles only when a sheet names it" {
+    let p = Page.new(parse_html("<html><head><style>[data-on]{color:red}</style></head><body><p id=a>x</p></body></html>"), ".")
+    p.ensure_layout()
+    let a = p.doc.by_id("a")
+    p.set_attr(a, "data-hf-clip-hidden", "true")
+    assert !p.doc.style_dirty
+    p.set_attr(a, "data-on", "1")
+    assert p.doc.style_dirty
+    assert p.computed(a, "color") == "rgb(255, 0, 0)"
+}
+
+test "only a composition that keeps to itself can be recorded alone" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("bf-scenes")?.keep().replace("\\", "/")
+        std.sys.Fs.make_dir_all("${root}/compositions")?
+        let hosts = ""
+        for x in ["alone", "shared", "flow"] {
+            hosts.push("<div data-composition-id=\"$x\" data-composition-src=\"compositions/$x.html\" data-start=\"2\" data-duration=\"5\"></div>")
+            let place = if x == "flow" { "relative" } else { "absolute" }
+            let script = if x == "shared" { "window.count = 1" } else { "window.__timelines = window.__timelines || {}" }
+            std.sys.write_text("${root}/compositions/$x.html", "<template><style>#root{position:$place}</style><div id=\"root\" data-composition-id=\"$x\" data-width=\"640\" data-height=\"360\"><p>hi</p></div><script>$script</script></template>")?
+        }
+        std.sys.write_text("${root}/index.html", "<html><body><div id=\"root\" data-composition-id=\"main\" data-start=\"0\" data-duration=\"20\" data-width=\"640\" data-height=\"360\">$hosts</div></body></html>")?
+        let w = open(root)?
+        w.vm.host.ensure_layout()
+        let s = w.scenes()
+        assert s.len() == 3
+        assert s[0].file == "compositions/alone.html" && s[0].start == 2.0 && s[0].end == 7.0 && s[0].own
+        assert !s[1].own
+        assert !s[2].own
+        // files are remembered with their content
+        let was = w.vm.host.doc.reads.lookup("compositions/alone.html") ?? ""
+        assert was != "" && read_sum(root, "compositions/alone.html", was) == was
+        std.sys.write_text("${root}/compositions/alone.html", "other")?
+        assert read_sum(root, "compositions/alone.html", was) != was
+    }
+}

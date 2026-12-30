@@ -12,6 +12,8 @@ pub struct Styles {
     /// texts of the sheets the index was built from, to see when they change
     pub built_from: Vec<str> = []
     pub built_w: f64 = 0.0, pub built_h: f64 = 0.0
+    /// attribute names looked up in those texts
+    pub named: Map<str, bool> = Map.new()
     pub entries: Vec<KEntry> = []
     pub ldecls: Vec<LDecl> = []
     pub by_id: Map<str, Vec<u32>> = Map.new()
@@ -278,6 +280,7 @@ priv fn k_prepare(mut d: Doc) {
     }
     d.sheets = sheets
     d.css.built_from = texts
+    d.css.named = Map.new()
     d.css.built_w = d.view_w
     d.css.built_h = d.view_h
     d.css.entries.clear()
