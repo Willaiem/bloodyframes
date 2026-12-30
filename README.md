@@ -4,15 +4,33 @@ Renders the road films without recording Chrome. A Blood program computes what i
 
 ```
 bash render.sh <film folder> <output.mp4> [first s] [last s]
-bash render.sh ../hyperframes/czechia-motorways out/czechia.mp4
-SOUND=mix.m4a bash render.sh ../hyperframes/czechia-motorways out/czechia.mp4
+bash render.sh path/to/czechia-motorways out/czechia.mp4
+SOUND=mix.m4a bash render.sh path/to/czechia-motorways out/czechia.mp4
 ```
 
 No preview server is needed. A whole film gets the sound from the film's `renders/dzwiek.m4a`, or from `SOUND`. A piece has no sound. The log is next to the output file.
 
-## Needs
+## Setup
 
-Windows, Blood 0.0.26 with Clang, Rust, Node, ffmpeg, Chrome and a graphics card with Vulkan video encoding. The scripts also expect the fframes sources and `env.sh` in `../hyperframes/austria-fframes`, and the films in `../hyperframes`. Neither is part of this repository. Build once with `bash build.sh`.
+```
+git clone https://github.com/Willaiem/bloodyframes
+cd bloodyframes
+bash setup.sh
+```
+
+Install these first: Git for Windows (the scripts run in Git Bash), Node.js, Rust, Blood 0.0.26, LLVM with clang, and Google Chrome. The graphics card needs Vulkan video encoding for H.264. It was tested on Windows 11 with an RTX 3080.
+
+`setup.sh` puts everything else in this folder, in fixed versions, and builds the programs:
+
+- fframes 1.5.0 from GitHub, with the small changes in `patches/fframes.patch`
+- FFmpeg 9.0 for Windows, an 86 MB download that is checked against its SHA-256
+- `puppeteer-core`, which controls Chrome
+
+This takes a few minutes and about 3 GB of disk space. Running it again skips what is already there.
+
+If LLVM or Chrome is in another place, set `LIBCLANG_PATH` to the LLVM `bin` folder or `CHROME` to `chrome.exe`.
+
+A film is a folder in the HyperFrames project format, with `index.html`, `compositions/` and `assets/`. No film is included here. The HyperFrames program is not needed for rendering.
 
 ## Speed
 
@@ -55,12 +73,12 @@ The Slovak film stops at line 13. The Croatian, Greek, Romanian and Serbian engi
 
 1. Port the differing lines to `engine/film.blood` or `engine/draw.blood`, and update the template.
 2. Run `bash build.sh`.
-3. Record the film the old way with `../hyperframes/polska-fframes/tools/record.mjs`, and check it with `python tools/compare.py out/<film> <recording> 11`. It must print `different: none`.
+3. Record the film the old way, with the Chrome recorder of the previous pipeline (`record.mjs`, not included here), and check it with `python tools/compare.py out/<film> <recording> 11`. It must print `different: none`.
 
 For a new film, copy the Czech `map-engine.js` and change only its values.
 
 ## Other files
 
-- `build.sh` builds everything. Run it after a change in `engine/` or `player/`.
+- `env.sh` sets the paths, `setup.sh` gets the dependencies and `build.sh` builds everything. Run `build.sh` after a change in `engine/` or `player/`.
 - `tools/measure.ps1` writes processor, memory and GPU use to a CSV file.
 - `render.sh` settings: `Q=22` quality, `C=4` contexts, `T=4` threads, `KEEP=1` keeps the temporary files. The renderer runs at below normal priority.
