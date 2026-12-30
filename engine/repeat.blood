@@ -1,0 +1,142 @@
+namespace bloodyframes.repeat
+
+// repeat.exe <file with counts> < unique.h264 > film.h264
+// The GPU encodes a picture once; this program adds the frames on which nothing moves. Line n of the file says how many
+// frames picture n stays on screen. A repeat is a normal H.264 P frame in which every block is "same as before", 11 bytes.
+// It needs a stream without B-frames (encoder option bf=0): one slice per picture, picture order type 2.
+
+struct Bits { b: Vec<u8>, at: u64 }
+fn Bits.u(mut r: Bits, n: u64) -> u64 { let v: u64 = 0; for _i in 0..n { v = v * 2 + ((r.b[r.at / 8].to_u64() >> (7 - r.at % 8)) & 1); r.at += 1 }; v }
+fn Bits.ue(mut r: Bits) -> u64 { let n: u64 = 0; while r.u(1) == 0 { n += 1 }; (1 << n) - 1 + r.u(n) }
+
+struct Writer { b: Vec<u8>, acc: u64, n: u64 }
+fn Writer.u(mut w: Writer, v: u64, n: u64) { for i in 0..n { w.acc = w.acc * 2 + ((v >> (n - 1 - i)) & 1); w.n += 1; if w.n == 8 { w.b.push(w.acc.to_u8()); w.acc = 0; w.n = 0 } } }
+fn Writer.ue(mut w: Writer, v: u64) { let n: u64 = 0; while ((v + 1) >> (n + 1)) > 0 { n += 1 }; w.u(0, n); w.u(v + 1, n + 1) }
+
+pub enum Refused { Stream { why: str } }
+struct Sps { fn_bits: u64, blocks: u64 }
+
+/// Reads what the inserted frames need. `nal` starts at the header byte.
+fn read_sps(nal: [u8]) -> Sps fails { Refused } {
+    let clean: Vec<u8> = []
+    for i in 1..nal.len() { if i > 2 && nal[i] == 3 && nal[i - 1] == 0 && nal[i - 2] == 0 { continue }; clean.push(nal[i]) }
+    for _i in 0..8 { clean.push(255) }
+    let r = Bits { b: move clean, at: 0 }
+    let profile = r.u(8)
+    r.u(16)
+    r.ue()
+    if profile == 100 { let chroma = r.ue(); r.ue(); r.ue(); r.u(1); if chroma != 1 || r.u(1) != 0 { fail .Stream { why: "a colour format other than 4:2:0" } } } else if profile != 77 && profile != 66 { fail .Stream { why: "an unknown profile" } }
+    let bits = r.ue() + 4
+    if r.ue() != 2 { fail .Stream { why: "B-frames are on, render with bf=0" } }
+    r.ue()
+    r.u(1)
+    let w = r.ue() + 1
+    let h = r.ue() + 1
+    if r.u(1) != 1 { fail .Stream { why: "interlaced video" } }
+    Sps { fn_bits: bits, blocks: w * h }
+}
+
+/// A frame in which every block is skipped, coded with parameter set 1 (added below).
+fn same_frame(s: Sps, number: u64) -> Vec<u8> {
+    let w = Writer { b: [0, 0, 0, 1, 0x61], acc: 0, n: 0 }
+    w.ue(0); w.ue(0); w.ue(1); w.u(number, s.fn_bits) // first block, P, parameter set, frame number
+    w.u(0, 2); w.u(1, 1); w.ue(1); w.ue(0); w.ue(0) // the frame before is no longer needed as a reference
+    w.ue(0); w.ue(s.blocks); w.u(1, 1) // same quantizer, skip all blocks, end
+    while w.n != 0 { w.u(0, 1) }
+    w.b
+}
+
+/// Writes a new frame number into a P frame. The bytes in question can never look like a start code: each holds a set bit.
+fn renumber(mut nal: [u8], s: Sps, number: u64) fails { Refused } {
+    let head: Vec<u8> = []
+    for i in 1..std.num.min(nal.len(), 8) { head.push(nal[i]) }
+    let r = Bits { b: move head, at: 0 }
+    if r.ue() != 0 { fail .Stream { why: "more than one slice in a picture" } }
+    let kind = r.ue()
+    if kind % 5 != 0 || r.ue() != 0 { fail .Stream { why: "a picture that is not a P frame" } }
+    let at = r.at + 8
+    for i in 0..s.fn_bits {
+        let p = at + i
+        let mask: u8 = 128u8 >> (p % 8).to_u8()
+        nal[p / 8] = if ((number >> (s.fn_bits - 1 - i)) & 1) == 1 { nal[p / 8] | mask } else { nal[p / 8] & (255u8 ^ mask) }
+    }
+    for i in 1..(at + s.fn_bits) / 8 + 1 { if nal[i] == 0 { fail .Stream { why: "an unusual frame header" } } }
+}
+
+/// Position of the next 00 00 01 at or after `i`, or the length of `b`.
+fn next_start(b: [u8], from: u64) -> u64 { if from >= b.len() { b.len() } else { std.bytes.find(b, from, b.len(), [0u8, 0u8, 1u8]) } }
+
+struct State { sps: Sps, number: u64, picture: u64, frames: u64 }
+
+fn picture(mut st: State, counts: Vec<u64>, mut out: std.bytes.Bytes) fails { Refused } {
+    if st.picture >= counts.len() { fail .Stream { why: "more pictures than counts" } }
+    for _i in 1..counts[st.picture] { st.number += 1; out.push_bytes(same_frame(st.sps, st.number % (1 << st.sps.fn_bits))) }
+    st.frames += counts[st.picture]
+    st.picture += 1
+}
+
+/// One unit of the stream, without its start code.
+fn unit(mut nal: [u8], mut st: State, counts: Vec<u64>, mut out: std.bytes.Bytes) fails { Refused } {
+    let kind = nal[0] & 31
+    if kind == 12 { return } // filler
+    if kind == 1 { st.number += 1; renumber(mut nal, st.sps, st.number % (1 << st.sps.fn_bits))? }
+    if kind == 5 { st.number = 0 }
+    if kind == 7 { st.sps = read_sps(nal)? }
+    out.push_bytes([0u8, 0u8, 0u8, 1u8])
+    out.push_bytes(nal)
+    if kind == 8 { out.push_bytes([0u8, 0u8, 0u8, 1u8, 0x68u8, 0x53u8, 0x8eu8, 0x20u8]) } // parameter set 1: like set 0 but without arithmetic coding, for the repeats
+    if kind == 1 || kind == 5 { picture(mut st, counts, mut out)? }
+}
+
+/// Handles all whole units in `b` and returns how many bytes are done. `last`: nothing comes after `b`.
+fn units(mut b: [u8], last: bool, mut st: State, counts: Vec<u64>, mut out: std.bytes.Bytes) -> u64 fails { Refused } {
+    let at = next_start(b, 0)
+    while at < b.len() {
+        let next = next_start(b, at + 3)
+        if next == b.len() && !last { return at }
+        let end = next
+        while end > at + 3 && b[end - 1] == 0 { end -= 1 } // zeros before a start code belong to it
+        if end > at + 3 { unit(mut b[at + 3..end], mut st, counts, mut out)? }
+        at = next
+    }
+    b.len()
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host } {
+        let counts: Vec<u64> = []
+        for l in std.sys.Fs.read_text(std.os.args()[0])?.lines() { if l.len() > 0 { counts.push(std.num.parse_u64(l)?) } }
+        let st = State { sps: Sps { fn_bits: 8, blocks: 0 }, number: 0, picture: 0, frames: 0 }
+        let b: Vec<u8> = []
+        let chunk = std.bytes.Bytes.with_capacity(1 << 20)
+        let out = std.bytes.Bytes.with_capacity(1 << 24)
+        let more = true
+        while more {
+            // collect a few megabytes, so that a unit is rarely searched twice
+            let goal = b.len() + (1 << 22)
+            while more && b.len() < goal { chunk.clear(); more = std.sys.Stdio.read_in(mut chunk)? > 0; b.append_copy(std.bytes.Bytes.into_vec(move chunk)); chunk = std.bytes.Bytes.with_capacity(1 << 20) }
+            let done = units(mut b.view_of_mut(), !more, mut st, counts, mut out) catch { Refused.Stream { why } => { std.sys.Stdio.eprintln("repeat: $why"); return 1 } }
+            std.sys.Stdio.write_out(out.view_of())?
+            out.clear()
+            b.drop_front(done)
+        }
+        if st.picture != counts.len() { std.sys.Stdio.eprintln("repeat: ${st.picture} pictures in the stream, ${counts.len()} expected"); return 1 }
+        std.sys.Stdio.eprintln("${st.picture} pictures, ${st.frames} frames")
+        0
+    }
+}
+
+test "a repeat for 1080p has the expected bits" {
+    let f = same_frame(Sps { fn_bits: 8, blocks: 8160 }, 5)
+    assert f == [0u8, 0u8, 0u8, 1u8, 0x61u8, 0xd0u8, 0x29u8, 0x5cu8, 0x00u8, 0x3fu8, 0xc3u8]
+}
+
+test "start codes are found at every offset" {
+    for n in 0..7 {
+        let b: Vec<u8> = []
+        for _i in 0..n { b.push(9) }
+        for x in [0u8, 0u8, 1u8, 7u8] { b.push(x) }
+        assert next_start(b, 0) == n
+        assert next_start(b, n + 1) == b.len()
+    }
+}
