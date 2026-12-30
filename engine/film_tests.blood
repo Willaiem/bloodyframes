@@ -1,0 +1,21 @@
+namespace bloodyframes
+
+fn near(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 0.000001 }
+
+test "easing meets its ends and middle" {
+    assert near(in_out(0.0), 0.0) && near(in_out(0.5), 0.5) && near(in_out(1.0), 1.0)
+    assert near(ease_out(0.5), 0.875)
+    assert near(smooth(2.0, 4.0, 3.0), 0.5) && near(smooth(2.0, 4.0, 9.0), 1.0)
+}
+
+test "a point along a piece" {
+    let p: Vec<f64> = [0.0, 0.0, 10.0, 0.0, 10.0, 10.0]
+    let c: Vec<f64> = [0.0, 10.0, 20.0]
+    let q = at(p, c, 15.0)
+    assert near(q[0], 10.0) && near(q[1], 5.0)
+}
+
+test "tiles have different keys" {
+    assert tile_key(8, 134, 84) != tile_key(8, 84, 134)
+    assert tile_key(5, -1, 3) == std.u64.MAX
+}

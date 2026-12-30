@@ -1,0 +1,264 @@
+namespace bloodyframes
+
+// The film as tools/bake.mjs writes it. Texts, pictures and roads are numbers that point into its tables.
+
+@derive(std.Json) pub struct Film {
+    total: f64, w: f64, ox: f64, oy: f64, intro: f64, home: Vec<f64>, over: Vec<f64>, focus: Vec<f64>, rho: f64, target: f64, outro: f64
+    cam: Vec<Vec<f64>>, warn: Vec<Vec<f64>>, border: Vec<Vec<f64>>, tot: Vec<Vec<f64>>, tiles: Vec<Vec<i64>>
+    num0: u64, year0: u64, widths: Vec<f64>, texts: Vec<u64>
+    y1: f64, yb: f64, ye: f64, fb: f64, iz: f64, ivx: f64, ivy: f64
+    ui: Vec<Vec<f64>>, uo: Vec<Vec<f64>>, uolast: Vec<Vec<f64>>, un: Vec<Vec<f64>>, ut: Vec<Vec<f64>>, uc: Vec<Vec<f64>>, ticks: Vec<f64>
+    roads: Vec<Road>, periods: Vec<Period>, stops: Vec<StopIn>, labels: Vec<Label>, eases: Vec<Vec<f64>>, clips: Vec<Clip>
+}
+@derive(std.Json) pub struct Road { text: u64, len: f64, width: f64, color: Vec<f64> }
+@derive(std.Json) pub struct Period { start: f64, over: f64, inn: f64, end: f64, first: u64 }
+@derive(std.Json) pub struct Sign { r: u64, v: Vec<f64>, tb: f64 }
+@derive(std.Json) pub struct Own { r: u64, ix: Vec<u64> }
+@derive(std.Json) pub struct StopIn {
+    np: bool, nd: bool, good: bool, dash: bool, wk: bool, kp: f64, r: u64, k: u64, y: f64, p: i64, net: f64, t0: f64, d0: f64, d1: f64, e: f64, card: f64
+    bg: Vec<Sign>, own: Vec<Own>, g: Vec<Vec<f64>>, legs: Vec<Vec<f64>>, named: Vec<u64>
+}
+@derive(std.Json) pub struct Label { text: u64, len: f64, x: f64, y: f64, sz: f64, zm: f64, ps: u64 }
+@derive(std.Json) pub struct Tween { prop: u64, start: f64, dur: f64, has_from: bool, from: f64, to: f64, ease: u64 }
+@derive(std.Json) pub struct Node { ox: f64, oy: f64, bx: Vec<f64>, tweens: Vec<Tween> }
+@derive(std.Json) pub struct Clip { start: f64, end: f64, ops: Vec<f64>, mats: Vec<u64>, toks: Vec<u64>, nodes: Vec<Node> }
+
+// Kinds of roads
+pub const E: u64 = 1
+pub const J: u64 = 2
+pub const B: u64 = 3
+pub const P: u64 = 4
+pub const H: u64 = 5
+pub const U: u64 = 6
+
+/// One shot: its pieces as points, the length along them, and what touches its ends.
+pub struct Shot {
+    parts: Vec<Vec<f64>>, cum: Vec<Vec<f64>>, len: f64, x0: f64, y0: f64, x1: f64, y1: f64
+    ends: Vec<End>, legs: Vec<[f64; 4]>, pt: Vec<[f64; 2]>, plan: bool, base: [f64; 3], pc: [f64; 3]
+}
+pub struct End { x: f64, y: f64, nb: Vec<u64> }
+/// A shot, or its share of one road number: a candidate for the shield in the summary.
+pub struct Share { r: u64, k: u64, p: i64, len: f64, mx: f64, my: f64, pts: Vec<f64> }
+pub struct Place { r: u64, x: f64, y: f64 }
+
+pub struct Movie {
+    f: Film, s: Vec<Shot>, shares: Vec<Share>, cam: Vec<Vec<f64>>, v0: [f64; 3], tiles: Map<u64, u64>, curve: Vec<[f64; 2]>, ym: Vec<f64>, nb: u64
+    ms: f64, mx: f64, my: f64, paths: Vec<f32>, npaths: u64, o: Vec<f32>, places: Vec<Place>, places_at: [f64; 4]
+}
+
+pub fn clamp01(x: f64) -> f64 { if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } }
+pub fn clampf(x: f64, a: f64, b: f64) -> f64 { if x < a { a } else if x > b { b } else { x } }
+pub fn lerp(a: f64, b: f64, k: f64) -> f64 { a + (b - a) * k }
+pub fn cube(x: f64) -> f64 { x * x * x }
+pub fn in_out(k: f64) -> f64 { if k < 0.5 { 4.0 * k * k * k } else { 1.0 - cube(-2.0 * k + 2.0) / 2.0 } }
+pub fn ease_out(k: f64) -> f64 { 1.0 - cube(1.0 - k) }
+pub fn smooth(a: f64, b: f64, x: f64) -> f64 { let k = clamp01((x - a) / (b - a)); k * k * (3.0 - 2.0 * k) }
+pub fn hyp(x: f64, y: f64) -> f64 { std.f64.sqrt(x * x + y * y) }
+pub fn mix(a: [f64; 3], b: [f64; 3], k: f64) -> [f64; 3] { [lerp(a[0], b[0], k), lerp(a[1], b[1], k), lerp(a[2], b[2], k)] }
+
+fn unpack(g: Vec<f64>) -> Vec<f64> {
+    let o: Vec<f64> = Vec.with_capacity<f64>(g.len())
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let i: u64 = 0
+    while i < g.len() { x += g[i]; y += g[i + 1]; o.push(x / 100.0); o.push(y / 100.0); i += 2 }
+    o
+}
+fn thin(p: Vec<f64>, eps: f64) -> Vec<f64> {
+    let o: Vec<f64> = []
+    let lx = p[0]
+    let ly = p[1]
+    o.push(lx); o.push(ly)
+    let i: u64 = 2
+    while i + 2 < p.len() {
+        if hyp(p[i] - lx, p[i + 1] - ly) > eps { lx = p[i]; ly = p[i + 1]; o.push(lx); o.push(ly) }
+        i += 2
+    }
+    o.push(p[p.len() - 2]); o.push(p[p.len() - 1])
+    o
+}
+/// The point at distance d along a piece.
+pub fn at(p: Vec<f64>, c: Vec<f64>, d: f64) -> [f64; 2] {
+    let i: u64 = 1
+    while i + 1 < c.len() && c[i] < d { i += 1 }
+    let k = clamp01((d - c[i - 1]) / std.f64.max(0.000000001, c[i] - c[i - 1]))
+    [lerp(p[2 * i - 2], p[2 * i], k), lerp(p[2 * i - 1], p[2 * i + 1], k)]
+}
+fn trace(mut o: Vec<f32>, p: Vec<f64>) {
+    let i: u64 = 0
+    while i < p.len() { o.push(if i == 0 { 0.0f32 } else { 1.0f32 }); o.push(p[i].to_f32()); o.push(p[i + 1].to_f32()); i += 2 }
+}
+fn table(mut paths: Vec<f32>, v: Vec<f32>) { paths.push(v.len().to_f32()); for x in v { paths.push(x) } }
+fn touches(q: Vec<Vec<f64>>, x: f64, y: f64) -> bool {
+    for g in q {
+        let i: u64 = 2
+        while i < g.len() {
+            let dx = g[i] - g[i - 2]
+            let dy = g[i + 1] - g[i - 1]
+            let l = dx * dx + dy * dy
+            if l == 0.0 { l = 0.000000001 }
+            let k = clamp01(((x - g[i - 2]) * dx + (y - g[i - 1]) * dy) / l)
+            if hyp(x - g[i - 2] - k * dx, y - g[i - 1] - k * dy) < 0.35 { return true }
+            i += 2
+        }
+    }
+    false
+}
+fn last_of(c: Vec<f64>) -> f64 { c[c.len() - 1] }
+
+fn intro_view(f: Film, z: f64) -> [f64; 3] { [f.over[0] - f.ivx / z, f.over[1] + f.ivy / z, z] }
+
+/// Everything that does not depend on time. Path table: 2i is shot i in full, 2i+1 simplified, then land, border, time line.
+pub fn Movie.build(move f: Film) -> Movie {
+    let s: Vec<Shot> = []
+    let paths: Vec<f32> = []
+    let v: Vec<f32> = []
+    for q in f.stops {
+        let parts: Vec<Vec<f64>> = []
+        let cum: Vec<Vec<f64>> = []
+        let len: f64 = 0.0
+        let x0: f64 = 1000000000.0
+        let y0: f64 = 1000000000.0
+        let x1: f64 = -1000000000.0
+        let y1: f64 = -1000000000.0
+        v.clear()
+        let low: Vec<f32> = []
+        for g in q.g {
+            let p = unpack(g)
+            let c: Vec<f64> = [0.0]
+            let i: u64 = 0
+            while i < p.len() {
+                if i > 0 { let d = last_of(c) + hyp(p[i] - p[i - 2], p[i + 1] - p[i - 1]); c.push(d) }
+                x0 = std.f64.min(x0, p[i]); x1 = std.f64.max(x1, p[i]); y0 = std.f64.min(y0, p[i + 1]); y1 = std.f64.max(y1, p[i + 1])
+                i += 2
+            }
+            len += last_of(c)
+            trace(mut v, p)
+            trace(mut low, thin(p, 2.2))
+            parts.push(move p)
+            cum.push(move c)
+        }
+        table(mut paths, v)
+        table(mut paths, low)
+        let legs: Vec<[f64; 4]> = []
+        let pt: Vec<[f64; 2]> = []
+        let j: u64 = 0
+        let u: f64 = 0.0
+        for g in q.legs {
+            let u0 = u
+            for _i in 0..g[0].to_u64() { u += last_of(cum[j]); j += 1; pt.push([g[1], g[2]]) }
+            legs.push([g[1], g[2], u0 / len, u / len])
+        }
+        let grey: [f64; 3] = [122.0, 132.0, 148.0]
+        s.push(Shot {
+            parts: move parts, cum: move cum, len: len, x0: x0, y0: y0, x1: x1, y1: y1, ends: [], legs: move legs, pt: move pt
+            plan: q.k == B || q.k == P || q.k == H || q.dash || q.wk
+            base: if q.k == J || q.k == E { grey } else { [0.0, 122.0, 61.0] }
+            pc: if q.k == B || q.wk { [226.0, 78.0, 20.0] } else if q.k == H { grey } else { [92.0, 100.0, 112.0] }
+        })
+    }
+    for i in 0..s.len() {
+        let ends: Vec<End> = []
+        for p in s[i].parts { for e in 0..2 {
+            let x = if e == 0 { p[0] } else { p[p.len() - 2] }
+            let y = if e == 0 { p[1] } else { p[p.len() - 1] }
+            let nb: Vec<u64> = []
+            for j in 0..s.len() {
+                if j == i || x < s[j].x0 - 0.4 || x > s[j].x1 + 0.4 || y < s[j].y0 - 0.4 || y > s[j].y1 + 0.4 { continue }
+                if touches(s[j].parts, x, y) { nb.push(j) }
+            }
+            ends.push(End { x: x, y: y, nb: move nb })
+        } }
+        s[i].ends = move ends
+    }
+    let shares: Vec<Share> = []
+    for i in 0..s.len() {
+        let q = f.stops[i]
+        for n in 0..std.num.max(q.own.len(), 1) {
+            let ix: Vec<u64> = []
+            let r = q.r
+            if q.own.len() < 2 { for j in 0..s[i].parts.len() { ix.push(j) } } else { r = q.own[n].r; for j in q.own[n].ix { ix.push(j) } }
+            let len: f64 = 0.0
+            let big = ix[0]
+            let pts: Vec<f64> = []
+            for j in ix {
+                len += last_of(s[i].cum[j])
+                if last_of(s[i].cum[j]) > last_of(s[i].cum[big]) { big = j }
+                let p = s[i].parts[j]
+                let a: u64 = 0
+                while a < p.len() { pts.push(p[a]); pts.push(p[a + 1]); a += 6 }
+            }
+            let m = at(s[i].parts[big], s[i].cum[big], last_of(s[i].cum[big]) * 0.5)
+            shares.push(Share { r: r, k: q.k, p: q.p, len: len, mx: m[0], my: m[1], pts: move pts })
+        }
+    }
+    // border: once with a rectangle far larger than any view for the faded foreign land, once alone for the small map
+    let b: Vec<f32> = []
+    let bx: [f64; 4] = [1000000000.0, 1000000000.0, -1000000000.0, -1000000000.0]
+    for g in f.border {
+        let p = unpack(g)
+        trace(mut b, p)
+        b.push(3.0f32)
+        let i: u64 = 0
+        while i < p.len() { bx[0] = std.f64.min(bx[0], p[i]); bx[1] = std.f64.min(bx[1], p[i + 1]); bx[2] = std.f64.max(bx[2], p[i]); bx[3] = std.f64.max(bx[3], p[i + 1]); i += 2 }
+    }
+    let land: Vec<f32> = [4.0f32, -20000.0f32, -20000.0f32, 40000.0f32, 40000.0f32]
+    for x in b { land.push(x) }
+    table(mut paths, land)
+    table(mut paths, b)
+    let ms = std.f64.min(340.0 / (bx[2] - bx[0]), 192.0 / (bx[3] - bx[1]))
+    let i0 = intro_view(f, f.iz)
+    let v0 = intro_view(f, f.iz * 1.1)
+    let cam: Vec<Vec<f64>> = [[0.0, 4.2, i0[0], i0[1], i0[2]], [f.intro - 1.6, f.intro, f.home[0], f.home[1], f.home[2]]]
+    for c in f.cam { cam.push(c.clone()) }
+    cam.push([f.outro, f.outro + 2.0, f.over[0], f.over[1] + 20.0 / 0.4, 0.4])
+    let tiles = Map.new<u64, u64>()
+    for i in 0..f.tiles.len() { let t = f.tiles[i]; tiles.insert(tile_key(t[0], t[1], t[2]), i) }
+    // length of the network by year: real years, then the plan
+    let curve: Vec<[f64; 2]> = []
+    let p: f64 = 0.0
+    let y = f.y1
+    while y <= 2026.0 { for q in f.tot { if q[0] == y { p = q[1]; break } }; curve.push([y, p]); y += 1.0 }
+    let ym: Vec<f64> = []
+    let nb = f.stops.len()
+    for i in 0..f.stops.len() {
+        let q = f.stops[i]
+        ym.push(std.f64.max(if i == 0 { 0.0 } else { ym[i - 1] }, q.y))
+        if q.k != B && q.k != P { continue }
+        if q.k == B && nb == f.stops.len() { nb = i }
+        let l = curve[curve.len() - 1]
+        let yy = std.f64.max(l[0], q.y)
+        if l[0] == yy { curve[curve.len() - 1] = [yy, std.f64.max(l[1], q.net)] } else { curve.push([yy, q.net]) }
+    }
+    let l = curve[curve.len() - 1]
+    if l[0] < f.ye - 1.0 { curve.push([f.ye - 1.0, l[1]]) }
+    let m = Movie {
+        f: move f, s: move s, shares: move shares, cam: move cam, v0: v0, tiles: move tiles, curve: move curve, ym: move ym, nb: nb
+        ms: ms, mx: 1690.0 - ((bx[0] + bx[2]) / 2.0) * ms, my: 149.0 - ((bx[1] + bx[3]) / 2.0) * ms
+        paths: [], npaths: 0, o: [], places: [], places_at: [0.0, 0.0, 0.0, -9.0]
+    }
+    table(mut paths, m.shape(m.tx(m.f.ye)))
+    table(mut paths, m.shape(m.tx(2027.0)))
+    m.npaths = m.s.len() * 2 + 4
+    m.paths = move paths
+    m
+}
+pub fn tile_key(l: i64, x: i64, y: i64) -> u64 { if x < 0 || y < 0 { std.u64.MAX } else { (l.to_u64() * 1000000 + x.to_u64()) * 1000000 + y.to_u64() } }
+
+// time line: x 78, y 962, 1764 wide, 62 high
+pub fn Movie.tx(m: Movie, y: f64) -> f64 { let f = m.f; 78.0 + (if y < f.yb { ((y - f.y1) / (f.yb - f.y1)) * f.fb } else { f.fb + ((y - f.yb) / (f.ye - f.yb)) * (1.0 - f.fb) }) * 1764.0 }
+fn Movie.shape(m: Movie, x1: f64) -> Vec<f32> {
+    let by: f64 = 1016.0
+    let o: Vec<f32> = [0.0f32, m.tx(m.f.y1).to_f32(), by.to_f32()]
+    let py = by
+    for c in m.curve {
+        let a = m.tx(c[0])
+        let b = std.f64.min(m.tx(c[0] + 1.0), x1)
+        if a > x1 { break }
+        o.push(1.0f32); o.push(a.to_f32()); o.push(py.to_f32())
+        py = by - (c[1] / m.f.target) * 54.0
+        o.push(1.0f32); o.push(b.to_f32()); o.push(py.to_f32())
+    }
+    o.push(1.0f32); o.push(x1.to_f32()); o.push(by.to_f32()); o.push(3.0f32)
+    o
+}
