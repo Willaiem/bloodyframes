@@ -1,0 +1,387 @@
+namespace draw
+
+/// An affine matrix: x' = a x + c y + e, y' = b x + d y + f.
+@derive(Copy)
+pub struct Mat {
+    pub a: f32
+    pub b: f32
+    pub c: f32
+    pub d: f32
+    pub e: f32
+    pub f: f32
+}
+
+pub fn Mat.identity() -> Mat { Mat { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 } }
+
+pub fn Mat.from(v: [f32], at: u64) -> Mat {
+    Mat { a: v[at], b: v[at + 1], c: v[at + 2], d: v[at + 3], e: v[at + 4], f: v[at + 5] }
+}
+
+@inline
+pub fn Mat.x(m: Mat, x: f32, y: f32) -> f32 { m.a * x + m.c * y + m.e }
+
+@inline
+pub fn Mat.y(m: Mat, x: f32, y: f32) -> f32 { m.b * x + m.d * y + m.f }
+
+/// True when the matrix only scales and moves, without rotation or shear.
+pub fn Mat.axis_aligned(m: Mat) -> bool { m.b == 0.0 && m.c == 0.0 }
+
+/// The largest stretch of a unit length.
+pub fn Mat.scale(m: Mat) -> f32 {
+    let sx = (m.a * m.a + m.b * m.b).sqrt()
+    let sy = (m.c * m.c + m.d * m.d).sqrt()
+    std.f32.max(sx, sy)
+}
+
+pub fn Mat.det(m: Mat) -> f32 { m.a * m.d - m.b * m.c }
+
+pub fn Mat.invert(m: Mat) -> Mat {
+    let det = m.det()
+    if det == 0.0 { return Mat { a: 0.0, b: 0.0, c: 0.0, d: 0.0, e: 0.0, f: 0.0 } }
+    let i = 1.0 / det
+    let a = m.d * i
+    let b = 0.0 - m.b * i
+    let c = 0.0 - m.c * i
+    let d = m.a * i
+    Mat { a, b, c, d, e: 0.0 - (a * m.e + c * m.f), f: 0.0 - (b * m.e + d * m.f) }
+}
+
+/// Then `n` after `m`.
+pub fn Mat.then(m: Mat, n: Mat) -> Mat {
+    Mat {
+        a: n.a * m.a + n.c * m.b, b: n.b * m.a + n.d * m.b,
+        c: n.a * m.c + n.c * m.d, d: n.b * m.c + n.d * m.d,
+        e: n.a * m.e + n.c * m.f + n.e, f: n.b * m.e + n.d * m.f + n.f,
+    }
+}
+
+/// A rectangle with float edges.
+@derive(Copy)
+pub struct Rect {
+    pub x0: f32
+    pub y0: f32
+    pub x1: f32
+    pub y1: f32
+}
+
+pub fn Rect.empty() -> Rect { Rect { x0: 1.0e30, y0: 1.0e30, x1: -1.0e30, y1: -1.0e30 } }
+
+pub fn Rect.is_empty(r: Rect) -> bool { r.x1 <= r.x0 || r.y1 <= r.y0 }
+
+@inline
+pub fn Rect.add(mut r: Rect, x: f32, y: f32) {
+    if x < r.x0 { r.x0 = x }
+    if x > r.x1 { r.x1 = x }
+    if y < r.y0 { r.y0 = y }
+    if y > r.y1 { r.y1 = y }
+}
+
+/// Pixel bounds, x1 and y1 excluded.
+@derive(Copy, Eq)
+pub struct IRect {
+    pub x0: i32
+    pub y0: i32
+    pub x1: i32
+    pub y1: i32
+}
+
+pub fn IRect.is_empty(r: IRect) -> bool { r.x1 <= r.x0 || r.y1 <= r.y0 }
+
+pub fn IRect.w(r: IRect) -> i32 { r.x1 - r.x0 }
+
+pub fn IRect.h(r: IRect) -> i32 { r.y1 - r.y0 }
+
+pub fn IRect.meet(r: IRect, o: IRect) -> IRect {
+    IRect { x0: std.num.max(r.x0, o.x0), y0: std.num.max(r.y0, o.y0), x1: std.num.min(r.x1, o.x1), y1: std.num.min(r.y1, o.y1) }
+}
+
+/// The pixels a float rectangle touches.
+pub fn IRect.around(r: Rect) -> IRect {
+    if r.is_empty() { return IRect { x0: 0, y0: 0, x1: 0, y1: 0 } }
+    IRect { x0: clamp_i(r.x0.floor()), y0: clamp_i(r.y0.floor()), x1: clamp_i(r.x1.ceil()), y1: clamp_i(r.y1.ceil()) }
+}
+
+pub fn IRect.grow(r: IRect, n: i32) -> IRect { IRect { x0: r.x0 - n, y0: r.y0 - n, x1: r.x1 + n, y1: r.y1 + n } }
+
+@inline
+pub fn clamp_i(x: f32) -> i32 {
+    if x < -1000000.0 { return -1000000 }
+    if x > 1000000.0 { return 1000000 }
+    x.to_i32()
+}
+
+/// Polylines: points as x, y pairs, contours start at `starts`, `closed` says which close.
+pub struct Poly {
+    pub pts: Vec<f32>
+    pub starts: Vec<u32>
+    pub closed: Vec<bool>
+}
+
+pub fn Poly.new() -> Poly { Poly { pts: [], starts: [], closed: [] } }
+
+pub fn Poly.clear(mut p: Poly) {
+    p.pts.clear()
+    p.starts.clear()
+    p.closed.clear()
+}
+
+/// Number of contours.
+pub fn Poly.count(p: Poly) -> u64 { p.starts.len() }
+
+/// First point and end (excluded) of contour `k`, in points.
+pub fn Poly.range(p: Poly, k: u64) -> (u64, u64) {
+    let s = p.starts[k].to_u64()
+    let e = if k + 1 < p.starts.len() { p.starts[k + 1].to_u64() } else { p.pts.len() / 2 }
+    (s, e)
+}
+
+pub fn Poly.move_to(mut p: Poly, x: f32, y: f32) {
+    // a contour of one point is dropped
+    let n = p.starts.len()
+    if n > 0 && p.starts[n - 1].to_u64() * 2 + 2 == p.pts.len() {
+        p.pts.truncate(p.pts.len() - 2)
+        p.starts.truncate(n - 1)
+        p.closed.truncate(n - 1)
+    }
+    p.starts.push((p.pts.len() / 2).to_u32())
+    p.closed.push(false)
+    p.pts.push(x)
+    p.pts.push(y)
+}
+
+@inline
+pub fn Poly.line_to(mut p: Poly, x: f32, y: f32) {
+    let n = p.pts.len()
+    if n >= 2 && p.pts[n - 2] == x && p.pts[n - 1] == y { return }
+    p.pts.push(x)
+    p.pts.push(y)
+}
+
+pub fn Poly.close(mut p: Poly) {
+    let n = p.starts.len()
+    if n > 0 { p.closed[n - 1] = true }
+}
+
+pub fn Poly.finish(mut p: Poly) {
+    let n = p.starts.len()
+    if n > 0 && p.starts[n - 1].to_u64() * 2 + 2 == p.pts.len() {
+        p.pts.truncate(p.pts.len() - 2)
+        p.starts.truncate(n - 1)
+        p.closed.truncate(n - 1)
+    }
+}
+
+/// Number of verb arguments.
+pub fn verb_size(v: u32) -> u64 {
+    match v {
+        0 => 2,
+        1 => 2,
+        2 => 6,
+        3 => 0,
+        4 => 4,
+        5 => 5,
+        6 => 3,
+        _ => 0,
+    }
+}
+
+/// Points per cubic so that the polyline stays within `tol` of the curve.
+@inline
+priv fn cubic_steps(x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32, x3: f32, y3: f32, tol: f32) -> u64 {
+    let ax = x0 - 2.0 * x1 + x2
+    let ay = y0 - 2.0 * y1 + y2
+    let bx = x1 - 2.0 * x2 + x3
+    let by = y1 - 2.0 * y2 + y3
+    let dd = std.f32.max(ax * ax + ay * ay, bx * bx + by * by).sqrt()
+    let n = (0.75 * dd / tol).sqrt().ceil()
+    if n < 1.0 { 1 } else if n > 500.0 { 500 } else { n.to_u64() }
+}
+
+/// Segments for an arc of `angle` radians at radius `r` so that the chord stays within `tol`.
+pub fn arc_steps(r: f32, angle: f32, tol: f32) -> u64 {
+    if r <= tol { return std.num.max(1u64, (angle / 1.6).ceil().to_u64()) }
+    let step = 2.0 * (1.0 - tol / r).acos()
+    let n = (angle.abs() / step).ceil()
+    if n < 1.0 { 1 } else if n > 1000.0 { 1000 } else { n.to_u64() }
+}
+
+/// Flattens a path given in verbs into polylines after `m`, within `tol` pixels after `m`.
+pub fn flatten(v: [f32], m: Mat, tol: f32, mut out: Poly) {
+    let i: u64 = 0
+    let n = v.len()
+    let sx: f32 = 0.0
+    let sy: f32 = 0.0
+    let cx: f32 = 0.0
+    let cy: f32 = 0.0
+    let open = false
+    while i < n {
+        let verb = v[i].to_u32()
+        let k = verb_size(verb)
+        if i + 1 + k > n { break }
+        let a = i + 1
+        match verb {
+            0 => {
+                cx = v[a]
+                cy = v[a + 1]
+                sx = cx
+                sy = cy
+                out.move_to(m.x(cx, cy), m.y(cx, cy))
+                open = true
+            },
+            1 => {
+                if !open {
+                    out.move_to(m.x(cx, cy), m.y(cx, cy))
+                    open = true
+                }
+                cx = v[a]
+                cy = v[a + 1]
+                out.line_to(m.x(cx, cy), m.y(cx, cy))
+            },
+            2 => {
+                if !open {
+                    out.move_to(m.x(cx, cy), m.y(cx, cy))
+                    open = true
+                }
+                let x0 = m.x(cx, cy)
+                let y0 = m.y(cx, cy)
+                let x1 = m.x(v[a], v[a + 1])
+                let y1 = m.y(v[a], v[a + 1])
+                let x2 = m.x(v[a + 2], v[a + 3])
+                let y2 = m.y(v[a + 2], v[a + 3])
+                let x3 = m.x(v[a + 4], v[a + 5])
+                let y3 = m.y(v[a + 4], v[a + 5])
+                let steps = cubic_steps(x0, y0, x1, y1, x2, y2, x3, y3, tol)
+                let dt = 1.0 / steps.to_f32()
+                for s in 1..steps {
+                    let t = s.to_f32() * dt
+                    let u = 1.0 - t
+                    let w0 = u * u * u
+                    let w1 = 3.0 * u * u * t
+                    let w2 = 3.0 * u * t * t
+                    let w3 = t * t * t
+                    out.line_to(w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3, w0 * y0 + w1 * y1 + w2 * y2 + w3 * y3)
+                }
+                out.line_to(x3, y3)
+                cx = v[a + 4]
+                cy = v[a + 5]
+            },
+            3 => {
+                if open {
+                    out.close()
+                    open = false
+                }
+                cx = sx
+                cy = sy
+            },
+            4 => {
+                let x = v[a]
+                let y = v[a + 1]
+                let w = v[a + 2]
+                let h = v[a + 3]
+                out.move_to(m.x(x, y), m.y(x, y))
+                out.line_to(m.x(x + w, y), m.y(x + w, y))
+                out.line_to(m.x(x + w, y + h), m.y(x + w, y + h))
+                out.line_to(m.x(x, y + h), m.y(x, y + h))
+                out.close()
+                open = false
+                cx = x
+                cy = y
+                sx = x
+                sy = y
+            },
+            5 => {
+                round_rect(v[a], v[a + 1], v[a + 2], v[a + 3], v[a + 4], m, tol, mut out)
+                open = false
+                cx = v[a]
+                cy = v[a + 1]
+                sx = cx
+                sy = cy
+            },
+            6 => {
+                circle(v[a], v[a + 1], v[a + 2], m, tol, mut out)
+                open = false
+                cx = v[a] + v[a + 2]
+                cy = v[a + 1]
+                sx = cx
+                sy = cy
+            },
+            _ => {},
+        }
+        i = a + k
+    }
+    out.finish()
+}
+
+/// A rectangle with round corners, clockwise from the top left, as Skia adds it.
+pub fn round_rect(x: f32, y: f32, w0: f32, h0: f32, r0: f32, m: Mat, tol: f32, mut out: Poly) {
+    let x0 = std.f32.min(x, x + w0)
+    let y0 = std.f32.min(y, y + h0)
+    let w = w0.abs()
+    let h = h0.abs()
+    let r = std.f32.max(0.0, std.f32.min(r0, std.f32.min(w * 0.5, h * 0.5)))
+    if r <= 0.0 {
+        out.move_to(m.x(x0, y0), m.y(x0, y0))
+        out.line_to(m.x(x0 + w, y0), m.y(x0 + w, y0))
+        out.line_to(m.x(x0 + w, y0 + h), m.y(x0 + w, y0 + h))
+        out.line_to(m.x(x0, y0 + h), m.y(x0, y0 + h))
+        out.close()
+        return
+    }
+    let n = arc_steps(r * m.scale(), 1.5707964, tol)
+    let corners: [f32; 8] = [x0 + w - r, y0 + r, x0 + w - r, y0 + h - r, x0 + r, y0 + h - r, x0 + r, y0 + r]
+    let starts: [f32; 4] = [-1.5707964, 0.0, 1.5707964, 3.1415927]
+    let first = true
+    for c in 0..4u64 {
+        let ccx = corners[c * 2]
+        let ccy = corners[c * 2 + 1]
+        for s in 0..n + 1 {
+            let t = starts[c] + 1.5707964 * s.to_f32() / n.to_f32()
+            let (sn, cs) = t.sin_cos()
+            let px = ccx + r * cs
+            let py = ccy + r * sn
+            if first {
+                out.move_to(m.x(px, py), m.y(px, py))
+                first = false
+            } else {
+                out.line_to(m.x(px, py), m.y(px, py))
+            }
+        }
+    }
+    out.close()
+}
+
+/// A circle, clockwise from its right end.
+pub fn circle(cx: f32, cy: f32, r: f32, m: Mat, tol: f32, mut out: Poly) {
+    let n = std.num.max(8u64, arc_steps(r.abs() * m.scale(), 6.2831855, tol))
+    for s in 0..n {
+        let t = 6.2831855 * s.to_f32() / n.to_f32()
+        let (sn, cs) = t.sin_cos()
+        let px = cx + r * cs
+        let py = cy + r * sn
+        if s == 0 { out.move_to(m.x(px, py), m.y(px, py)) } else { out.line_to(m.x(px, py), m.y(px, py)) }
+    }
+    out.close()
+}
+
+/// Bounds of all points.
+pub fn Poly.bounds(p: Poly) -> Rect {
+    let r = Rect.empty()
+    let i: u64 = 0
+    while i + 1 < p.pts.len() {
+        r.add(p.pts[i], p.pts[i + 1])
+        i += 2
+    }
+    r
+}
+
+/// Moves every point by `m`.
+pub fn Poly.transform(mut p: Poly, m: Mat) {
+    let i: u64 = 0
+    while i + 1 < p.pts.len() {
+        let x = p.pts[i]
+        let y = p.pts[i + 1]
+        p.pts[i] = m.x(x, y)
+        p.pts[i + 1] = m.y(x, y)
+        i += 2
+    }
+}

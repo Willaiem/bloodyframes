@@ -1,0 +1,172 @@
+namespace draw
+
+// Gaussian blur of a shape's coverage, as Skia's blur mask filter: three box blurs per axis
+// (the approximation SVG and CSS name), cached by shape so that shadows that only move by whole
+// pixels are blurred once.
+
+priv struct BlurEntry {
+    /// area relative to the whole-pixel origin of the shape
+    area: IRect
+    data: Vec<u8>
+    used: u64
+}
+
+pub struct BlurCache {
+    map: Map<u64, BlurEntry>
+    bytes: u64
+    clock: u64
+    /// bytes of blurred masks kept
+    pub keep: u64
+    tmp: Vec<u32>
+    tmp2: Vec<u32>
+}
+
+pub fn BlurCache.new() -> BlurCache { BlurCache { map: Map.new(), bytes: 0, clock: 0, keep: BLUR_KEEP, tmp: [], tmp2: [] } }
+
+/// Bytes of blurred masks a worker keeps by default.
+pub const BLUR_KEEP: u64 = 48_000_000
+
+@inline
+@overflow(wrap)
+pub fn mix(h: u64, x: u64) -> u64 {
+    let v = (h ^ x) * 0x100000001b3
+    v ^ (v >> 29)
+}
+
+/// Sizes of the three boxes for `sigma`.
+priv fn box_size(sigma: f32) -> u64 {
+    let d = (sigma * 3.0 * 2.5066283 / 4.0 + 0.5).floor()
+    if d < 1.0 { 1 } else { d.to_u64() }
+}
+
+/// One box blur of `n` values with stride `st` from `src` to `dst`, window `d`, as the SVG
+/// specification places it (for an even window the extra pixel goes left, then right).
+@overflow(wrap)
+priv fn box_pass(src: [u32], at: u64, n: u64, st: u64, d: u64, shift_left: bool, mut out: Vec<u32>) {
+    // window [x - l, x + r]
+    let l = if d % 2 == 1 { d / 2 } else if shift_left { d / 2 } else { d / 2 - 1 }
+    let r = d - 1 - l
+    let sum: u64 = 0
+    // value outside is 0
+    let i: u64 = 0
+    while i < r && i < n {
+        sum += src[at + i * st].to_u64()
+        i += 1
+    }
+    for x in 0..n {
+        let add = x + r
+        if add < n { sum += src[at + add * st].to_u64() }
+        out[at + x * st] = ((sum * 2 + d) / (2 * d)).to_u32()
+        if x >= l { sum -= src[at + (x - l) * st].to_u64() }
+    }
+}
+
+/// Blurs a w by h coverage in place.
+priv fn blur_mask(mut m: Vec<u32>, mut t: Vec<u32>, w: u64, h: u64, sigma: f32) {
+    let d = box_size(sigma)
+    grow(mut t, w * h, 0u32)
+    for y in 0..h {
+        box_pass(m, y * w, w, 1, d, true, mut t)
+        box_pass(t, y * w, w, 1, d, false, mut m)
+        box_pass(m, y * w, w, 1, if d % 2 == 0 { d + 1 } else { d }, true, mut t)
+    }
+    for x in 0..w {
+        box_pass(t, x, h, w, d, true, mut m)
+        box_pass(m, x, h, w, d, false, mut t)
+        box_pass(t, x, h, w, if d % 2 == 0 { d + 1 } else { d }, true, mut m)
+    }
+}
+
+/// Key of the shape in `p` relative to whole pixel (ox, oy).
+@overflow(wrap)
+priv fn shape_key(p: Poly, ox: f32, oy: f32, evenodd: bool, sigma: f32) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    h = mix(h, std.f32.to_bits(sigma).to_u64())
+    h = mix(h, if evenodd { 1 } else { 2 })
+    for s in p.starts { h = mix(h, s.to_u64()) }
+    let i: u64 = 0
+    while i + 1 < p.pts.len() {
+        let x = ((p.pts[i] - ox) * 64.0).round().to_i64()
+        let y = ((p.pts[i + 1] - oy) * 64.0).round().to_i64()
+        h = mix(h, x.to_u64() * 0x9e3779b1 + y.to_u64())
+        i += 2
+    }
+    h
+}
+
+/// Fills `w.poly` blurred by `sigma` with colour `c`.
+pub fn Worker.blur_poly(mut w: Worker, evenodd: bool, sigma: f32, c: u32) {
+    w.stats.blurs += 1
+    let b = w.poly.bounds()
+    if b.is_empty() { return }
+    let r = (sigma * 3.0).ceil().to_i32() + 1
+    let ox = b.x0.floor()
+    let oy = b.y0.floor()
+    let oxi = clamp_i(ox)
+    let oyi = clamp_i(oy)
+    let frame = IRect { x0: 0, y0: 0, x1: WIDTH, y1: HEIGHT }.grow(r)
+    let full = IRect.around(b).grow(r)
+    let want = full.meet(frame)
+    if want.meet(w.cur.area).is_empty() { return }
+    let key = mix(shape_key(w.poly, ox, oy, evenodd, sigma), ((want.x0 - oxi).to_u64() << 32) | (want.y0 - oyi).to_u32().to_u64())
+    let key2 = mix(key, ((want.x1 - oxi).to_u64() << 32) | (want.y1 - oyi).to_u32().to_u64())
+    w.blurs.clock += 1
+    let now = w.blurs.clock
+    if !w.blurs.map.contains(key2) {
+        let t0 = std.perf.now_ns()
+        w.raster.begin(want)
+        w.raster.poly(w.poly)
+        w.raster.to_mask(evenodd, mut w.scratch)
+        let mw = want.w().to_u64()
+        let mh = want.h().to_u64()
+        w.blurs.tmp.clear()
+        for v in w.scratch { w.blurs.tmp.push(v.to_u32() << 8) }
+        blur_mask(mut w.blurs.tmp, mut w.blurs.tmp2, mw, mh, sigma)
+        let data: Vec<u8> = Vec.with_capacity(mw * mh)
+        for k in 0..mw * mh { data.push(std.num.min(255u32, (w.blurs.tmp[k] + 128) >> 8).to_u8()) }
+        let rel = IRect { x0: want.x0 - oxi, y0: want.y0 - oyi, x1: want.x1 - oxi, y1: want.y1 - oyi }
+        w.blurs.bytes += mw * mh
+        w.blurs.map.insert(key2, BlurEntry { area: rel, data, used: now })
+        w.evict_blurs()
+        w.stats.blur_ns += std.perf.now_ns() - t0
+    } else {
+        w.stats.blur_hits += 1
+        let _ = w.blurs.map.modify(key2) { mut e => e.used = now }
+    }
+    let .Some(e) = w.blurs.map.get_view(key2) else { return }
+    let area = IRect { x0: e.area.x0 + oxi, y0: e.area.y0 + oyi, x1: e.area.x1 + oxi, y1: e.area.y1 + oyi }
+    w.fill_mask_blur(key2, area, c, now)
+}
+
+priv fn Worker.fill_mask_blur(mut w: Worker, key: u64, area: IRect, c: u32, now: u64) {
+    let .Some(e) = w.blurs.map.get_view(key) else { return }
+    let a = area.meet(w.cur.area)
+    if a.is_empty() || c >> 24 == 0 { return }
+    let top = w.stack.len() - 1
+    let mw = area.w().to_u64()
+    grow(mut w.raster.cov, mw + 64, 0u32)
+    w.set_one(a.x0, a.x1, MASK)
+    for y in a.y0..a.y1 {
+        let base = (y - area.y0).to_u64() * mw
+        for x in a.x0..a.x1 {
+            let k = (x - area.x0).to_u64()
+            w.raster.cov[k] = e.data[base + k].to_u32()
+        }
+        clip_row(w.cur, w.masks, y, w.one, w.raster.cov, area.x0, mut w.fruns, mut w.fcov)
+        blit_solid(mut w.stack[top], y, w.fruns, w.fcov, c)
+    }
+    let _ = now
+}
+
+priv fn Worker.evict_blurs(mut w: Worker) {
+    if w.blurs.bytes <= w.blurs.keep { return }
+    // drop the older half
+    let cut = w.blurs.clock - (w.blurs.clock - 0) / 2
+    w.blurs.map.retain { _k, e => e.used >= cut }
+    let bytes: u64 = 0
+    w.blurs.map.for_each { _k, e => bytes += e.data.len() }
+    w.blurs.bytes = bytes
+}
+
+/// Bytes of the work buffers, without the cached masks.
+pub fn BlurCache.work_bytes(b: BlurCache) -> u64 { (b.tmp.len() + b.tmp2.len()) * 4 }

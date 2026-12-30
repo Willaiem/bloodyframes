@@ -1,0 +1,252 @@
+namespace draw
+
+// Strokes become outlines that are filled with the non-zero rule. Each side of a contour is
+// offset by half the width; outer corners get the join, inner corners go through the corner
+// point, as Skia's stroker does, which the non-zero rule fills correctly.
+
+@inline
+priv fn push_pt(mut out: Poly, x: f32, y: f32, first: bool) {
+    if first { out.move_to(x, y) } else { out.line_to(x, y) }
+}
+
+/// Arc around (cx, cy) from angle a0 by `sweep` radians, radius r, without its first point.
+priv fn arc(mut out: Poly, cx: f32, cy: f32, r: f32, a0: f32, sweep: f32, tol: f32) {
+    let n = arc_steps(r, sweep.abs(), tol)
+    for s in 1..n + 1 {
+        let t = a0 + sweep * s.to_f32() / n.to_f32()
+        let (sn, cs) = t.sin_cos()
+        out.line_to(cx + r * cs, cy + r * sn)
+    }
+}
+
+/// The join at (vx, vy) from offset (ax, ay) to offset (bx, by), both of length hw; `outer` when
+/// the gap between them opens on this side. The current point is v + a.
+priv fn join_at(mut out: Poly, vx: f32, vy: f32, ax: f32, ay: f32, bx: f32, by: f32, hw: f32, join: u32, limit: f32, outer: bool, tol: f32) {
+    if !outer {
+        out.line_to(vx, vy)
+        out.line_to(vx + bx, vy + by)
+        return
+    }
+    if join == 1 {
+        let a0 = std.f32.atan2(ay, ax)
+        let a1 = std.f32.atan2(by, bx)
+        let sweep = a1 - a0
+        if sweep > 3.1415927 { sweep -= 6.2831855 }
+        if sweep < -3.1415927 { sweep += 6.2831855 }
+        arc(mut out, vx, vy, hw, a0, sweep, tol)
+        return
+    }
+    if join == 0 {
+        // miter: the point where both offset lines meet, if it is not too far
+        let mx = ax + bx
+        let my = ay + by
+        let ml = (mx * mx + my * my).sqrt()
+        if ml > 1.0e-6 {
+            // cos of half the angle between the offsets
+            let cos_half = ml / (2.0 * hw)
+            if cos_half > 0.0 && 1.0 / cos_half <= limit {
+                let k = hw / cos_half / ml
+                out.line_to(vx + mx * k, vy + my * k)
+            }
+        }
+    }
+    out.line_to(vx + bx, vy + by)
+}
+
+/// Outline of the contours of `p` stroked `width` wide into `out` (closed polygons).
+pub fn stroke(p: Poly, width: f32, cap: u32, join: u32, limit: f32, tol: f32, mut out: Poly) {
+    let hw = width * 0.5
+    if hw <= 0.0 { return }
+    let dirs: Vec<f32> = []
+    for k in 0..p.count() {
+        let (s, e0) = p.range(k)
+        let closed = p.closed[k]
+        let e = e0
+        // a closed contour that repeats its first point at the end
+        if closed && e - s > 2 && p.pts[(e - 1) * 2] == p.pts[s * 2] && p.pts[(e - 1) * 2 + 1] == p.pts[s * 2 + 1] { e -= 1 }
+        let n = e - s
+        if n < 2 { continue }
+        // unit direction of each segment; a closed contour has one more, back to the start
+        let segs = if closed { n } else { n - 1 }
+        dirs.clear()
+        for i in 0..segs {
+            let a = s + i
+            let b = if a + 1 < e { a + 1 } else { s }
+            let dx = p.pts[b * 2] - p.pts[a * 2]
+            let dy = p.pts[b * 2 + 1] - p.pts[a * 2 + 1]
+            let l = (dx * dx + dy * dy).sqrt()
+            if l > 0.0 {
+                dirs.push(dx / l)
+                dirs.push(dy / l)
+            } else {
+                dirs.push(1.0)
+                dirs.push(0.0)
+            }
+        }
+        if closed {
+            stroke_closed(p, s, n, dirs, hw, join, limit, tol, mut out)
+        } else {
+            stroke_open(p, s, n, dirs, hw, cap, join, limit, tol, mut out)
+        }
+    }
+}
+
+priv fn stroke_open(p: Poly, s: u64, n: u64, dirs: [f32], hw: f32, cap: u32, join: u32, limit: f32, tol: f32, mut out: Poly) {
+    // left side forward: normal (-dy, dx) * hw
+    let nx0 = 0.0 - dirs[1] * hw
+    let ny0 = dirs[0] * hw
+    push_pt(mut out, ptx(p, s + 0) + nx0, pty(p, s + 0) + ny0, true)
+    for i in 0..n - 1 {
+        let nx = 0.0 - dirs[i * 2 + 1] * hw
+        let ny = dirs[i * 2] * hw
+        out.line_to(ptx(p, s + i + 1) + nx, pty(p, s + i + 1) + ny)
+        if i + 2 < n {
+            let mx = 0.0 - dirs[i * 2 + 3] * hw
+            let my = dirs[i * 2 + 2] * hw
+            let cross = dirs[i * 2] * dirs[i * 2 + 3] - dirs[i * 2 + 1] * dirs[i * 2 + 2]
+            join_at(mut out, ptx(p, s + i + 1), pty(p, s + i + 1), nx, ny, mx, my, hw, join, limit, cross < 0.0, tol)
+        }
+    }
+    // end cap
+    let l = n - 2
+    let dx = dirs[l * 2]
+    let dy = dirs[l * 2 + 1]
+    cap_at(mut out, ptx(p, s + n - 1), pty(p, s + n - 1), dx, dy, hw, cap, tol)
+    // right side backward: normal (dy, -dx) * hw
+    let i = n - 1
+    while i > 0 {
+        let seg = i - 1
+        let nx = dirs[seg * 2 + 1] * hw
+        let ny = 0.0 - dirs[seg * 2] * hw
+        out.line_to(ptx(p, s + seg) + nx, pty(p, s + seg) + ny)
+        if seg > 0 {
+            let mx = dirs[seg * 2 - 1] * hw
+            let my = 0.0 - dirs[seg * 2 - 2] * hw
+            let cross = dirs[seg * 2 - 2] * dirs[seg * 2 + 1] - dirs[seg * 2 - 1] * dirs[seg * 2]
+            join_at(mut out, ptx(p, s + seg), pty(p, s + seg), nx, ny, mx, my, hw, join, limit, cross > 0.0, tol)
+        }
+        i -= 1
+    }
+    // start cap, facing backwards
+    cap_at(mut out, ptx(p, s + 0), pty(p, s + 0), 0.0 - dirs[0], 0.0 - dirs[1], hw, cap, tol)
+    out.close()
+}
+
+/// From v + left normal to v - left normal around direction (dx, dy).
+priv fn cap_at(mut out: Poly, vx: f32, vy: f32, dx: f32, dy: f32, hw: f32, cap: u32, tol: f32) {
+    let nx = 0.0 - dy * hw
+    let ny = dx * hw
+    if cap == 1 {
+        // v + n cos t + d hw sin t, from +n through the tip to -n
+        let m = arc_steps(hw, 3.1415927, tol)
+        for k in 1..m + 1 {
+            let (sn, cs) = (3.1415927 * k.to_f32() / m.to_f32()).sin_cos()
+            out.line_to(vx + nx * cs + dx * hw * sn, vy + ny * cs + dy * hw * sn)
+        }
+    } else if cap == 2 {
+        out.line_to(vx + nx + dx * hw, vy + ny + dy * hw)
+        out.line_to(vx - nx + dx * hw, vy - ny + dy * hw)
+        out.line_to(vx - nx, vy - ny)
+    } else {
+        out.line_to(vx - nx, vy - ny)
+    }
+}
+
+priv fn stroke_closed(p: Poly, s: u64, n: u64, dirs: [f32], hw: f32, join: u32, limit: f32, tol: f32, mut out: Poly) {
+    // left loop: segment i runs from point i to point i + 1 (mod n)
+    for i in 0..n {
+        let nx = 0.0 - dirs[i * 2 + 1] * hw
+        let ny = dirs[i * 2] * hw
+        let j = if i + 1 < n { i + 1 } else { 0 }
+        if i == 0 { push_pt(mut out, ptx(p, s + 0) + nx, pty(p, s + 0) + ny, true) }
+        out.line_to(ptx(p, s + j) + nx, pty(p, s + j) + ny)
+        let mx = 0.0 - dirs[j * 2 + 1] * hw
+        let my = dirs[j * 2] * hw
+        let cross = dirs[i * 2] * dirs[j * 2 + 1] - dirs[i * 2 + 1] * dirs[j * 2]
+        join_at(mut out, ptx(p, s + j), pty(p, s + j), nx, ny, mx, my, hw, join, limit, cross < 0.0, tol)
+    }
+    out.close()
+    // right loop backward
+    let first = true
+    let i = n
+    while i > 0 {
+        let seg = i - 1
+        let nx = dirs[seg * 2 + 1] * hw
+        let ny = 0.0 - dirs[seg * 2] * hw
+        let j = if seg + 1 < n { seg + 1 } else { 0 }
+        if first {
+            push_pt(mut out, ptx(p, s + j) + nx, pty(p, s + j) + ny, true)
+            first = false
+        }
+        out.line_to(ptx(p, s + seg) + nx, pty(p, s + seg) + ny)
+        let prev = if seg > 0 { seg - 1 } else { n - 1 }
+        let mx = dirs[prev * 2 + 1] * hw
+        let my = 0.0 - dirs[prev * 2] * hw
+        let cross = dirs[prev * 2] * dirs[seg * 2 + 1] - dirs[prev * 2 + 1] * dirs[seg * 2]
+        join_at(mut out, ptx(p, s + seg), pty(p, s + seg), nx, ny, mx, my, hw, join, limit, cross > 0.0, tol)
+        i -= 1
+    }
+    out.close()
+}
+
+/// Cuts the contours of `p` into dashes: intervals on, off, on, off... from the start of each contour.
+pub fn dash(p: Poly, intervals: [f32], mut out: Poly) {
+    let total: f32 = 0.0
+    for v in intervals { total += v }
+    if intervals.len() == 0 || total <= 0.0 {
+        for k in 0..p.count() {
+            let (s, e) = p.range(k)
+            for i in s..e { push_pt(mut out, p.pts[i * 2], p.pts[i * 2 + 1], i == s) }
+            if p.closed[k] { out.close() }
+        }
+        out.finish()
+        return
+    }
+    let ni = intervals.len()
+    for k in 0..p.count() {
+        let (s, e) = p.range(k)
+        let closed = p.closed[k]
+        let segs = if closed { e - s } else { e - s - 1 }
+        let which: u64 = 0
+        let left = intervals[0]
+        let on = true
+        let drawing = false
+        for i in 0..segs {
+            let a = s + i
+            let b = if a + 1 < e { a + 1 } else { s }
+            let x0 = p.pts[a * 2]
+            let y0 = p.pts[a * 2 + 1]
+            let dx = p.pts[b * 2] - x0
+            let dy = p.pts[b * 2 + 1] - y0
+            let len = (dx * dx + dy * dy).sqrt()
+            let pos: f32 = 0.0
+            while pos < len {
+                let step = std.f32.min(left, len - pos)
+                if on {
+                    let t0 = pos / len
+                    let t1 = (pos + step) / len
+                    if !drawing {
+                        out.move_to(x0 + dx * t0, y0 + dy * t0)
+                        drawing = true
+                    }
+                    out.line_to(x0 + dx * t1, y0 + dy * t1)
+                }
+                pos += step
+                left -= step
+                if left <= 0.0 {
+                    which = (which + 1) % ni
+                    left = intervals[which]
+                    on = !on
+                    drawing = false
+                }
+            }
+        }
+    }
+    out.finish()
+}
+
+@inline
+priv fn ptx(p: Poly, i: u64) -> f32 { p.pts[i * 2] }
+
+@inline
+priv fn pty(p: Poly, i: u64) -> f32 { p.pts[i * 2 + 1] }

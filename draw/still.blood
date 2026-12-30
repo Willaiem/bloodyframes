@@ -1,0 +1,50 @@
+namespace draw.still
+
+// blood run draw.still.main -- <recording folder> <project folder> <frame> <out.png or .ppm> [band rows]
+// FONT names the font file for recordings that do not name their fonts.
+// Draws one frame of a recording and writes it as a picture.
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let a = std.os.args()
+    if a.len() < 4 {
+        std.sys.Stdio.eprintln("usage: still <recording folder> <project folder> <frame> <out.png|out.ppm> [band rows, 0 for none]")
+        return 2
+    }
+    let code = try {
+        let band = if a.len() > 4 { std.num.parse_u64(a[4])? } else { 64 }
+        let font_file = std.sys.Env.var("FONT")
+        provide { std.tasks.PoolTasks } { run(a[0], a[1], font_file, std.num.parse_u64(a[2])?, a[3], band)? }
+        0u8
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("still: $path: $kind")
+            1
+        },
+        e => {
+            std.sys.Stdio.eprintln("still: failed")
+            1
+        },
+    }
+    code
+}
+
+priv fn run(rec_dir: str, project: str, font_file: Option<str>, frame: u64, out: str, band: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, image.Error, font.Error } {
+    let rec = draw.Recording.open(rec_dir)?
+    let faces = rec.faces(project, font_file)?
+    let r = draw.Renderer.new(project, faces, 1)
+    r.worker.band = band.to_i32()
+    let ops: Vec<f32> = []
+    rec.read(frame, mut ops)?
+    let t = draw.Target.new(0, 0, draw.WIDTH, draw.HEIGHT)
+    let t0 = std.perf.now_ns()
+    r.render(ops, rec.tables[rec.worker(frame)], mut t)?
+    let t1 = std.perf.now_ns()
+    // again with the pictures loaded: drawing alone
+    r.worker.slow_ns = 300000
+    r.render(ops, rec.tables[rec.worker(frame)], mut t)?
+    let t2 = std.perf.now_ns()
+    for line in r.worker.slow { std.sys.Stdio.eprintln(line) }
+    std.sys.Stdio.eprintln("drawing alone ${(t2 - t1) / 1000} us; ${r.stats_text()}")
+    std.sys.Stdio.eprintln("frame $frame drawn in ${(t1 - t0) / 1000} us; ${r.stats_text()}")
+    draw.write_picture(t, out)?
+}

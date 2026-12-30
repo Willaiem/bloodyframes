@@ -1,0 +1,56 @@
+namespace draw
+
+// Frames as NV12: BT.709, limited range, chroma the average of each 2 by 2 block. Pixels are
+// premultiplied, so anything not opaque comes out as over black.
+
+/// Bytes of one NV12 frame.
+pub fn nv12_size(w: i32, h: i32) -> u64 { w.to_u64() * h.to_u64() * 3 / 2 }
+
+// 16 bit coefficients: Y = 16 + (219/255) (0.2126 R + 0.7152 G + 0.0722 B), U and V scaled to 224/255.
+const YR: u32 = 11966
+const YG: u32 = 40254
+const YB: u32 = 4064
+const UR: u32 = 6596
+const UG: u32 = 22189
+const UB: u32 = 28785
+const VG: u32 = 26145
+const VB: u32 = 2640
+
+/// Converts rows y0 to y1 (even, from the top of `t`) into `out`, which holds the whole frame.
+@overflow(wrap)
+pub fn to_nv12_rows(t: Target, y0: i32, y1: i32, mut out: Vec<u8>) {
+    let w = t.w.to_u64()
+    let h = t.h.to_u64()
+    let uv = w * h
+    let y = y0.to_u64()
+    while y < y1.to_u64() {
+        let r0 = y * w
+        let r1 = r0 + w
+        let c = uv + y / 2 * w
+        let x: u64 = 0
+        while x < w {
+            let a = t.px[r0 + x]
+            let b = t.px[r0 + x + 1]
+            let d = t.px[r1 + x]
+            let e = t.px[r1 + x + 1]
+            out[r0 + x] = luma(a)
+            out[r0 + x + 1] = luma(b)
+            out[r1 + x] = luma(d)
+            out[r1 + x + 1] = luma(e)
+            let rr = (a & 255) + (b & 255) + (d & 255) + (e & 255)
+            let gg = ((a >> 8) & 255) + ((b >> 8) & 255) + ((d >> 8) & 255) + ((e >> 8) & 255)
+            let bb = ((a >> 16) & 255) + ((b >> 16) & 255) + ((d >> 16) & 255) + ((e >> 16) & 255)
+            // sums of four, so two more bits of shift; base keeps the sum positive
+            out[c + x] = ((UB * bb + (128u32 << 18) + (1u32 << 17) - UR * rr - UG * gg) >> 18).to_u8()
+            out[c + x + 1] = ((UB * rr + (128u32 << 18) + (1u32 << 17) - VG * gg - VB * bb) >> 18).to_u8()
+            x += 2
+        }
+        y += 2
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn luma(p: u32) -> u8 {
+    ((YR * (p & 255) + YG * ((p >> 8) & 255) + YB * ((p >> 16) & 255) + (16u32 << 16) + 32768) >> 16).to_u8()
+}

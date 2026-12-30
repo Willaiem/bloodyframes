@@ -1,0 +1,71 @@
+namespace draw
+
+pub fn bench_fill_opaque(mut b: std.perf.Bencher) -> u64 {
+    let px: Vec<u32> = Vec.filled(2_073_600, 0u32)
+    while b.step() {
+        span_solid(mut px, 0, 2_073_600, 0xff112233, 255)
+    }
+    px[1000].to_u64()
+}
+
+pub fn bench_fill_blend(mut b: std.perf.Bencher) -> u64 {
+    let px: Vec<u32> = Vec.filled(2_073_600, 0xff445566u32)
+    while b.step() {
+        span_solid(mut px, 0, 2_073_600, 0x80112233, 255)
+    }
+    px[1000].to_u64()
+}
+
+pub fn bench_worker_rect(mut b: std.perf.Bencher) -> u64 {
+    let w = Worker.new()
+    let t = Target.new(0, 0, WIDTH, HEIGHT)
+    w.begin(move t)
+    let path: Vec<f32> = [4.0, 0.0, 0.0, 1920.0, 1080.0]
+    while b.step() {
+        w.poly.clear()
+        flatten(path, Mat.identity(), 0.2, mut w.poly)
+        w.fill_poly(false, 0xff112233)
+    }
+    let out = w.end()
+    out.px[1000].to_u64()
+}
+
+pub fn bench_raster_rect(mut b: std.perf.Bencher) -> u64 {
+    let r = Raster.new()
+    let p = Poly.new()
+    let path: Vec<f32> = [4.0, 0.0, 0.0, 1920.0, 1080.0]
+    flatten(path, Mat.identity(), 0.2, mut p)
+    let n: u64 = 0
+    while b.step() {
+        r.begin(IRect { x0: 0, y0: 0, x1: 1920, y1: 1080 })
+        r.poly(p)
+        for y in 0..1080i32 {
+            r.sweep(y, false)
+            n += r.runs.len()
+        }
+    }
+    n
+}
+
+pub fn bench_sprite_shrink(mut b: std.perf.Bencher) -> u64 {
+    let img = image.Image { w: 512, h: 512, pixels: Vec.filled(512 * 512 * 4, 200u8) }
+    let pic = make_pic(img)
+    let w = Worker.new()
+    let n: u64 = 0
+    while b.step() {
+        w.bench_sprite(pic, IRect { x0: 10, y0: 10, x1: 294, y1: 294 }, 284.0)
+        n += w.row2.len()
+    }
+    n
+}
+
+pub fn bench_nv12_frame(mut b: std.perf.Bencher) -> u64 {
+    let t = Target.new(0, 0, WIDTH, HEIGHT)
+    for k in 0..t.px.len() { t.px[k] = 0xff000000 | (k * 2654435761).to_u32() >> 8 }
+    let out: Vec<u8> = []
+    grow(mut out, nv12_size(WIDTH, HEIGHT), 0u8)
+    while b.step() {
+        to_nv12_rows(t, 0, HEIGHT, mut out)
+    }
+    out[1000].to_u64()
+}

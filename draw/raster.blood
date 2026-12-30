@@ -1,0 +1,322 @@
+namespace draw
+
+// Anti-aliased coverage by exact area. Every line adds its signed area to the cells of an
+// accumulation buffer; a prefix sum along a row gives the coverage. A bit per block of 32
+// pixels marks the blocks lines touched, the rest of a row is a run of one coverage.
+
+/// A run of a row: pixels x0 to x1 (excluded), `alpha` 0 to 255, or MASK when the coverage
+/// of each pixel is in `cov`.
+pub const MASK: u32 = 256
+
+pub struct Raster {
+    acc: Vec<f32>
+    bits: Vec<u64>
+    words: u64
+    stride: u64
+    pub area: IRect
+    ylo: i32
+    yhi: i32
+    /// coverage of the current row, by x - area.x0
+    pub cov: Vec<u32>
+    /// runs of the current row: x0, x1, alpha or MASK, x absolute
+    pub runs: Vec<u32>
+}
+
+pub fn Raster.new() -> Raster {
+    Raster { acc: [], bits: [], words: 1, stride: 2, area: IRect { x0: 0, y0: 0, x1: 0, y1: 0 }, ylo: 0, yhi: -1, cov: [], runs: [] }
+}
+
+/// Starts a shape inside `area`. The buffers are zero between shapes.
+pub fn Raster.begin(mut r: Raster, area: IRect) {
+    r.area = area
+    let w = std.num.max(0i32, area.w()).to_u64()
+    let h = std.num.max(0i32, area.h()).to_u64()
+    r.stride = w + 2
+    r.words = (w + 2047) / 2048
+    if r.words == 0 { r.words = 1 }
+    let need = r.stride * h
+    grow(mut r.acc, need, 0.0)
+    let nb = r.words * h
+    grow(mut r.bits, nb, 0u64)
+    grow(mut r.cov, w + 64, 0u32)
+    r.ylo = std.i32.MAX
+    r.yhi = -1
+}
+
+/// Adds a line in absolute pixel coordinates.
+pub fn Raster.line(mut r: Raster, ax: f32, ay: f32, bx: f32, by: f32) {
+    if ay == by { return }
+    let ox = r.area.x0.to_f32()
+    let oy = r.area.y0.to_f32()
+    let x0 = ax - ox
+    let y0 = ay - oy
+    let x1 = bx - ox
+    let y1 = by - oy
+    let w = r.area.w().to_f32()
+    let h = r.area.h().to_f32()
+    if (y0 <= 0.0 && y1 <= 0.0) || (y0 >= h && y1 >= h) { return }
+    if x0 >= w && x1 >= w { return }
+    // cut at the right edge: what lies beyond is dropped
+    if x0 > w || x1 > w {
+        let t = (w - x0) / (x1 - x0)
+        let ym = y0 + (y1 - y0) * t
+        if x0 > w { r.part(w, ym, x1, y1) } else { r.part(x0, y0, w, ym) }
+        return
+    }
+    r.part(x0, y0, x1, y1)
+}
+
+/// A line that ends left of x = w; what lies left of 0 counts at 0.
+priv fn Raster.part(mut r: Raster, x0: f32, y0: f32, x1: f32, y1: f32) {
+    if x0 >= 0.0 && x1 >= 0.0 {
+        r.cells(x0, y0, x1, y1)
+        return
+    }
+    if x0 <= 0.0 && x1 <= 0.0 {
+        r.cells(0.0, y0, 0.0, y1)
+        return
+    }
+    let t = (0.0 - x0) / (x1 - x0)
+    let ym = y0 + (y1 - y0) * t
+    if x0 < 0.0 {
+        r.cells(0.0, y0, 0.0, ym)
+        r.cells(0.0, ym, x1, y1)
+    } else {
+        r.cells(x0, y0, 0.0, ym)
+        r.cells(0.0, ym, 0.0, y1)
+    }
+}
+
+@inline
+@overflow(trap)
+priv fn Raster.mark(mut r: Raster, row: u64, xa: u64, xb: u64) {
+    // blocks from xa to xb, both included
+    let w = r.stride - 2
+    if xa >= w { return }
+    let last = std.num.min(xb, w - 1)
+    let ba = xa >> 5
+    let bb = last >> 5
+    let base = row * r.words
+    for b in ba..bb + 1 {
+        let wi = base + (b >> 6)
+        r.bits[wi] = r.bits[wi] | (1u64 << (b & 63))
+    }
+}
+
+/// Deposits the signed area of a line inside 0 <= x <= w.
+@overflow(wrap)
+priv fn Raster.cells(mut r: Raster, ax: f32, ay: f32, bx: f32, by: f32) {
+    if ay == by { return }
+    let dir: f32 = 1.0
+    let x0 = ax
+    let y0 = ay
+    let x1 = bx
+    let y1 = by
+    if y0 > y1 {
+        dir = -1.0
+        x0 = bx
+        y0 = by
+        x1 = ax
+        y1 = ay
+    }
+    let h = r.area.h().to_f32()
+    let wmax = (r.stride - 2).to_f32()
+    let dxdy = (x1 - x0) / (y1 - y0)
+    let ys = std.f32.max(y0, 0.0)
+    let ye = std.f32.min(y1, h)
+    if ye <= ys { return }
+    let x = x0 + (ys - y0) * dxdy
+    let row0 = ys.floor().to_i64()
+    let row1 = ye.ceil().to_i64()
+    if row0.to_i32() < r.ylo { r.ylo = row0.to_i32() }
+    if (row1 - 1).to_i32() > r.yhi { r.yhi = (row1 - 1).to_i32() }
+    let yr = row0
+    while yr < row1 {
+        let yf = yr.to_f32()
+        let top = std.f32.max(yf, ys)
+        let bot = std.f32.min(yf + 1.0, ye)
+        let dy = bot - top
+        let xn = x + dxdy * dy
+        let xn2 = std.f32.clamp(xn, 0.0, wmax)
+        let xc = std.f32.clamp(x, 0.0, wmax)
+        let d = dy * dir
+        let ls = yr.to_u64() * r.stride
+        let lo = std.f32.min(xc, xn2)
+        let hi = std.f32.max(xc, xn2)
+        let lof = lo.floor()
+        let loi = lof.to_u64()
+        let hic = hi.ceil()
+        let hii = hic.to_u64()
+        if hii <= loi + 1 {
+            let xmf = 0.5 * (xc + xn2) - lof
+            r.acc[ls + loi] = r.acc[ls + loi] + d - d * xmf
+            r.acc[ls + loi + 1] = r.acc[ls + loi + 1] + d * xmf
+            r.mark(yr.to_u64(), loi, loi + 1)
+        } else {
+            let s = 1.0 / (hi - lo)
+            let x0f = lo - lof
+            let a0 = 0.5 * s * (1.0 - x0f) * (1.0 - x0f)
+            let x1f = hi - hic + 1.0
+            let am = 0.5 * s * x1f * x1f
+            r.acc[ls + loi] = r.acc[ls + loi] + d * a0
+            if hii == loi + 2 {
+                r.acc[ls + loi + 1] = r.acc[ls + loi + 1] + d * (1.0 - a0 - am)
+            } else {
+                let a1 = s * (1.5 - x0f)
+                r.acc[ls + loi + 1] = r.acc[ls + loi + 1] + d * (a1 - a0)
+                let ds = d * s
+                for xi in loi + 2..hii - 1 {
+                    r.acc[ls + xi] = r.acc[ls + xi] + ds
+                }
+                let a2 = a1 + (hii - loi - 3).to_f32() * s
+                r.acc[ls + hii - 1] = r.acc[ls + hii - 1] + d * (1.0 - a2 - am)
+            }
+            r.acc[ls + hii] = r.acc[ls + hii] + d * am
+            r.mark(yr.to_u64(), loi, hii)
+        }
+        x = xn
+        yr += 1
+    }
+}
+
+/// Adds every contour of `p` as closed polygons.
+pub fn Raster.poly(mut r: Raster, p: Poly) {
+    for k in 0..p.count() {
+        let (s, e) = p.range(k)
+        if e - s < 2 { continue }
+        let px = p.pts[(e - 1) * 2]
+        let py = p.pts[(e - 1) * 2 + 1]
+        for i in s..e {
+            let x = p.pts[i * 2]
+            let y = p.pts[i * 2 + 1]
+            r.line(px, py, x, y)
+            px = x
+            py = y
+        }
+    }
+}
+
+/// First and last row (absolute) that lines touched; empty when last < first.
+pub fn Raster.rows(r: Raster) -> (i32, i32) {
+    if r.yhi < r.ylo { return (1, 0) }
+    (r.ylo + r.area.y0, r.yhi + r.area.y0)
+}
+
+@inline
+priv fn coverage(s: f32, evenodd: bool) -> u32 {
+    let a = s.abs()
+    if evenodd {
+        a = a - 2.0 * (a * 0.5).floor()
+        if a > 1.0 { a = 2.0 - a }
+    } else if a > 1.0 {
+        a = 1.0
+    }
+    (a * 255.0 + 0.5).to_u32()
+}
+
+// x is absolute and may be left of 0 (wrapped), so the length is compared, not the ends
+@inline
+@overflow(wrap)
+priv fn Raster.emit(mut r: Raster, x0: u32, x1: u32, alpha: u32) {
+    if x1 - x0 == 0 || x1 - x0 >= 0x80000000 { return }
+    let n = r.runs.len()
+    if n >= 3 && r.runs[n - 2] == x0 && r.runs[n - 1] == alpha {
+        r.runs[n - 2] = x1
+        return
+    }
+    r.runs.push(x0)
+    r.runs.push(x1)
+    r.runs.push(alpha)
+}
+
+/// Fills `runs` and `cov` for row `y` (absolute) and clears it in the buffers.
+@overflow(wrap)
+pub fn Raster.sweep(mut r: Raster, y: i32, evenodd: bool) {
+    r.runs.clear()
+    let row = (y - r.area.y0).to_u64()
+    let w = r.stride - 2
+    let ls = row * r.stride
+    let base = row * r.words
+    let ox = r.area.x0.to_u32()
+    let nblocks = (w + 31) >> 5
+    let sum: f32 = 0.0
+    let b: u64 = 0
+    let wi: u64 = 0
+    while wi < r.words {
+        let word = r.bits[base + wi]
+        r.bits[base + wi] = 0
+        while word != 0 {
+            let tz = word.trailing_zeros()
+            word = word & (word - 1)
+            let nb = wi * 64 + tz
+            if nb > b {
+                let c = coverage(sum, evenodd)
+                if c > 0 { r.emit(ox + (b * 32).to_u32(), ox + (nb * 32).to_u32(), c) }
+            }
+            let xs = nb * 32
+            let xe = std.num.min(xs + 32, w)
+            for x in xs..xe {
+                sum = sum + r.acc[ls + x]
+                r.acc[ls + x] = 0.0
+                r.cov[x] = coverage(sum, evenodd)
+            }
+            r.emit(ox + xs.to_u32(), ox + xe.to_u32(), MASK)
+            b = nb + 1
+        }
+        wi += 1
+    }
+    if b < nblocks {
+        let c = coverage(sum, evenodd)
+        if c > 0 { r.emit(ox + (b * 32).to_u32(), ox + w.to_u32(), c) }
+    }
+    r.acc[ls + w] = 0.0
+    r.acc[ls + w + 1] = 0.0
+}
+
+/// Clears what is left after an unfinished shape.
+pub fn Raster.reset(mut r: Raster) {
+    let (a, b) = (r.ylo, r.yhi)
+    if b < a { return }
+    for y in a..b + 1 { r.sweep(y + r.area.y0, false) }
+    r.ylo = std.i32.MAX
+    r.yhi = -1
+}
+
+/// Coverage of a whole shape into a mask of its area, row by row; `mask` gets w * h values.
+@overflow(wrap)
+pub fn Raster.to_mask(mut r: Raster, evenodd: bool, mut mask: Vec<u8>) {
+    let w = r.area.w().to_u64()
+    let h = r.area.h().to_u64()
+    mask.clear()
+    mask.resize_u8(w * h, 0)
+    let (ya, yb) = r.rows()
+    if yb < ya { return }
+    for y in ya..yb + 1 {
+        r.sweep(y, evenodd)
+        let base = (y - r.area.y0).to_u64() * w
+        let i: u64 = 0
+        while i < r.runs.len() {
+            let xa = (r.runs[i] - r.area.x0.to_u32()).to_u64()
+            let xb = (r.runs[i + 1] - r.area.x0.to_u32()).to_u64()
+            let a = r.runs[i + 2]
+            if a == MASK {
+                for x in xa..xb { mask[base + x] = r.cov[x].to_u8() }
+            } else {
+                for x in xa..xb { mask[base + x] = a.to_u8() }
+            }
+            i += 3
+        }
+    }
+    r.ylo = std.i32.MAX
+    r.yhi = -1
+}
+
+/// Makes `v` at least `n` long, new places set to `x`.
+pub fn grow<T: Copy>(mut v: Vec<T>, n: u64, move x: T) {
+    if v.len() >= n { return }
+    v.reserve(n - v.len())
+    while v.len() < n { v.push(x) }
+}
+
+/// Bytes of the raster's buffers.
+pub fn Raster.held_bytes(r: Raster) -> u64 { r.acc.len() * 4 + r.bits.len() * 8 + r.cov.len() * 4 + r.runs.len() * 4 }

@@ -1,0 +1,275 @@
+namespace draw
+
+// Text: shaped once per string and style, glyphs drawn from masks cached by glyph, size,
+// weight, outline width, matrix and position within a pixel. As Skia does for horizontal text,
+// x is kept to a quarter pixel and y is rounded to a whole pixel.
+
+/// A glyph's coverage, its top left corner relative to the whole pixel of its origin.
+priv struct GlyphMask {
+    x0: i32
+    y0: i32
+    w: i32
+    h: i32
+    data: Vec<u8>
+}
+
+priv struct Shaped {
+    ids: Vec<u32>
+    xs: Vec<f32>
+    ys: Vec<f32>
+    width: f32
+}
+
+pub struct TextCache {
+    glyphs: Map<u64, GlyphMask>
+    shaped: Map<u64, Shaped>
+    outlines: Map<u64, Vec<f32>>
+    bytes: u64
+    /// bytes of glyph masks kept before the cache starts again
+    pub keep: u64
+    poly: Poly
+    poly2: Poly
+}
+
+pub fn TextCache.new() -> TextCache {
+    TextCache { glyphs: Map.new(), shaped: Map.new(), outlines: Map.new(), bytes: 0, keep: GLYPHS_KEEP, poly: Poly.new(), poly2: Poly.new() }
+}
+
+/// Bytes of glyph masks a worker keeps by default.
+pub const GLYPHS_KEEP: u64 = 32_000_000
+
+@overflow(wrap)
+priv fn text_key(s: str, size: f32, weight: f32, spacing: f32, tabular: bool) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    let b: [u8] = s
+    for c in b { h = mix(h, c.to_u64()) }
+    h = mix(h, std.f32.to_bits(size).to_u64())
+    h = mix(h, std.f32.to_bits(weight).to_u64())
+    h = mix(h, std.f32.to_bits(spacing).to_u64())
+    mix(h, if tabular { 7 } else { 3 })
+}
+
+/// Shaped text: glyphs and positions from the start of the baseline, and the advance. Skia's
+/// paragraph shapes the string as one run, so kerning reaches across spaces.
+priv fn TextCache.shape(mut c: TextCache, face: font.Face, s: str, size: f32, weight: f32, spacing: f32, tabular: bool) -> u64 {
+    let key = text_key(s, size, weight, spacing, tabular)
+    if c.shaped.contains(key) { return key }
+    let gl = face.shape_dom(s, size.to_f64(), plain_weight(weight), spacing.to_f64(), tabular)
+    let ids: Vec<u32> = Vec.with_capacity(gl.len())
+    let xs: Vec<f32> = Vec.with_capacity(gl.len())
+    let ys: Vec<f32> = Vec.with_capacity(gl.len())
+    let width: f64 = 0.0
+    for g in gl {
+        ids.push(g.id)
+        xs.push(g.x.to_f32())
+        ys.push(g.y.to_f32())
+        width = std.f64.max(width, g.x + g.advance)
+    }
+    if c.shaped.len() > 20000 { c.shaped.clear() }
+    c.shaped.insert(key, Shaped { ids, xs, ys, width: width.to_f32() })
+    key
+}
+
+priv fn plain_weight(w: f32) -> f64 { w.to_f64() - (w.to_u64() / 1024 * 1024).to_f64() }
+
+/// Outline of a glyph at a weight, font units.
+priv fn TextCache.outline(mut c: TextCache, face: font.Face, id: u32, weight: f32) -> u64 {
+    let key = mix(id.to_u64(), std.f32.to_bits(weight).to_u64())
+    if !c.outlines.contains(key) {
+        if c.outlines.len() > 20000 { c.outlines.clear() }
+        c.outlines.insert(key, face.outline(id, plain_weight(weight)))
+    }
+    key
+}
+
+pub fn Worker.text_op(mut w: Worker, ops: [f32], tables: Tables, faces: Vec<font.Face>, i: u64) -> u64 {
+    let next = i + 21
+    w.stats.texts += 1
+    let id = ops[i + 1].to_u64()
+    if id >= tables.strings.len() { return next }
+    let x = ops[i + 2]
+    let y = ops[i + 3]
+    let align = ops[i + 4].to_u32()
+    let size = ops[i + 5]
+    // the command holds weight + 1024 * font of its table; here and in the caches the font is its place in `faces`
+    let packed = ops[i + 6].to_u64()
+    let at = tables.fonts.get_cloned(packed / 1024) ?? 0
+    let face = faces[at]
+    let weight = ops[i + 6] - (packed / 1024 * 1024).to_f32() + (at * 1024).to_f32()
+    let spacing = ops[i + 7]
+    let tabular = ops[i + 8] == 1.0
+    let m = Mat.from(ops, i + 9)
+    let c = color_at(ops, i + 15)
+    let lw = ops[i + 19]
+    let blur = ops[i + 20]
+    if c >> 24 == 0 || size <= 0.0 { return next }
+    // later bands skip texts that the first band found elsewhere
+    let tk = w.text_i
+    w.text_i += 1
+    if w.pass > 0 && tk < w.text_boxes.len() {
+        if w.text_boxes[tk].meet(w.cur.area).is_empty() {
+            // a blurred text keeps its shape in the list all bands walk through
+            if blur > 0.0 { w.shape_i += 1 }
+            return next
+        }
+    }
+    let first = w.pass == 0
+    if first { w.text_boxes.push(IRect { x0: 0, y0: 0, x1: 0, y1: 0 }) }
+    let sk = w.text.shape(face, tables.strings[id], size, weight, spacing, tabular)
+    let .Some(sh) = w.text.shaped.get_view(sk) else { return next }
+    let width = sh.width
+    let start = x - (if align == 1 { width * 0.5 } else if align == 2 { width } else { 0.0 })
+    let n = sh.ids.len()
+    let units = face.units.to_f32()
+    let s = size / units
+    if blur > 0.0 {
+        // the whole text as one shape, blurred
+        if w.take_shape() {
+            w.blur_poly(false, blur, c)
+            w.keep_shape()
+            return next
+        }
+        for k in 0..n {
+            let (gid, gx, gy) = w.text.glyph_at(sk, k)
+            let ok = w.text.outline(face, gid, weight)
+            let g = Mat { a: s, b: 0.0, c: 0.0, d: 0.0 - s, e: start + gx, f: y + gy }
+            if lw > 0.0 {
+                w.text.poly2.clear()
+                let .Some(o) = w.text.outlines.get_view(ok) else { continue }
+                flatten(o.view_of(), g, TOLERANCE / std.f32.max(m.scale(), 0.001), mut w.text.poly2)
+                w.text.poly.clear()
+                stroke(w.text.poly2, lw, 0, 1, 10.0, TOLERANCE / std.f32.max(m.scale(), 0.001), mut w.text.poly)
+                w.text.poly.transform(m)
+            } else {
+                w.text.poly.clear()
+                let .Some(o) = w.text.outlines.get_view(ok) else { continue }
+                flatten(o.view_of(), g.then(m), TOLERANCE, mut w.text.poly)
+            }
+            append_poly(w.text.poly, mut w.poly)
+        }
+        if first {
+            let b = w.poly.bounds()
+            if !b.is_empty() { w.text_boxes[tk] = IRect.around(b).grow((blur * 3.0).ceil().to_i32() + 2) }
+            w.op_box = w.text_boxes[tk]
+        }
+        w.blur_poly(false, blur, c)
+        w.keep_shape()
+        return next
+    }
+    for k in 0..n {
+        let (gid, gx, gy) = w.text.glyph_at(sk, k)
+        // origin of the glyph on the frame
+        let ox = m.x(start + gx, y + gy)
+        let oy = m.y(start + gx, y + gy)
+        let qx = ((ox + 0.125) * 4.0).floor() / 4.0
+        let ix = qx.floor()
+        let sub = ((qx - ix) * 4.0).to_u64()
+        let iy = (oy + 0.5).floor()
+        let key = glyph_key(gid, size, weight, lw, m, sub)
+        w.stats.glyphs += 1
+        if w.text.glyphs.contains(key) {
+            w.stats.glyph_hits += 1
+        } else {
+            let tg = std.perf.now_ns()
+            w.make_glyph(face, gid, s, weight, lw, m, (qx - ix), key)
+            w.stats.glyph_ns += std.perf.now_ns() - tg
+        }
+        let .Some(gm) = w.text.glyphs.get_view(key) else { continue }
+        if gm.w <= 0 || gm.h <= 0 { continue }
+        let ixi = clamp_i(ix)
+        let iyi = clamp_i(iy)
+        let area = IRect { x0: ixi + gm.x0, y0: iyi + gm.y0, x1: ixi + gm.x0 + gm.w, y1: iyi + gm.y0 + gm.h }
+        if first { w.text_boxes[tk] = union(w.text_boxes[tk], area) }
+        w.fill_glyph(key, area, c)
+    }
+    if first && !w.text_boxes[tk].is_empty() { w.op_box = w.text_boxes[tk].grow(1) }
+    next
+}
+
+@overflow(wrap)
+priv fn glyph_key(id: u32, size: f32, weight: f32, lw: f32, m: Mat, sub: u64) -> u64 {
+    let h = mix(0x84222325cbf29ce4, id.to_u64())
+    h = mix(h, std.f32.to_bits(size).to_u64())
+    h = mix(h, std.f32.to_bits(weight).to_u64())
+    h = mix(h, std.f32.to_bits(lw).to_u64())
+    h = mix(h, std.f32.to_bits(m.a).to_u64())
+    h = mix(h, std.f32.to_bits(m.b).to_u64())
+    h = mix(h, std.f32.to_bits(m.c).to_u64())
+    h = mix(h, std.f32.to_bits(m.d).to_u64())
+    mix(h, sub)
+}
+
+/// Appends the contours of `a` to `b`.
+priv fn append_poly(a: Poly, mut b: Poly) {
+    let base = (b.pts.len() / 2).to_u32()
+    for s in a.starts { b.starts.push(s + base) }
+    for c in a.closed { b.closed.push(c) }
+    for v in a.pts { b.pts.push(v) }
+}
+
+/// Draws the outline of a glyph with origin at (fx, 0) of a whole pixel into a cached mask.
+priv fn Worker.make_glyph(mut w: Worker, face: font.Face, id: u32, s: f32, weight: f32, lw: f32, m: Mat, fx: f32, key: u64) {
+    let ok = w.text.outline(face, id, weight)
+    let lin = Mat { a: m.a, b: m.b, c: m.c, d: m.d, e: fx, f: 0.0 }
+    let g = Mat { a: s, b: 0.0, c: 0.0, d: 0.0 - s, e: 0.0, f: 0.0 }
+    w.text.poly.clear()
+    if w.text.outlines.get_view(ok) is .Some(o) {
+        if lw > 0.0 {
+            w.text.poly2.clear()
+            let tol = TOLERANCE / std.f32.max(m.scale(), 0.001)
+            flatten(o.view_of(), g, tol, mut w.text.poly2)
+            stroke(w.text.poly2, lw, 0, 1, 10.0, tol, mut w.text.poly)
+            w.text.poly.transform(lin)
+        } else {
+            flatten(o.view_of(), g.then(lin), TOLERANCE, mut w.text.poly)
+        }
+    }
+    let b = w.text.poly.bounds()
+    if w.text.bytes > w.text.keep {
+        w.text.glyphs.clear()
+        w.text.bytes = 0
+    }
+    if b.is_empty() {
+        w.text.glyphs.insert(key, GlyphMask { x0: 0, y0: 0, w: 0, h: 0, data: [] })
+        return
+    }
+    let area = IRect.around(b)
+    // the raster works in frame pixels from 0, so the mask is drawn from its own corner
+    w.text.poly.transform(Mat { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0 - area.x0.to_f32(), f: 0.0 - area.y0.to_f32() })
+    w.raster.begin(IRect { x0: 0, y0: 0, x1: area.w(), y1: area.h() })
+    w.raster.poly(w.text.poly)
+    let data: Vec<u8> = []
+    w.raster.to_mask(false, mut data)
+    w.text.bytes += data.len() + 64
+    w.text.glyphs.insert(key, GlyphMask { x0: area.x0, y0: area.y0, w: area.w(), h: area.h(), data })
+}
+
+priv fn Worker.fill_glyph(mut w: Worker, key: u64, area: IRect, c: u32) {
+    let .Some(g) = w.text.glyphs.get_view(key) else { return }
+    let a = area.meet(w.cur.area)
+    if a.is_empty() { return }
+    let top = w.stack.len() - 1
+    let mw = area.w().to_u64()
+    grow(mut w.raster.cov, mw + 64, 0u32)
+    w.set_one(a.x0, a.x1, MASK)
+    for y in a.y0..a.y1 {
+        let base = (y - area.y0).to_u64() * mw
+        for x in a.x0..a.x1 {
+            let k = (x - area.x0).to_u64()
+            w.raster.cov[k] = g.data[base + k].to_u32()
+        }
+        clip_row(w.cur, w.masks, y, w.one, w.raster.cov, area.x0, mut w.fruns, mut w.fcov)
+        blit_solid(mut w.stack[top], y, w.fruns, w.fcov, c)
+    }
+}
+
+priv fn TextCache.glyph_at(c: TextCache, key: u64, k: u64) -> (u32, f32, f32) {
+    let .Some(v) = c.shaped.get_view(key) else { return (0, 0.0, 0.0) }
+    (v.ids[k], v.xs[k], v.ys[k])
+}
+
+priv fn union(a: IRect, b: IRect) -> IRect {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    IRect { x0: std.num.min(a.x0, b.x0), y0: std.num.min(a.y0, b.y0), x1: std.num.max(a.x1, b.x1), y1: std.num.max(a.y1, b.y1) }
+}

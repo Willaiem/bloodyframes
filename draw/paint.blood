@@ -1,0 +1,202 @@
+namespace draw
+
+// Pixels are premultiplied 8-bit sRGB packed in a u32: red in the low byte, alpha in the high byte.
+
+/// Pixels of a picture or a layer whose top left corner is at x0, y0 of the frame.
+pub struct Target {
+    pub px: Vec<u32>
+    pub x0: i32
+    pub y0: i32
+    pub w: i32
+    pub h: i32
+}
+
+/// Makes every pixel transparent.
+pub fn Target.clear(mut t: Target) {
+    t.clear_rows(t.y0, t.y0 + t.h)
+}
+
+/// Makes the pixels of frame rows y0 to y1 (excluded) transparent.
+pub fn Target.clear_rows(mut t: Target, y0: i32, y1: i32) {
+    let a = std.num.max(y0, t.y0) - t.y0
+    let b = std.num.min(y1, t.y0 + t.h) - t.y0
+    if b <= a { return }
+    let n = b.to_u64() * t.w.to_u64()
+    let z = std.simd.u32x8.splat(0)
+    let k: u64 = a.to_u64() * t.w.to_u64()
+    while k + 8 <= n {
+        std.simd.u32x8.store_slice(z, mut t.px, k)
+        k += 8
+    }
+    while k < n {
+        t.px[k] = 0
+        k += 1
+    }
+}
+
+pub fn Target.new(x0: i32, y0: i32, w: i32, h: i32) -> Target {
+    Target { px: Vec.filled((w * h).to_u64(), 0u32), x0, y0, w, h }
+}
+
+pub fn Target.area(t: Target) -> IRect { IRect { x0: t.x0, y0: t.y0, x1: t.x0 + t.w, y1: t.y0 + t.h } }
+
+pub fn Target.reshape(mut t: Target, x0: i32, y0: i32, w: i32, h: i32) {
+    let n = (w * h).to_u64()
+    t.px.clear()
+    grow(mut t.px, n, 0u32)
+    t.x0 = x0
+    t.y0 = y0
+    t.w = w
+    t.h = h
+}
+
+/// Premultiplied packed colour of a straight colour with channels 0 to 1.
+pub fn premul(r: f32, g: f32, b: f32, a: f32) -> u32 {
+    let al = std.f32.clamp(a, 0.0, 1.0)
+    let rr = (std.f32.clamp(r, 0.0, 1.0) * al * 255.0 + 0.5).to_u32()
+    let gg = (std.f32.clamp(g, 0.0, 1.0) * al * 255.0 + 0.5).to_u32()
+    let bb = (std.f32.clamp(b, 0.0, 1.0) * al * 255.0 + 0.5).to_u32()
+    let aa = (al * 255.0 + 0.5).to_u32()
+    rr | (gg << 8) | (bb << 16) | (aa << 24)
+}
+
+/// x * a / 255 for each byte of x, rounded.
+@inline
+@overflow(wrap)
+pub fn scale(x: u32, a: u32) -> u32 {
+    let rb = (x & 0x00ff00ff) * a + 0x00800080
+    let ag = ((x >> 8) & 0x00ff00ff) * a + 0x00800080
+    let rb2 = ((rb + ((rb >> 8) & 0x00ff00ff)) >> 8) & 0x00ff00ff
+    let ag2 = (ag + ((ag >> 8) & 0x00ff00ff)) & 0xff00ff00
+    rb2 | ag2
+}
+
+/// Source over: s + d * (255 - alpha of s) / 255.
+@inline
+@overflow(wrap)
+pub fn over(d: u32, s: u32) -> u32 { s + scale(d, 255 - (s >> 24)) }
+
+@inline
+@overflow(wrap)
+priv fn scale8(x: simd<u32, 8>, a: simd<u32, 8>) -> simd<u32, 8> {
+    let m = std.simd.u32x8.splat(0x00ff00ff)
+    let half = std.simd.u32x8.splat(0x00800080)
+    let rb = (x & m) * a + half
+    let ag = ((x >> std.simd.u32x8.splat(8)) & m) * a + half
+    let rb2 = ((rb + ((rb >> std.simd.u32x8.splat(8)) & m)) >> std.simd.u32x8.splat(8)) & m
+    let ag2 = (ag + ((ag >> std.simd.u32x8.splat(8)) & m)) & std.simd.u32x8.splat(0xff00ff00)
+    rb2 | ag2
+}
+
+/// Blends colour `c` scaled by `alpha` over pixels `i` to `j` of `px`.
+@overflow(wrap)
+pub fn span_solid(mut px: Vec<u32>, i: u64, j: u64, c: u32, alpha: u32) {
+    if alpha == 0 || j <= i { return }
+    let s = if alpha >= 255 { c } else { scale(c, alpha) }
+    let inv = 255 - (s >> 24)
+    if inv == 0 {
+        let sv = std.simd.u32x8.splat(s)
+        let k = i
+        while k + 8 <= j {
+            std.simd.u32x8.store_slice(sv, mut px, k)
+            k += 8
+        }
+        while k < j {
+            px[k] = s
+            k += 1
+        }
+        return
+    }
+    if s == 0 { return }
+    let k = i
+    let sv = std.simd.u32x8.splat(s)
+    let iv = std.simd.u32x8.splat(inv)
+    while k + 8 <= j {
+        let d = std.simd.u32x8.load_slice(px, k)
+        std.simd.u32x8.store_slice(sv + scale8(d, iv), mut px, k)
+        k += 8
+    }
+    while k < j {
+        px[k] = s + scale(px[k], inv)
+        k += 1
+    }
+}
+
+/// Blends colour `c` over pixels `i` to `j` of `px`, pixel k scaled by cov[ci + k - i].
+@overflow(wrap)
+pub fn span_mask(mut px: Vec<u32>, i: u64, j: u64, c: u32, cov: [u32], ci: u64) {
+    let k = i
+    let cv = std.simd.u32x8.splat(c)
+    let full = std.simd.u32x8.splat(255)
+    let sh = std.simd.u32x8.splat(24)
+    while k + 8 <= j {
+        let a = std.simd.u32x8.load_slice(cov, ci + k - i)
+        let s = scale8(cv, a)
+        let d = std.simd.u32x8.load_slice(px, k)
+        std.simd.u32x8.store_slice(s + scale8(d, full - (s >> sh)), mut px, k)
+        k += 8
+    }
+    while k < j {
+        let a = cov[ci + k - i]
+        if a != 0 {
+            let s = scale(c, a)
+            px[k] = s + scale(px[k], 255 - (s >> 24))
+        }
+        k += 1
+    }
+}
+
+/// Blends pixels `src[si..]` over `px[i..j]`, each scaled by `alpha`.
+@overflow(wrap)
+pub fn span_pixels(mut px: Vec<u32>, i: u64, j: u64, src: [u32], si: u64, alpha: u32) {
+    if alpha == 0 { return }
+    let k = i
+    let av = std.simd.u32x8.splat(alpha)
+    let full = std.simd.u32x8.splat(255)
+    let sh = std.simd.u32x8.splat(24)
+    while k + 8 <= j {
+        let s0 = std.simd.u32x8.load_slice(src, si + k - i)
+        let s = if alpha >= 255 { s0 } else { scale8(s0, av) }
+        let d = std.simd.u32x8.load_slice(px, k)
+        std.simd.u32x8.store_slice(s + scale8(d, full - (s >> sh)), mut px, k)
+        k += 8
+    }
+    while k < j {
+        let s = if alpha >= 255 { src[si + k - i] } else { scale(src[si + k - i], alpha) }
+        px[k] = s + scale(px[k], 255 - (s >> 24))
+        k += 1
+    }
+}
+
+/// Copies opaque pixels `src[si..]` onto `px[i..j]`.
+pub fn span_copy(mut px: Vec<u32>, i: u64, j: u64, src: [u32], si: u64) {
+    let k = i
+    while k + 8 <= j {
+        std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(src, si + k - i), mut px, k)
+        k += 8
+    }
+    while k < j {
+        px[k] = src[si + k - i]
+        k += 1
+    }
+}
+
+/// Blends pixels `src[si..]` over `px[i..j]`, pixel k scaled by cov[ci + k - i].
+@overflow(wrap)
+pub fn span_pixels_mask(mut px: Vec<u32>, i: u64, j: u64, src: [u32], si: u64, cov: [u32], ci: u64) {
+    let k = i
+    let full = std.simd.u32x8.splat(255)
+    let sh = std.simd.u32x8.splat(24)
+    while k + 8 <= j {
+        let a = std.simd.u32x8.load_slice(cov, ci + k - i)
+        let s = scale8(std.simd.u32x8.load_slice(src, si + k - i), a)
+        let d = std.simd.u32x8.load_slice(px, k)
+        std.simd.u32x8.store_slice(s + scale8(d, full - (s >> sh)), mut px, k)
+        k += 8
+    }
+    while k < j {
+        let s = scale(src[si + k - i], cov[ci + k - i])
+        px[k] = s + scale(px[k], 255 - (s >> 24))
+        k += 1
+    }
+}
