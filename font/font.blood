@@ -1,0 +1,250 @@
+namespace font
+
+/// Fonts, see docs/web-engine.md.
+pub const VERSION: u64 = 1
+
+/// Why a font cannot be read. `what` names the table or feature.
+pub struct Error {
+    pub what: str
+}
+
+/// One placed glyph. `x`, `y` are in pixels from the start of the text, `cluster` is the byte
+/// in the text where the glyph's characters start, `advance` the pixels to the next glyph.
+@derive(Copy)
+pub struct Glyph {
+    pub id: u32
+    pub x: f64
+    pub y: f64
+    pub cluster: u64
+    pub advance: f64
+}
+
+/// A font face read from a TrueType or OpenType file.
+pub struct Face {
+    /// Units per em.
+    pub units: f64
+    /// Family name from the name table.
+    pub family: str = ""
+    /// The face's own weight: OS/2 usWeightClass, or the wght default of a variable font.
+    pub weight: f64 = 400.0
+    /// True for italic or oblique faces.
+    pub italic: bool = false
+    /// Weight range the face covers: equal for a static face.
+    pub weight_min: f64 = 400.0
+    pub weight_max: f64 = 400.0
+    priv data: Vec<u8> = []
+    priv glyphs: u64 = 0
+    // 0 none, 1 glyf, 2 CFF, 3 CFF2.
+    priv outlines: u8 = 0
+    priv glyf: u64 = 0
+    priv glyf_len: u64 = 0
+    priv loca: u64 = 0
+    priv loca_len: u64 = 0
+    priv loca_long: bool = false
+    priv gvar: u64 = 0
+    priv gvar_len: u64 = 0
+    priv hhea_ascent: f64 = 0.0
+    priv hhea_descent: f64 = 0.0
+    priv hhea_gap: f64 = 0.0
+    priv typo_ascent: f64 = 0.0
+    priv typo_descent: f64 = 0.0
+    priv typo_gap: f64 = 0.0
+    priv win_ascent: f64 = 0.0
+    priv win_descent: f64 = 0.0
+    priv use_typo: bool = false
+    priv adv: Vec<f32> = []
+    priv lsb: Vec<f32> = []
+    priv bmp: Vec<u16> = []
+    // Code point ranges above the basic plane: start, end, first glyph.
+    priv astral: Vec<u32> = []
+    priv axis_count: u64 = 0
+    priv wght_axis: u64 = 0xFFFF
+    priv wght_min: f64 = 0.0
+    priv wght_def: f64 = 0.0
+    priv wght_max: f64 = 0.0
+    // avar map of the wght axis: from, to pairs.
+    priv avar: Vec<f64> = []
+    // Variation regions: start, peak, end per axis.
+    priv regions: Vec<f64> = []
+    // Advance variations of glyph g: adv_first[g]..adv_first[g + 1] into region and delta.
+    priv adv_first: Vec<u32> = []
+    priv adv_region: Vec<u32> = []
+    priv adv_delta: Vec<f32> = []
+    priv ot: Layout = Layout {}
+}
+
+/// Reads a face from the bytes of a .ttf or .otf file.
+pub fn load(bytes: Vec<u8>) -> Face fails { Error } {
+    let f = load_face(bytes)?
+    f.data = bytes.clone()
+    f
+}
+
+/// Advance width of `text` with kerning and default ligatures, as canvas measureText: words and
+/// spaces are shaped apart, so nothing kerns across a space. `spacing` is added after every
+/// glyph, `tabular` turns on tnum. Canvas itself measures with spacing 0 and no tnum.
+pub fn Face.measure(f: Face, text: str, size: f64, weight: f64, spacing: f64, tabular: bool) -> f64 {
+    let b = Buf.new()
+    f.measure_with(text, size, weight, spacing, tabular, mut b)
+}
+
+/// `measure` with scratch buffers kept by the caller: no allocation once they have grown.
+pub fn Face.measure_with(f: Face, text: str, size: f64, weight: f64, spacing: f64, tabular: bool, mut b: Buf) -> f64 {
+    let sp = spacing.to_f32()
+    let liga = spacing == 0.0
+    if shape_words(f, text, size, weight, tabular, liga, mut b) {
+        // Each word's width is its 16.16 sum made float; the words add up in float.
+        let total: f32 = 0.0
+        let k: u64 = 0
+        while k < b.len() {
+            let w = b.word[k]
+            let t: i64 = 0
+            let count: u64 = 0
+            while k < b.len() && b.word[k] == w {
+                t = t + b.adv[k]
+                count += 1
+                k += 1
+            }
+            let ww = (t.to_f64() / 65536.0).to_f32()
+            if sp != 0.0f32 {
+                for _ in 0..count { ww = ww + sp }
+            }
+            total = total + ww
+        }
+        return total.to_f64()
+    }
+    let total: f32 = 0.0
+    let from: u64 = 0
+    while from < text.len() {
+        let to = word_end(text, from)
+        let _ = shape_range(f, text, from, to, size, weight, tabular, liga, false, mut b)
+        let w = run_width(b)
+        if sp != 0.0f32 {
+            for _ in 0..b.len() { w = w + sp }
+        }
+        total = total + w
+        from = to
+    }
+    total.to_f64()
+}
+
+/// Width of a span holding `text` as Chrome lays it out: the text is shaped as one run (kerning
+/// across spaces), `spacing` follows every glyph, and the sum is rounded up to 1/64 px.
+pub fn Face.measure_dom(f: Face, text: str, size: f64, weight: f64, spacing: f64, tabular: bool) -> f64 {
+    let b = Buf.new()
+    f.measure_dom_with(text, size, weight, spacing, tabular, mut b)
+}
+
+pub fn Face.measure_dom_with(f: Face, text: str, size: f64, weight: f64, spacing: f64, tabular: bool, mut b: Buf) -> f64 {
+    shape_into(f, text, size, weight, tabular, spacing == 0.0, mut b)
+    // Chrome sums the shaped advances, then adds the spacing glyph by glyph, both in float.
+    let w = run_width(b)
+    let sp = spacing.to_f32()
+    if sp != 0.0f32 {
+        for _ in 0..b.len() { w = w + sp }
+    }
+    std.f64.ceil(w.to_f64() * 64.0) / 64.0
+}
+
+/// Glyphs of canvas text in order, positioned in pixels: words and spaces shaped apart.
+pub fn Face.shape(f: Face, text: str, size: f64, weight: f64, spacing: f64, tabular: bool) -> Vec<Glyph> {
+    let b = Buf.new()
+    let out: Vec<Glyph> = []
+    if shape_words(f, text, size, weight, tabular, spacing == 0.0, mut b) {
+        let _ = push_glyphs(b, spacing, 0.0, mut out)
+        return out
+    }
+    let x: f32 = 0.0
+    let from: u64 = 0
+    while from < text.len() {
+        let to = word_end(text, from)
+        let _ = shape_range(f, text, from, to, size, weight, tabular, spacing == 0.0, false, mut b)
+        x = push_glyphs(b, spacing, x, mut out)
+        from = to
+    }
+    out
+}
+
+/// Glyphs of DOM text in order, positioned in pixels: the text shaped as one run.
+pub fn Face.shape_dom(f: Face, text: str, size: f64, weight: f64, spacing: f64, tabular: bool) -> Vec<Glyph> {
+    let b = Buf.new()
+    shape_into(f, text, size, weight, tabular, spacing == 0.0, mut b)
+    let out: Vec<Glyph> = Vec.with_capacity(b.len())
+    let _ = push_glyphs(b, spacing, 0.0, mut out)
+    out
+}
+
+priv fn push_glyphs(b: Buf, spacing: f64, x0: f32, mut out: Vec<Glyph>) -> f32 {
+    let x = x0
+    let sp = spacing.to_f32()
+    for k in 0..b.len() {
+        let a = b.adv[k].to_f64().to_f32() / 65536.0f32 + sp
+        out.push(Glyph {
+            id: b.gid[k]
+            x: (x + b.xoff[k].to_f64().to_f32() / 65536.0f32).to_f64()
+            y: -b.yoff[k].to_f64() / 65536.0
+            cluster: b.cluster[k].to_u64()
+            advance: a.to_f64()
+        })
+        x = x + a
+    }
+    x
+}
+
+/// fontBoundingBoxAscent, rounded as Chrome does.
+pub fn Face.ascent(f: Face, size: f64) -> f64 {
+    std.f64.floor(metric_ascent(f) * size / f.units + 0.5)
+}
+
+/// fontBoundingBoxDescent, rounded as Chrome does.
+pub fn Face.descent(f: Face, size: f64) -> f64 {
+    std.f64.floor(metric_descent(f) * size / f.units + 0.5)
+}
+
+/// hhea line gap in pixels, unrounded (0 for Overpass).
+pub fn Face.line_gap(f: Face, size: f64) -> f64 {
+    let g = if f.use_typo { f.typo_gap } else { f.hhea_gap }
+    g * size / f.units
+}
+
+/// True when the face has a wght axis.
+pub fn Face.variable(f: Face) -> bool {
+    f.wght_axis != NO_AXIS
+}
+
+/// True when Chrome would draw the code point `c` with this face rather than fall back to
+/// another font: the face maps it to a glyph, or it is a C1 control (U+0080 to U+009F, which
+/// Chrome draws as this face's .notdef) or a default ignorable (drawn as nothing).
+pub fn Face.has(f: Face, c: u32) -> bool {
+    cmap_glyph(f, c) != 0 || (c >= 0x80 && c <= 0x9F) || default_ignorable(c)
+}
+
+/// Glyph id for the code point `c`, 0 when missing.
+pub fn Face.glyph(f: Face, c: u32) -> u32 {
+    cmap_glyph(f, c)
+}
+
+/// Outline of a glyph at a weight as path verbs: 0 move x y, 1 line x y, 2 cubic x1 y1 x2 y2 x y,
+/// 3 close. Font units, y up.
+pub fn Face.outline(f: Face, glyph: u32, weight: f64) -> Vec<f32> {
+    glyph_outline(f, glyph, weight)
+}
+
+priv fn metric_ascent(f: Face) -> f64 {
+    if f.use_typo { return f.typo_ascent }
+    if f.hhea_ascent != 0.0 || f.hhea_descent != 0.0 { return f.hhea_ascent }
+    f.win_ascent
+}
+
+priv fn metric_descent(f: Face) -> f64 {
+    if f.use_typo { return -f.typo_descent }
+    if f.hhea_ascent != 0.0 || f.hhea_descent != 0.0 { return -f.hhea_descent }
+    f.win_descent
+}
+
+/// Width of a shaped run: the advances summed in 16.16, then converted once.
+priv fn run_width(b: Buf) -> f32 {
+    let t: i64 = 0
+    for a in b.adv { t = t + a }
+    (t.to_f64() / 65536.0).to_f32()
+}

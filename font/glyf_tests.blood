@@ -1,0 +1,73 @@
+namespace font
+
+test "outline points fill the glyf bounding box at the default weight" {
+    provide { std.sys.Host } {
+        let f = load(std.sys.Fs.read(GOLD_FONT)?)?
+        let d = f.data.view_of()
+        let id: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+        let bad: u64 = 0
+        let checked: u64 = 0
+        for g in 0..f.glyphs {
+            let (at, len) = glyf_span(d, f, g)
+            if len < 10 || i16_at(d, at) == 0 { continue }
+            let p = Points {}
+            glyph_points(f, d, g, 0.0, 0, mut p, id)
+            if p.x.len() == 0 { continue }
+            let x0: f64 = 1.0e9
+            let y0: f64 = 1.0e9
+            let x1: f64 = -1.0e9
+            let y1: f64 = -1.0e9
+            for k in 0..p.x.len() {
+                x0 = std.f64.min(x0, p.x[k])
+                y0 = std.f64.min(y0, p.y[k])
+                x1 = std.f64.max(x1, p.x[k])
+                y1 = std.f64.max(y1, p.y[k])
+            }
+            // The outline starts at the left phantom point: xMin - lsb.
+            let shift = i16_at(d, at + 2).to_f64() - f.lsb[g].to_f64()
+            let ok = std.f64.abs(x0 + shift - i16_at(d, at + 2).to_f64()) <= 1.0
+                && std.f64.abs(y0 - i16_at(d, at + 4).to_f64()) <= 1.0
+                && std.f64.abs(x1 + shift - i16_at(d, at + 6).to_f64()) <= 1.0
+                && std.f64.abs(y1 - i16_at(d, at + 8).to_f64()) <= 1.0
+            checked += 1
+            if !ok {
+                bad += 1
+                let _ = dbg("glyph $g: $x0 $y0 $x1 $y1 vs ${i16_at(d, at + 2)} ${i16_at(d, at + 4)} ${i16_at(d, at + 6)} ${i16_at(d, at + 8)}")
+            }
+        }
+        let _ = dbg("checked $checked glyphs, $bad off")
+        assert checked > 1000 && bad == 0
+    }
+}
+
+test "outline verbs are well formed" {
+    provide { std.sys.Host } {
+        let f = load(std.sys.Fs.read(GOLD_FONT)?)?
+        for w in [100.0f64, 400.0, 650.0, 900.0] {
+            for g in 0..f.glyphs.to_u32() {
+                let o = f.outline(g, w)
+                let i: u64 = 0
+                let open = false
+                while i < o.len() {
+                    let v = o[i]
+                    if v == 0.0 {
+                        assert !open
+                        open = true
+                        i += 3
+                    } else if v == 1.0 {
+                        assert open
+                        i += 3
+                    } else if v == 2.0 {
+                        assert open
+                        i += 7
+                    } else {
+                        assert v == 3.0 && open
+                        open = false
+                        i += 1
+                    }
+                }
+                assert i == o.len() && !open
+            }
+        }
+    }
+}

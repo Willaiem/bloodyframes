@@ -1,0 +1,934 @@
+namespace font
+
+// Shaping: characters to positioned glyphs, in the manner of HarfBuzz as Chrome drives it.
+// Positions are in 16.16 fixed pixels.
+
+priv const NONE: u64 = 0xFFFFFFFFFFFFFFFF
+priv const MAX_CONTEXT: u64 = 64
+
+/// Scratch buffers of one shaping. Reused between calls.
+pub struct Buf {
+    priv gid: Vec<u32> = []
+    priv cluster: Vec<u32> = []
+    priv cp: Vec<u32> = []
+    priv cls: Vec<u8> = []
+    priv hidden: Vec<bool> = []
+    priv adv: Vec<i64> = []
+    priv xoff: Vec<i64> = []
+    priv yoff: Vec<i64> = []
+    priv attach: Vec<u64> = []
+    // Canvas text is shaped word by word: glyphs of different words never interact.
+    priv word: Vec<u32> = []
+    priv n: f64 = 0.0
+    priv nv: f64 = 0.0
+    priv ivs_sc: Vec<f64> = []
+    priv ivs_for: f64 = -9.0
+    priv sub_var: u64 = 0
+    priv pos_var: u64 = 0
+    priv for_size: f64 = -1.0
+    priv for_weight: f64 = -1.0
+    // Rounded advances in font units for up to 4 weights: slot s holds weight slot_w[s];
+    // -1 marks a glyph not computed yet.
+    priv slot_w: Vec<f64> = []
+    priv slot_units: Vec<i32> = []
+    priv slot: u64 = 0
+    priv slot_next: u64 = 0
+    priv x_scale: i64 = 0
+    priv x_mult: i64 = 0
+    priv x_multf: f32 = 0.0
+}
+
+pub fn Buf.new() -> Buf {
+    Buf {}
+}
+
+pub fn Buf.len(b: Buf) -> u64 {
+    b.gid.len()
+}
+
+priv fn Buf.clear(mut b: Buf) {
+    b.gid.clear()
+    b.cluster.clear()
+    b.cp.clear()
+    b.cls.clear()
+    b.hidden.clear()
+    b.adv.clear()
+    b.xoff.clear()
+    b.yoff.clear()
+    b.attach.clear()
+    b.word.clear()
+}
+
+priv fn Buf.push(mut b: Buf, g: u32, cluster: u32, cp: u32, cls: u8, hidden: bool, word: u32) {
+    b.word.push(word)
+    b.gid.push(g)
+    b.cluster.push(cluster)
+    b.cp.push(cp)
+    b.cls.push(cls)
+    b.hidden.push(hidden)
+}
+
+priv fn Buf.remove_at(mut b: Buf, i: u64) {
+    let _ = b.gid.remove_copy(i) ?? 0
+    let _ = b.cluster.remove_copy(i) ?? 0
+    let _ = b.cp.remove_copy(i) ?? 0
+    let _ = b.cls.remove_copy(i) ?? 0
+    let _ = b.hidden.remove_copy(i) ?? false
+    let _ = b.word.remove_copy(i) ?? 0
+}
+
+priv fn Buf.insert_at(mut b: Buf, i: u64, g: u32, cluster: u32, cp: u32, cls: u8) {
+    b.gid.insert_copy(i, g) ?? ()
+    b.cluster.insert_copy(i, cluster) ?? ()
+    b.cp.insert_copy(i, cp) ?? ()
+    b.cls.insert_copy(i, cls) ?? ()
+    b.hidden.insert_copy(i, false) ?? ()
+    let w = if i > 0 { b.word[i - 1] } else if b.word.len() > 0 { b.word[0] } else { 0 }
+    b.word.insert_copy(i, w) ?? ()
+}
+
+@inline(always)
+priv fn em_scale(b: Buf, v: i64) -> i64 {
+    (v * b.x_mult + 32768) >> 16
+}
+
+priv fn em_scalef(b: Buf, v: f64) -> i64 {
+    hb_round(v.to_f32() * b.x_multf)
+}
+
+/// HarfBuzz rounds floats as floorf(x + 0.5f).
+priv fn hb_round(x: f32) -> i64 {
+    std.f32.floor(x + 0.5f32).to_f64().to_i64()
+}
+
+priv fn em_fscale(b: Buf, v: f64) -> f32 {
+    v.to_f32() * b.x_multf
+}
+
+priv const SLOTS: u64 = 4
+priv const UNKNOWN_ADVANCE: i32 = -2147483648
+
+/// Sets the scale and variation state for a size and weight, unless already set.
+priv fn prepare(f: Face, size: f64, weight: f64, mut b: Buf) {
+    if size == b.for_size && weight == b.for_weight { return }
+    let size32 = size.to_f32()
+    b.x_scale = (size32 * 65536.0f32).to_f64().to_i64()
+    b.x_mult = (b.x_scale << 16) / f.units.to_i64()
+    b.x_multf = b.x_scale.to_f64().to_f32() / f.units.to_f32()
+    b.for_size = size
+    if weight == b.for_weight { return }
+    b.for_weight = weight
+    b.n = norm_weight(f, weight)
+    b.nv = norm_weight_2dot14(f, weight)
+    b.sub_var = feature_variant(f.ot.sub_conds, f.ot.sub_cstart, f.wght_axis, b.nv)
+    b.pos_var = feature_variant(f.ot.pos_conds, f.ot.pos_cstart, f.wght_axis, b.nv)
+    if b.nv != b.ivs_for || b.ivs_sc.is_empty() {
+        ivs_scalars(f, b.nv, mut b.ivs_sc)
+        b.ivs_for = b.nv
+    }
+    // Pick the advance slot of this weight, or recycle the oldest.
+    for s in 0..b.slot_w.len() {
+        if b.slot_w[s] == weight {
+            b.slot = s
+            return
+        }
+    }
+    let g = f.glyphs
+    if b.slot_w.len() < SLOTS {
+        b.slot = b.slot_w.len()
+        b.slot_w.push(weight)
+        for _ in 0..g { b.slot_units.push(UNKNOWN_ADVANCE) }
+        return
+    }
+    b.slot = b.slot_next
+    b.slot_next = (b.slot_next + 1) % SLOTS
+    b.slot_w[b.slot] = weight
+    for k in 0..g { b.slot_units[b.slot * g + k] = UNKNOWN_ADVANCE }
+}
+
+/// `glyph_advance` through the per weight cache of `b`.
+priv fn cached_advance(f: Face, g: u32, size: f32, mut b: Buf) -> i64 {
+    let gi = g.to_u64()
+    if gi >= f.glyphs { return 0 }
+    let at = b.slot * f.glyphs + gi
+    let u = b.slot_units[at]
+    let units = if u != UNKNOWN_ADVANCE {
+        u.to_f32()
+    } else {
+        let v = std.f64.floor(advance_units(f, g, b.n) + 0.5)
+        b.slot_units[at] = v.to_i32()
+        v.to_f32()
+    }
+    let px = (units * size) / f.units.to_f32()
+    (px * 65536.0f32).to_f64().to_i64()
+}
+
+priv fn default_ignorable(c: u32) -> bool {
+    if c < 0xAD { return false }
+    c == 0xAD || c == 0x34F || c == 0x61C || (c >= 0x115F && c <= 0x1160) || (c >= 0x17B4 && c <= 0x17B5)
+        || (c >= 0x180B && c <= 0x180F) || (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E)
+        || (c >= 0x2060 && c <= 0x206F) || c == 0x3164 || (c >= 0xFE00 && c <= 0xFE0F) || c == 0xFEFF
+        || c == 0xFFA0 || (c >= 0xFFF0 && c <= 0xFFF8) || (c >= 0x1BCA0 && c <= 0x1BCA3)
+        || (c >= 0x1D173 && c <= 0x1D17A) || (c >= 0xE0000 && c <= 0xE0FFF)
+}
+
+/// Script of a code point among the ones we pick lookups for, NONE for common characters.
+priv fn script_of(c: u32) -> u64 {
+    if c < 0x41 { return NONE }
+    if (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0xC0 && c <= 0x24F && c != 0xD7 && c != 0xF7)
+        || (c >= 0x1E00 && c <= 0x1EFF) || c == 0xAA || c == 0xBA {
+        return S_LATN
+    }
+    if c >= 0x400 && c <= 0x52F { return S_CYRL }
+    if c >= 0x370 && c <= 0x3FF { return S_GREK }
+    NONE
+}
+
+/// Decodes one UTF-8 character at `i`; returns the code point and its length.
+priv fn utf8_at(s: [u8], i: u64) -> (u32, u64) {
+    let b0 = s[i].to_u32()
+    if b0 < 0x80 { return (b0, 1) }
+    let n = s.len()
+    if b0 >= 0xF0 && i + 3 < n {
+        return (((b0 & 7) << 18) | ((s[i + 1].to_u32() & 0x3F) << 12) | ((s[i + 2].to_u32() & 0x3F) << 6) | (s[i + 3].to_u32() & 0x3F), 4)
+    }
+    if b0 >= 0xE0 && i + 2 < n {
+        return (((b0 & 0xF) << 12) | ((s[i + 1].to_u32() & 0x3F) << 6) | (s[i + 2].to_u32() & 0x3F), 3)
+    }
+    if b0 >= 0xC0 && i + 1 < n {
+        return (((b0 & 0x1F) << 6) | (s[i + 1].to_u32() & 0x3F), 2)
+    }
+    (0xFFFD, 1)
+}
+
+/// Shapes `text` into `b` as one run, as DOM text is. `liga` turns on liga and clig.
+priv fn shape_into(f: Face, text: str, size: f64, weight: f64, tabular: bool, liga: bool, mut b: Buf) {
+    let _ = shape_range(f, text, 0, text.len(), size, weight, tabular, liga, false, mut b)
+}
+
+/// True for the characters canvas text is split at before shaping: each is shaped alone.
+priv fn word_break(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n'
+}
+
+/// End of the word starting at `from`: a run of non-space characters, or a single space.
+priv fn word_end(text: str, from: u64) -> u64 {
+    let tb: [u8] = text
+    if word_break(tb[from]) { return from + 1 }
+    let i = from + 1
+    while i < tb.len() && !word_break(tb[i]) { i += 1 }
+    i
+}
+
+/// Shapes canvas text into `b`: words and spaces apart, as Chrome's word shaper does, in one
+/// pass when every word uses the same lookups, else word by word with `each` called per word.
+/// Returns false when the caller must go word by word.
+priv fn shape_words(f: Face, text: str, size: f64, weight: f64, tabular: bool, liga: bool, mut b: Buf) -> bool {
+    shape_range(f, text, 0, text.len(), size, weight, tabular, liga, true, mut b)
+}
+
+/// Shapes the bytes `from..to` of `text` into `b`; clusters count from the start of `text`.
+/// With `words`, each word is shaped on its own; returns false (and shapes nothing) when the
+/// words need different lookups.
+priv fn shape_range(f: Face, text: str, from: u64, to: u64, size: f64, weight: f64, tabular: bool, liga: bool, words: bool, mut b: Buf) -> bool {
+    b.clear()
+    let d = f.data.view_of()
+    let script = NONE
+    let tb: [u8] = text
+    let i = from
+    let word: u32 = 0
+    let in_break = false
+    let word_script = NONE
+    while i < to {
+        let (c, len) = utf8_at(tb, i)
+        let c2 = if c == 0xA0 { 0x20u32 } else { c }
+        if words {
+            let brk = c < 0x80 && word_break(c.to_u8())
+            if i > from && (brk || in_break) {
+                if !end_word(f, mut script, word_script) { return false }
+                word += 1
+                word_script = NONE
+            }
+            in_break = brk
+            if word_script == NONE { word_script = script_of(c2) }
+        } else if script == NONE {
+            script = script_of(c2)
+        }
+        let g = cmap_glyph(f, c2)
+        let cls = f.ot.class[g.to_u64()]
+        b.push(g, i.to_u32(), c2, cls, default_ignorable(c2), word)
+        i += len
+    }
+    if words && !end_word(f, mut script, word_script) { return false }
+    if script == NONE { script = S_DFLT }
+    let size32 = size.to_f32()
+    prepare(f, size, weight, mut b)
+
+    // Substitution.
+    let on = F_CCMP | F_LOCL | F_RLIG | F_RCLT | F_CALT | F_RVRN | F_REQUIRED
+    if liga { on = on | F_LIGA | F_CLIG }
+    if tabular { on = on | F_TNUM }
+    let nl = f.ot.sub_lookups.len()
+    for k in f.ot.sub_act_start[script]..f.ot.sub_act_start[script + 1] {
+        let li = f.ot.sub_act[k]
+        if (f.ot.sub_mask[b.sub_var * SCRIPTS * nl + script * nl + li] & on) != 0 { apply_lookup(f, d, false, li, mut b) }
+    }
+
+    // Advances and positioning.
+    let n = b.len()
+    for k in 0..n {
+        b.adv.push(cached_advance(f, b.gid[k], size32, mut b))
+        b.xoff.push(0)
+        b.yoff.push(0)
+        b.attach.push(0)
+    }
+    let pon = F_KERN | F_MARK | F_MKMK | F_DIST | F_CURS | F_ABVM | F_BLWM | F_REQUIRED
+    let pl = f.ot.pos_lookups.len()
+    for k in f.ot.pos_act_start[script]..f.ot.pos_act_start[script + 1] {
+        let li = f.ot.pos_act[k]
+        if (f.ot.pos_mask[b.pos_var * SCRIPTS * pl + script * pl + li] & pon) != 0 { apply_lookup(f, d, true, li, mut b) }
+    }
+    if pl == 0 && f.ot.kern_pairs.len() > 0 { apply_kern_table(f, mut b) }
+
+    // Marks have no advance; hidden characters take none and draw as nothing.
+    let space = cmap_glyph(f, 0x20)
+    for k in 0..n {
+        if b.cls[k] == C_MARK { b.adv[k] = 0 }
+        if b.hidden[k] {
+            b.adv[k] = 0
+            b.xoff[k] = 0
+            b.yoff[k] = 0
+            b.gid[k] = space
+        }
+    }
+    // Attached marks: offsets relative to their base.
+    for k in 0..n {
+        let a = b.attach[k]
+        if a == 0 || a > k { continue }
+        let j = k - a
+        b.xoff[k] = b.xoff[k] + b.xoff[j]
+        b.yoff[k] = b.yoff[k] + b.yoff[j]
+        for m in j..k { b.xoff[k] = b.xoff[k] - b.adv[m] }
+    }
+    true
+}
+
+/// Ends a word in one pass shaping: its script must use the same lookups as the others.
+priv fn end_word(f: Face, mut script: u64, word_script: u64) -> bool {
+    let c = f.ot.canon[if word_script == NONE { S_DFLT } else { word_script }]
+    if script == NONE {
+        script = c
+        return true
+    }
+    script == c
+}
+
+priv fn apply_kern_table(f: Face, mut b: Buf) {
+    let n = b.len()
+    let prev = NONE
+    for k in 0..n {
+        if b.cls[k] == C_MARK { continue }
+        if prev != NONE && b.word[prev] == b.word[k] {
+            let key = (b.gid[prev] << 16) | b.gid[k]
+            let lo: u64 = 0
+            let hi = f.ot.kern_pairs.len()
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                let v = f.ot.kern_pairs[mid]
+                if key < v { hi = mid } else if key > v { lo = mid + 1 } else {
+                    b.adv[prev] = b.adv[prev] + em_scale(b, f.ot.kern_values[mid].to_i64())
+                    break
+                }
+            }
+        }
+        prev = k
+    }
+}
+
+// Lookups.
+
+/// Lookup type and subtable offset, following extension subtables.
+priv fn real_subtable(d: [u8], pos: bool, kind: u32, st: u64) -> (u32, u64) {
+    let ext = if pos { 9u32 } else { 7u32 }
+    if kind == ext {
+        return (u16_at(d, st + 2), st + u32_at(d, st + 4).to_u64())
+    }
+    (kind, st)
+}
+
+/// True when glyph `i` is skipped by the lookup flags.
+@inline(always)
+priv fn ignored(f: Face, d: [u8], b: Buf, i: u64, flags: u32, set: u64) -> bool {
+    let c = b.cls[i]
+    if c == C_MARK {
+        if (flags & 8) != 0 { return true }
+        if (flags & 0x10) != 0 {
+            if set != 0 && coverage(d, set, b.gid[i]) == NOT_COVERED { return true }
+        } else if (flags & 0xFF00) != 0 {
+            if f.ot.mark_class[b.gid[i].to_u64()].to_u32() != (flags >> 8) { return true }
+        }
+        return false
+    }
+    if c == C_BASE && (flags & 2) != 0 { return true }
+    if c == C_LIGA && (flags & 4) != 0 { return true }
+    false
+}
+
+/// Applies lookup `li` over the whole buffer.
+priv fn apply_lookup(f: Face, d: [u8], pos: bool, li: u64, mut b: Buf) {
+    let starts = if pos { f.ot.pos_start.view_of() } else { f.ot.sub_start.view_of() }
+    if li + 1 >= starts.len() || starts[li] == starts[li + 1] { return }
+    let flags = if pos { f.ot.pos_flags[li] } else { f.ot.sub_flags[li] }
+    let set = if pos { f.ot.pos_set[li] } else { f.ot.sub_set[li] }
+    if !pos && f.ot.sub_kind[starts[li]] == 8 {
+        // Reverse chaining: from the end, one glyph at a time.
+        let i = b.len()
+        while i > 0 {
+            i -= 1
+            if ignored(f, d, b, i, flags, set) { continue }
+            let _ = apply_at(f, d, pos, li, i, mut b)
+        }
+        return
+    }
+    let bits = if pos { f.ot.pos_first.view_of() } else { f.ot.sub_first.view_of() }
+    let row = li * f.ot.words
+    let i: u64 = 0
+    while i < b.len() {
+        let g = b.gid[i].to_u64()
+        if (bits[row + g / 64] & (1u64 << (g % 64))) == 0 || ignored(f, d, b, i, flags, set) {
+            i += 1
+            continue
+        }
+        let next = apply_at(f, d, pos, li, i, mut b)
+        i = if next == NONE { i + 1 } else { std.num.max(next, i + 1) }
+    }
+}
+
+/// Applies lookup `li` once at glyph `i`. Returns the next glyph to look at, or NONE.
+priv fn apply_at(f: Face, d: [u8], pos: bool, li: u64, i: u64, mut b: Buf) -> u64 {
+    if pos {
+        if li + 1 >= f.ot.pos_start.len() { return NONE }
+        let flags = f.ot.pos_flags[li]
+        let set = f.ot.pos_set[li]
+        for k in f.ot.pos_start[li]..f.ot.pos_start[li + 1] {
+            let r = apply_pos(f, d, f.ot.pos_kind[k], f.ot.pos_off[k], f.ot.pos_pair[k], flags, set, i, mut b)
+            if r != NONE { return r }
+        }
+    } else {
+        if li + 1 >= f.ot.sub_start.len() { return NONE }
+        let flags = f.ot.sub_flags[li]
+        let set = f.ot.sub_set[li]
+        for k in f.ot.sub_start[li]..f.ot.sub_start[li + 1] {
+            let r = apply_sub(f, d, f.ot.sub_kind[k], f.ot.sub_off[k], flags, set, i, mut b)
+            if r != NONE { return r }
+        }
+    }
+    NONE
+}
+
+/// Next glyph after `i` that the lookup does not skip, or NONE.
+priv fn next_glyph(f: Face, d: [u8], b: Buf, i: u64, flags: u32, set: u64) -> u64 {
+    let j = i + 1
+    let w = b.word[i]
+    while j < b.len() {
+        if b.word[j] != w { return NONE }
+        if !ignored(f, d, b, j, flags, set) { return j }
+        j += 1
+    }
+    NONE
+}
+
+priv fn prev_glyph(f: Face, d: [u8], b: Buf, i: u64, flags: u32, set: u64) -> u64 {
+    let j = i
+    let w = b.word[i]
+    while j > 0 {
+        j -= 1
+        if b.word[j] != w { return NONE }
+        if !ignored(f, d, b, j, flags, set) { return j }
+    }
+    NONE
+}
+
+priv fn set_glyph(f: Face, mut b: Buf, i: u64, g: u32) {
+    b.gid[i] = g
+    if g.to_u64() < f.glyphs {
+        let c = f.ot.class[g.to_u64()]
+        if c != 0 || f.ot.gdef != 0 { b.cls[i] = c }
+    }
+}
+
+// GSUB subtables.
+
+priv fn apply_sub(f: Face, d: [u8], t: u32, st: u64, flags: u32, set: u64, i: u64, mut b: Buf) -> u64 {
+    let g = b.gid[i]
+    let format = u16_at(d, st)
+    if t == 1 {
+        let ci = coverage(d, st + u16_at(d, st + 2).to_u64(), g)
+        if ci == NOT_COVERED { return NONE }
+        if format == 1 {
+            set_glyph(f, mut b, i, (g + u16_at(d, st + 4)) & 0xFFFF)
+        } else {
+            if ci >= u16_at(d, st + 4).to_u64() { return NONE }
+            set_glyph(f, mut b, i, u16_at(d, st + 6 + 2 * ci))
+        }
+        return i + 1
+    }
+    if t == 2 || t == 3 {
+        let ci = coverage(d, st + u16_at(d, st + 2).to_u64(), g)
+        if ci == NOT_COVERED || ci >= u16_at(d, st + 4).to_u64() { return NONE }
+        let seq = st + u16_at(d, st + 6 + 2 * ci).to_u64()
+        let count = u16_at(d, seq).to_u64()
+        if t == 3 {
+            if count == 0 { return NONE }
+            set_glyph(f, mut b, i, u16_at(d, seq + 2))
+            return i + 1
+        }
+        if count == 0 {
+            b.remove_at(i)
+            return i
+        }
+        set_glyph(f, mut b, i, u16_at(d, seq + 2))
+        let cl = b.cluster[i]
+        let cp = b.cp[i]
+        for k in 1..count {
+            let ng = u16_at(d, seq + 2 + 2 * k)
+            b.insert_at(i + k, ng, cl, cp, 0)
+            set_glyph(f, mut b, i + k, ng)
+        }
+        return i + count
+    }
+    if t == 4 {
+        let ci = coverage(d, st + u16_at(d, st + 2).to_u64(), g)
+        if ci == NOT_COVERED || ci >= u16_at(d, st + 4).to_u64() { return NONE }
+        let ls = st + u16_at(d, st + 6 + 2 * ci).to_u64()
+        let nlig = u16_at(d, ls).to_u64()
+        let at: [u64; 64] = [0; 64]
+        for k in 0..nlig {
+            let lig = ls + u16_at(d, ls + 2 + 2 * k).to_u64()
+            let comps = u16_at(d, lig + 2).to_u64()
+            if comps == 0 || comps > MAX_CONTEXT { continue }
+            let j = i
+            let ok = true
+            for c in 1..comps {
+                j = next_glyph(f, d, b, j, flags, set)
+                if j == NONE || b.gid[j] != u16_at(d, lig + 4 + 2 * (c - 1)) {
+                    ok = false
+                    break
+                }
+                at[c] = j
+            }
+            if !ok { continue }
+            let cl = b.cluster[i]
+            for c in 1..comps { cl = std.num.min(cl, b.cluster[at[c]]) }
+            set_glyph(f, mut b, i, u16_at(d, lig))
+            if f.ot.gdef == 0 || b.cls[i] == 0 { b.cls[i] = C_LIGA }
+            b.cluster[i] = cl
+            let c = comps
+            while c > 1 {
+                c -= 1
+                b.remove_at(at[c])
+            }
+            return i + 1
+        }
+        return NONE
+    }
+    if t == 5 || t == 6 { return apply_context(f, d, false, t, st, flags, set, i, mut b) }
+    if t == 8 {
+        let ci = coverage(d, st + u16_at(d, st + 2).to_u64(), g)
+        if ci == NOT_COVERED { return NONE }
+        let nb = u16_at(d, st + 4).to_u64()
+        let p = st + 6
+        let j = i
+        for k in 0..nb {
+            j = prev_glyph(f, d, b, j, flags, set)
+            if j == NONE || coverage(d, st + u16_at(d, p + 2 * k).to_u64(), b.gid[j]) == NOT_COVERED { return NONE }
+        }
+        p = p + 2 * nb
+        let na = u16_at(d, p).to_u64()
+        j = i
+        for k in 0..na {
+            j = next_glyph(f, d, b, j, flags, set)
+            if j == NONE || coverage(d, st + u16_at(d, p + 2 + 2 * k).to_u64(), b.gid[j]) == NOT_COVERED { return NONE }
+        }
+        p = p + 2 + 2 * na
+        if ci >= u16_at(d, p).to_u64() { return NONE }
+        set_glyph(f, mut b, i, u16_at(d, p + 2 + 2 * ci))
+        return i + 1
+    }
+    NONE
+}
+
+// Context and chained context, shared by GSUB and GPOS.
+
+/// How sequence items are matched: by glyph id, by class, or by coverage table.
+priv const M_GLYPH: u64 = 0
+priv const M_CLASS: u64 = 1
+priv const M_COVER: u64 = 2
+
+priv fn item_matches(d: [u8], how: u64, base: u64, arr: u64, k: u64, g: u32) -> bool {
+    let v = u16_at(d, arr + 2 * k)
+    if how == M_GLYPH { return g == v }
+    if how == M_CLASS { return class_of(d, base, g) == v }
+    coverage(d, base + v.to_u64(), g) != NOT_COVERED
+}
+
+/// Matches `count - 1` input items after `i`; item k is at `arr + 2 * (k - 1 + skip_first)`.
+/// Fills `at` and returns the index after the last match, or NONE.
+priv fn match_input(f: Face, d: [u8], b: Buf, i: u64, count: u64, how: u64, base: u64, arr: u64, first: u64, flags: u32, set: u64, mut at: [u64; 64]) -> u64 {
+    if count == 0 || count > MAX_CONTEXT { return NONE }
+    at[0] = i
+    let j = i
+    for k in 1..count {
+        j = next_glyph(f, d, b, j, flags, set)
+        if j == NONE || !item_matches(d, how, base, arr, k - 1 + first, b.gid[j]) { return NONE }
+        at[k] = j
+    }
+    j + 1
+}
+
+priv fn match_backtrack(f: Face, d: [u8], b: Buf, i: u64, count: u64, how: u64, base: u64, arr: u64, flags: u32, set: u64) -> bool {
+    let j = i
+    for k in 0..count {
+        j = prev_glyph(f, d, b, j, flags, set)
+        if j == NONE || !item_matches(d, how, base, arr, k, b.gid[j]) { return false }
+    }
+    true
+}
+
+priv fn match_lookahead(f: Face, d: [u8], b: Buf, last: u64, count: u64, how: u64, base: u64, arr: u64, flags: u32, set: u64) -> bool {
+    let j = last
+    for k in 0..count {
+        j = next_glyph(f, d, b, j, flags, set)
+        if j == NONE || !item_matches(d, how, base, arr, k, b.gid[j]) { return false }
+    }
+    true
+}
+
+/// Runs the nested lookups of a matched rule. Returns where to continue.
+priv fn apply_records(f: Face, d: [u8], pos: bool, mut at: [u64; 64], count: u64, end: u64, recs: u64, nrec: u64, mut b: Buf) -> u64 {
+    let stop = end
+    for r in 0..nrec {
+        let seq = u16_at(d, recs + 4 * r).to_u64()
+        let li = u16_at(d, recs + 4 * r + 2).to_u64()
+        if seq >= count { continue }
+        let p = at[seq]
+        if p >= b.len() { continue }
+        let nl = if pos { f.ot.pos_flags.len() } else { f.ot.sub_flags.len() }
+        if li >= nl { continue }
+        let flags = if pos { f.ot.pos_flags[li] } else { f.ot.sub_flags[li] }
+        let set = if pos { f.ot.pos_set[li] } else { f.ot.sub_set[li] }
+        if ignored(f, d, b, p, flags, set) { continue }
+        let before = b.len()
+        let _ = apply_at(f, d, pos, li, p, mut b)
+        let after = b.len()
+        if after != before {
+            // Shift the later matched positions by the change in length.
+            for k in seq + 1..count {
+                if after > before { at[k] = at[k] + (after - before) } else { at[k] = at[k] - std.num.min(at[k], before - after) }
+            }
+            if after > before { stop = stop + (after - before) } else { stop = stop - std.num.min(stop, before - after) }
+        }
+    }
+    stop
+}
+
+priv fn apply_context(f: Face, d: [u8], pos: bool, t: u32, st: u64, flags: u32, set: u64, i: u64, mut b: Buf) -> u64 {
+    let g = b.gid[i]
+    let format = u16_at(d, st)
+    let at: [u64; 64] = [0; 64]
+    let chain = t == 6
+    if !chain {
+        if format == 1 || format == 2 {
+            let ci = coverage(d, st + u16_at(d, st + 2).to_u64(), g)
+            if ci == NOT_COVERED { return NONE }
+            let cd = if format == 2 { st + u16_at(d, st + 4).to_u64() } else { 0 }
+            let sets_at = if format == 2 { st + 6 } else { st + 4 }
+            let idx = if format == 2 { class_of(d, cd, g).to_u64() } else { ci }
+            if idx >= u16_at(d, sets_at).to_u64() { return NONE }
+            let so = u16_at(d, sets_at + 2 + 2 * idx).to_u64()
+            if so == 0 { return NONE }
+            let rs = st + so
+            let nr = u16_at(d, rs).to_u64()
+            for r in 0..nr {
+                let rule = rs + u16_at(d, rs + 2 + 2 * r).to_u64()
+                let count = u16_at(d, rule).to_u64()
+                let nrec = u16_at(d, rule + 2).to_u64()
+                let how = if format == 2 { M_CLASS } else { M_GLYPH }
+                let end = match_input(f, d, b, i, count, how, cd, rule + 4, 0, flags, set, mut at)
+                if end == NONE { continue }
+                return apply_records(f, d, pos, mut at, count, end, rule + 4 + 2 * (count - 1), nrec, mut b)
+            }
+            return NONE
+        }
+        if format == 3 {
+            let count = u16_at(d, st + 2).to_u64()
+            let nrec = u16_at(d, st + 4).to_u64()
+            if count == 0 || coverage(d, st + u16_at(d, st + 6).to_u64(), g) == NOT_COVERED { return NONE }
+            let end = match_input(f, d, b, i, count, M_COVER, st, st + 6, 1, flags, set, mut at)
+            if end == NONE { return NONE }
+            return apply_records(f, d, pos, mut at, count, end, st + 6 + 2 * count, nrec, mut b)
+        }
+        return NONE
+    }
+    if format == 1 || format == 2 {
+        let ci = coverage(d, st + u16_at(d, st + 2).to_u64(), g)
+        if ci == NOT_COVERED { return NONE }
+        let bcd = if format == 2 { st + u16_at(d, st + 4).to_u64() } else { 0 }
+        let icd = if format == 2 { st + u16_at(d, st + 6).to_u64() } else { 0 }
+        let lcd = if format == 2 { st + u16_at(d, st + 8).to_u64() } else { 0 }
+        let sets_at = if format == 2 { st + 10 } else { st + 4 }
+        let idx = if format == 2 { class_of(d, icd, g).to_u64() } else { ci }
+        if idx >= u16_at(d, sets_at).to_u64() { return NONE }
+        let so = u16_at(d, sets_at + 2 + 2 * idx).to_u64()
+        if so == 0 { return NONE }
+        let rs = st + so
+        let nr = u16_at(d, rs).to_u64()
+        let how = if format == 2 { M_CLASS } else { M_GLYPH }
+        for r in 0..nr {
+            let rule = rs + u16_at(d, rs + 2 + 2 * r).to_u64()
+            let nb = u16_at(d, rule).to_u64()
+            let barr = rule + 2
+            let p = barr + 2 * nb
+            let count = u16_at(d, p).to_u64()
+            if count == 0 { continue }
+            let iarr = p + 2
+            p = iarr + 2 * (count - 1)
+            let na = u16_at(d, p).to_u64()
+            let aarr = p + 2
+            p = aarr + 2 * na
+            let nrec = u16_at(d, p).to_u64()
+            let end = match_input(f, d, b, i, count, how, icd, iarr, 0, flags, set, mut at)
+            if end == NONE { continue }
+            if !match_backtrack(f, d, b, i, nb, how, bcd, barr, flags, set) { continue }
+            if !match_lookahead(f, d, b, end - 1, na, how, lcd, aarr, flags, set) { continue }
+            return apply_records(f, d, pos, mut at, count, end, p + 2, nrec, mut b)
+        }
+        return NONE
+    }
+    if format == 3 {
+        let nb = u16_at(d, st + 2).to_u64()
+        let barr = st + 4
+        let p = barr + 2 * nb
+        let count = u16_at(d, p).to_u64()
+        let iarr = p + 2
+        p = iarr + 2 * count
+        let na = u16_at(d, p).to_u64()
+        let aarr = p + 2
+        p = aarr + 2 * na
+        let nrec = u16_at(d, p).to_u64()
+        if count == 0 || coverage(d, st + u16_at(d, iarr).to_u64(), g) == NOT_COVERED { return NONE }
+        let end = match_input(f, d, b, i, count, M_COVER, st, iarr, 1, flags, set, mut at)
+        if end == NONE { return NONE }
+        if !match_backtrack(f, d, b, i, nb, M_COVER, st, barr, flags, set) { return NONE }
+        if !match_lookahead(f, d, b, end - 1, na, M_COVER, st, aarr, flags, set) { return NONE }
+        return apply_records(f, d, pos, mut at, count, end, p + 2, nrec, mut b)
+    }
+    NONE
+}
+
+// GPOS subtables.
+
+priv fn value_size(format: u32) -> u64 {
+    let n: u64 = 0
+    for k in 0..8u32 {
+        if (format & (1u32 << k)) != 0 { n += 2 }
+    }
+    n
+}
+
+/// Device or variation delta in 16.16 pixels.
+priv fn device_delta(f: Face, d: [u8], b: Buf, dev: u64) -> i64 {
+    if u16_at(d, dev + 4) != 0x8000 { return 0 }
+    em_scalef(b, ivs_value(f, u16_at(d, dev), u16_at(d, dev + 2), b.ivs_sc))
+}
+
+/// Applies a value record at `v` (subtable base `base`) to glyph `i`.
+priv fn apply_value(f: Face, d: [u8], format: u32, base: u64, v: u64, i: u64, mut b: Buf) {
+    let p = v
+    if (format & 1) != 0 {
+        b.xoff[i] = b.xoff[i] + em_scale(b, i16_at(d, p).to_i64())
+        p += 2
+    }
+    if (format & 2) != 0 {
+        b.yoff[i] = b.yoff[i] + em_scale(b, i16_at(d, p).to_i64())
+        p += 2
+    }
+    if (format & 4) != 0 {
+        b.adv[i] = b.adv[i] + em_scale(b, i16_at(d, p).to_i64())
+        p += 2
+    }
+    if (format & 8) != 0 { p += 2 }
+    if (format & 0x10) != 0 {
+        let o = u16_at(d, p).to_u64()
+        if o != 0 { b.xoff[i] = b.xoff[i] + device_delta(f, d, b, base + o) }
+        p += 2
+    }
+    if (format & 0x20) != 0 {
+        let o = u16_at(d, p).to_u64()
+        if o != 0 { b.yoff[i] = b.yoff[i] + device_delta(f, d, b, base + o) }
+        p += 2
+    }
+    if (format & 0x40) != 0 {
+        let o = u16_at(d, p).to_u64()
+        if o != 0 { b.adv[i] = b.adv[i] + device_delta(f, d, b, base + o) }
+        p += 2
+    }
+}
+
+/// Anchor point in pixels (float), as HarfBuzz scales it.
+priv fn anchor(f: Face, d: [u8], b: Buf, a: u64) -> (f32, f32) {
+    let x = em_fscale(b, i16_at(d, a + 2).to_f64())
+    let y = em_fscale(b, i16_at(d, a + 4).to_f64())
+    if u16_at(d, a) == 3 {
+        let xd = u16_at(d, a + 6).to_u64()
+        let yd = u16_at(d, a + 8).to_u64()
+        if xd != 0 { x = x + device_delta(f, d, b, a + xd).to_f64().to_f32() }
+        if yd != 0 { y = y + device_delta(f, d, b, a + yd).to_f64().to_f32() }
+    }
+    (x, y)
+}
+
+priv fn attach_mark(f: Face, d: [u8], mark_array: u64, mark_index: u64, base_anchor: u64, i: u64, j: u64, mut b: Buf) -> u64 {
+    let rec = mark_array + 2 + 4 * mark_index
+    let ma = mark_array + u16_at(d, rec + 2).to_u64()
+    let (mx, my) = anchor(f, d, b, ma)
+    let (bx, by) = anchor(f, d, b, base_anchor)
+    b.xoff[i] = hb_round(bx - mx)
+    b.yoff[i] = hb_round(by - my)
+    b.attach[i] = i - j
+    i + 1
+}
+
+priv fn apply_pos(f: Face, d: [u8], t: u32, st: u64, pi: u64, flags: u32, set: u64, i: u64, mut b: Buf) -> u64 {
+    let g = b.gid[i]
+    let format = u16_at(d, st)
+    if t == 1 {
+        let ci = coverage(d, st + u16_at(d, st + 2).to_u64(), g)
+        if ci == NOT_COVERED { return NONE }
+        let vf = u16_at(d, st + 4)
+        if format == 1 {
+            apply_value(f, d, vf, st, st + 6, i, mut b)
+        } else {
+            if ci >= u16_at(d, st + 6).to_u64() { return NONE }
+            apply_value(f, d, vf, st, st + 8 + value_size(vf) * ci, i, mut b)
+        }
+        return i + 1
+    }
+    if t == 2 {
+        let ci = if pi != NOT_COVERED {
+            let c = f.ot.pair_cov[pi * f.glyphs + g.to_u64()]
+            if c == 0xFFFF { NOT_COVERED } else { c.to_u64() }
+        } else {
+            coverage(d, st + u16_at(d, st + 2).to_u64(), g)
+        }
+        if ci == NOT_COVERED { return NONE }
+        let j = next_glyph(f, d, b, i, flags, set)
+        if j == NONE { return NONE }
+        let vf1 = u16_at(d, st + 4)
+        let vf2 = u16_at(d, st + 6)
+        let s1 = value_size(vf1)
+        let s2 = value_size(vf2)
+        let g2 = b.gid[j]
+        if format == 1 {
+            if ci >= u16_at(d, st + 8).to_u64() { return NONE }
+            let ps = st + u16_at(d, st + 10 + 2 * ci).to_u64()
+            let n = u16_at(d, ps).to_u64()
+            let rec_size = 2 + s1 + s2
+            let lo: u64 = 0
+            let hi = n
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                let r = ps + 2 + rec_size * mid
+                let v = u16_at(d, r)
+                if g2 < v { hi = mid } else if g2 > v { lo = mid + 1 } else {
+                    apply_value(f, d, vf1, ps, r + 2, i, mut b)
+                    apply_value(f, d, vf2, ps, r + 2 + s1, j, mut b)
+                    return if vf2 != 0 { j + 1 } else { j }
+                }
+            }
+            return NONE
+        }
+        if format == 2 {
+            let (c1, c2) = if pi != NOT_COVERED {
+                (f.ot.pair_c1[pi * f.glyphs + g.to_u64()].to_u64(), f.ot.pair_c2[pi * f.glyphs + g2.to_u64()].to_u64())
+            } else {
+                (class_of(d, st + u16_at(d, st + 8).to_u64(), g).to_u64(), class_of(d, st + u16_at(d, st + 10).to_u64(), g2).to_u64())
+            }
+            let n1 = u16_at(d, st + 12).to_u64()
+            let n2 = u16_at(d, st + 14).to_u64()
+            if c1 >= n1 || c2 >= n2 { return NONE }
+            let r = st + 16 + (c1 * n2 + c2) * (s1 + s2)
+            apply_value(f, d, vf1, st, r, i, mut b)
+            apply_value(f, d, vf2, st, r + s1, j, mut b)
+            return if vf2 != 0 { j + 1 } else { j }
+        }
+        return NONE
+    }
+    if t == 3 {
+        // Cursive attachment, left to right.
+        let cov = st + u16_at(d, st + 2).to_u64()
+        let ci = coverage(d, cov, g)
+        if ci == NOT_COVERED { return NONE }
+        let j = next_glyph(f, d, b, i, flags, set)
+        if j == NONE { return NONE }
+        let cj = coverage(d, cov, b.gid[j])
+        if cj == NOT_COVERED { return NONE }
+        let exit_o = u16_at(d, st + 6 + 4 * ci + 2).to_u64()
+        let entry_o = u16_at(d, st + 6 + 4 * cj).to_u64()
+        if exit_o == 0 || entry_o == 0 { return NONE }
+        let (ex, _) = anchor(f, d, b, st + exit_o)
+        let (en, _) = anchor(f, d, b, st + entry_o)
+        b.adv[i] = hb_round(ex) + b.xoff[i]
+        let dd = hb_round(en) + b.xoff[j]
+        b.adv[j] = b.adv[j] - dd
+        b.xoff[j] = b.xoff[j] - dd
+        return j
+    }
+    if t == 4 || t == 5 || t == 6 {
+        let mci = coverage(d, st + u16_at(d, st + 2).to_u64(), g)
+        if mci == NOT_COVERED { return NONE }
+        // The glyph the mark sits on.
+        let j = i
+        let found = NONE
+        while j > 0 {
+            j -= 1
+            if b.word[j] != b.word[i] { return NONE }
+            if t == 6 {
+                if ignored(f, d, b, j, flags, set) { continue }
+                if b.cls[j] != C_MARK { return NONE }
+                found = j
+                break
+            }
+            if b.cls[j] == C_MARK { continue }
+            found = j
+            break
+        }
+        if found == NONE { return NONE }
+        let bci = coverage(d, st + u16_at(d, st + 4).to_u64(), b.gid[found])
+        if bci == NOT_COVERED { return NONE }
+        let classes = u16_at(d, st + 6).to_u64()
+        let marks = st + u16_at(d, st + 8).to_u64()
+        let arr = st + u16_at(d, st + 10).to_u64()
+        if mci >= u16_at(d, marks).to_u64() { return NONE }
+        let mclass = u16_at(d, marks + 2 + 4 * mci).to_u64()
+        if mclass >= classes { return NONE }
+        if bci >= u16_at(d, arr).to_u64() { return NONE }
+        let a: u64 = if t == 5 {
+            let la = arr + u16_at(d, arr + 2 + 2 * bci).to_u64()
+            let comps = u16_at(d, la).to_u64()
+            if comps == 0 { return NONE }
+            let o = u16_at(d, la + 2 + 2 * ((comps - 1) * classes + mclass)).to_u64()
+            if o == 0 { return NONE }
+            la + o
+        } else {
+            let o = u16_at(d, arr + 2 + 2 * (bci * classes + mclass)).to_u64()
+            if o == 0 { return NONE }
+            arr + o
+        }
+        return attach_mark(f, d, marks, mci, a, i, found, mut b)
+    }
+    if t == 7 || t == 8 {
+        return apply_context(f, d, true, if t == 7 { 5 } else { 6 }, st, flags, set, i, mut b)
+    }
+    NONE
+}

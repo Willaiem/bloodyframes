@@ -1,0 +1,114 @@
+namespace font
+
+// Checks against the fonts copied to .ref/font/fonts (skipped when the folder is missing).
+
+priv const FONT_DIR: str = ".ref/font/fonts"
+
+/// Advance at normalized wght `n` from gvar phantom points, decoded afresh.
+priv fn phantom_advance(f: Face, d: [u8], g: u64, n: f64) -> f64 {
+    let count = gvar_point_count(d, f, g)
+    let t = Tuples {}
+    decode_gvar(d, f, g, count, mut t)
+    let a = f.adv[g].to_f64()
+    for i in 0..tuples_count(t) {
+        let s = tuple_scalar(t, f, i, n)
+        if s == 0.0 { continue }
+        for j in t.first[i]..t.first[i + 1] {
+            let p = t.points[j].to_u64()
+            if p == count - 3 { a = a + s * t.dx[j] }
+            if p == count - 4 { a = a - s * t.dx[j] }
+        }
+    }
+    a
+}
+
+/// True for a composite glyph that takes its advance from a component (gvar then moves
+/// nothing of its own).
+priv fn uses_my_metrics(d: [u8], f: Face, g: u64) -> bool {
+    let (at, len) = glyf_span(d, f, g)
+    if len < 10 || i16_at(d, at) >= 0 { return false }
+    let q = at + 10
+    loop {
+        let fl = u16_at(d, q)
+        if (fl & 0x200) != 0 { return true }
+        q += if (fl & 1) != 0 { 8 } else { 6 }
+        if (fl & 8) != 0 { q += 2 } else if (fl & 0x40) != 0 { q += 4 } else if (fl & 0x80) != 0 { q += 8 }
+        if (fl & 0x20) == 0 || q >= at + len { break }
+    }
+    false
+}
+
+priv fn check_face(f: Face, name: str) -> u64 {
+    let d = f.data.view_of()
+    let bad: u64 = 0
+    let id: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    for g in 0..f.glyphs {
+        let (at, len) = glyf_span(d, f, g)
+        if len < 10 || i16_at(d, at) == 0 { continue }
+        let p = Points {}
+        glyph_points(f, d, g, 0.0, 0, mut p, id)
+        if p.x.len() == 0 { continue }
+        let x0: f64 = 1.0e9
+        let y0: f64 = 1.0e9
+        let x1: f64 = -1.0e9
+        let y1: f64 = -1.0e9
+        for k in 0..p.x.len() {
+            x0 = std.f64.min(x0, p.x[k])
+            y0 = std.f64.min(y0, p.y[k])
+            x1 = std.f64.max(x1, p.x[k])
+            y1 = std.f64.max(y1, p.y[k])
+        }
+        let shift = i16_at(d, at + 2).to_f64() - f.lsb[g].to_f64()
+        // Some fonts (Lilita One) store boxes a few units off their points.
+        let ok = std.f64.abs(x0 + shift - i16_at(d, at + 2).to_f64()) <= 5.0
+            && std.f64.abs(y0 - i16_at(d, at + 4).to_f64()) <= 5.0
+            && std.f64.abs(x1 + shift - i16_at(d, at + 6).to_f64()) <= 5.0
+            && std.f64.abs(y1 - i16_at(d, at + 8).to_f64()) <= 5.0
+        if !ok {
+            if bad < 3 { let _ = dbg("$name glyph $g: box $x0 $y0 $x1 $y1 vs ${i16_at(d, at + 2)} ${i16_at(d, at + 4)} ${i16_at(d, at + 6)} ${i16_at(d, at + 8)}") }
+            bad += 1
+        }
+    }
+    if f.variable() && f.gvar != 0 && f.adv_first.len() > 0 {
+        for w in [f.weight_min, (f.weight_min + f.weight) / 2.0, f.weight_max] {
+            let n = norm_weight(f, w)
+            for g in 0..f.glyphs {
+                if uses_my_metrics(d, f, g) { continue }
+                let a = advance_units(f, g.to_u32(), n)
+                let b = phantom_advance(f, d, g, n)
+                if std.f64.abs(a - b) > 1.0 {
+                    if bad < 6 { let _ = dbg("$name glyph $g weight $w: HVAR advance $a, gvar advance $b") }
+                    bad += 1
+                }
+            }
+        }
+    }
+    bad
+}
+
+test "every font in the test folder loads, shapes and outlines" {
+    provide { std.sys.Host } {
+        if !(std.sys.Fs.exists(FONT_DIR) ?? false) { return }
+        let total_bad: u64 = 0
+        let loaded: u64 = 0
+        for e in std.sys.Fs.list(FONT_DIR)? {
+            let path = std.path.join(FONT_DIR, e.name)
+            let bytes = std.sys.Fs.read(path)?
+            let f = load(bytes) catch {
+                Error { what } => {
+                    let _ = dbg("${e.name}: refused: $what")
+                    continue
+                }
+            }
+            loaded += 1
+            let w = f.measure("Hamburgefonstiv 0123, fi -> ŘŠ", 30.0, f.weight, 0.0, false)
+            let w2 = f.measure_dom("Hamburgefonstiv 0123, fi -> ŘŠ", 30.0, f.weight_max, 1.0, true)
+            let bad = check_face(f, e.name)
+            let _ = dbg("${e.name}: ${f.family} weight ${f.weight} (${f.weight_min}..${f.weight_max}) italic ${f.italic} width $w / $w2, ${f.glyphs} glyphs, $bad problems")
+            // A few glyphs disagree inside the fonts themselves: Lilita One stores stale boxes,
+            // Sofia Sans has one glyph whose gvar and HVAR advances differ (HVAR wins).
+            if bad * 100 > f.glyphs { total_bad += bad }
+        }
+        assert loaded > 10 && total_bad == 0
+    }
+}

@@ -1,0 +1,92 @@
+namespace font
+
+// Compares measurements with Chrome's, from .ref/gold/text.json. Run:
+// blood test font/check_gold.blood --show-output
+
+@derive(std.Json)
+priv struct GoldEntry {
+    text: str
+    size: f64
+    weight: f64
+    spacing: f64
+    tabular: u64
+    canvas: f64
+    dom: Option<f64> = .None
+    height: Option<f64> = .None
+    ascent: Option<f64> = .None
+    descent: Option<f64> = .None
+}
+
+priv const GOLD: str = ".ref/gold/text.json"
+priv const GOLD_FONT: str = ".ref/film/czechia-motorways/assets/fonts/Overpass.ttf"
+
+priv fn face_has_all(f: Face, s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let (c, n) = utf8_at(s, i)
+        if !f.has(c) && !default_ignorable(c) { return false }
+        i += n
+    }
+    true
+}
+
+priv fn show_entry(e: GoldEntry) -> str {
+    "\"${e.text}\" size ${e.size} weight ${e.weight} spacing ${e.spacing} tabular ${e.tabular}"
+}
+
+test "check gold" {
+    provide { std.sys.Host } {
+        let f = load(std.sys.Fs.read(GOLD_FONT)?)?
+        let es: Vec<GoldEntry> = std.json.decode(std.sys.Fs.read_text(GOLD)?)?
+        let b = Buf.new()
+        let canvas_max: f64 = 0.0
+        let canvas_bad: u64 = 0
+        let dom_max: f64 = 0.0
+        let dom_bad: u64 = 0
+        let dom_n: u64 = 0
+        let metric_bad: u64 = 0
+        let missing: u64 = 0
+        let missing_same: u64 = 0
+        let report = std.bytes.Bytes.new()
+        for e in es {
+            if !face_has_all(f, e.text) {
+                missing += 1
+                let c = f.measure_with(e.text, e.size, e.weight, 0.0, false, mut b)
+                if std.f64.abs(c - e.canvas) <= 0.02 { missing_same += 1 }
+                report.push_str("fallback (notdef ${c}, Chrome ${e.canvas}): ${show_entry(e)}\n")
+                continue
+            }
+            let c = f.measure_with(e.text, e.size, e.weight, 0.0, false, mut b)
+            let dc = std.f64.abs(c - e.canvas)
+            if dc > canvas_max { canvas_max = dc }
+            if dc > 0.00001 { report.push_str("small canvas ${c - e.canvas}: ${show_entry(e)}\n") }
+            if dc > 0.02 {
+                canvas_bad += 1
+                report.push_str("canvas ${c} != ${e.canvas}: ${show_entry(e)}\n")
+            }
+            if e.dom is .Some(dom) {
+                dom_n += 1
+                let m = f.measure_dom(e.text, e.size, e.weight, e.spacing, e.tabular == 1)
+                let dd = std.f64.abs(m - dom)
+                if dd > dom_max { dom_max = dd }
+                if dd > 0.5 / 64.0 {
+                    dom_bad += 1
+                    report.push_str("dom ${m} != ${dom}: ${show_entry(e)}\n")
+                }
+            }
+            if e.ascent is .Some(a) {
+                let dsc = e.descent ?? 0.0
+                if f.ascent(e.size) != a || f.descent(e.size) != dsc {
+                    metric_bad += 1
+                    report.push_str("metrics ${f.ascent(e.size)} ${f.descent(e.size)} != $a $dsc: ${show_entry(e)}\n")
+                }
+            }
+        }
+        std.sys.Fs.write(".ref/font/gold_report.txt", std.bytes.Bytes.into_vec(move report))?
+        let _ = dbg("entries ${es.len()}, with characters the face does not have (Chrome falls back to another font) ${missing}, of which ${missing_same} still match")
+        let _ = dbg("canvas: max diff ${canvas_max} px, ${canvas_bad} over 0.02")
+        let _ = dbg("dom: ${dom_n} entries, max diff ${dom_max} px, ${dom_bad} over 1/128")
+        let _ = dbg("ascent/descent: ${metric_bad} wrong")
+        assert canvas_bad == 0 && dom_bad == 0 && metric_bad == 0
+    }
+}

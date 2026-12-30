@@ -1,0 +1,75 @@
+namespace font
+
+/// Widths already measured, keyed by text, size, weight, spacing, tabular and kind (canvas or
+/// DOM). One cache serves one face. A hit costs a hash of the text and no allocation.
+pub struct Cache {
+    priv slots: Map<u64, u64> = Map.new()
+    priv texts: Vec<str> = []
+    priv values: Vec<f64> = []
+    priv buf: Buf = Buf {}
+    /// Entries kept before the cache starts over.
+    pub limit: u64 = 100000
+}
+
+pub fn Cache.new() -> Cache {
+    Cache {}
+}
+
+priv const FNV_OFFSET: u64 = 0xcbf29ce484222325
+priv const FNV_PRIME: u64 = 0x100000001b3
+
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    let x = h
+    for k in 0..8u64 {
+        x = (x ^ ((v >> (8 * k)) & 0xFF)) * FNV_PRIME
+    }
+    x
+}
+
+@overflow(wrap)
+priv fn measure_key(text: str, size: f64, weight: f64, spacing: f64, tabular: bool, dom: bool) -> u64 {
+    let h = FNV_OFFSET
+    let tb: [u8] = text
+    for c in tb { h = (h ^ c.to_u64()) * FNV_PRIME }
+    h = mix(h, size.to_bits())
+    h = mix(h, weight.to_bits())
+    h = mix(h, spacing.to_bits())
+    mix(h, (if tabular { 1u64 } else { 0 }) | (if dom { 2u64 } else { 0 }))
+}
+
+priv fn Cache.lookup(c: Cache, key: u64, text: str) -> Option<f64> {
+    if c.slots.get_view(key) is .Some(i) {
+        if c.texts[i] == text { return .Some(c.values[i]) }
+    }
+    .None
+}
+
+priv fn Cache.store(mut c: Cache, key: u64, text: str, v: f64) {
+    if c.values.len() >= c.limit {
+        c.slots = Map.new()
+        c.texts.clear()
+        c.values.clear()
+    }
+    c.slots.insert(key, c.values.len())
+    c.texts.push(text.clone())
+    c.values.push(v)
+}
+
+/// `Face.measure` through the cache.
+pub fn Cache.measure(mut c: Cache, f: Face, text: str, size: f64, weight: f64, spacing: f64, tabular: bool) -> f64 {
+    let key = measure_key(text, size, weight, spacing, tabular, false)
+    if c.lookup(key, text) is .Some(v) { return v }
+    let v = f.measure_with(text, size, weight, spacing, tabular, mut c.buf)
+    c.store(key, text, v)
+    v
+}
+
+/// `Face.measure_dom` through the cache.
+pub fn Cache.measure_dom(mut c: Cache, f: Face, text: str, size: f64, weight: f64, spacing: f64, tabular: bool) -> f64 {
+    let key = measure_key(text, size, weight, spacing, tabular, true)
+    if c.lookup(key, text) is .Some(v) { return v }
+    let v = f.measure_dom_with(text, size, weight, spacing, tabular, mut c.buf)
+    c.store(key, text, v)
+    v
+}

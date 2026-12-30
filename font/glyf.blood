@@ -1,0 +1,392 @@
+namespace font
+
+// TrueType outlines: simple and composite glyphs, with gvar variations.
+
+/// Points of a glyph being built: coordinates in font units, on curve flags, contour ends.
+priv struct Points {
+    x: Vec<f64> = []
+    y: Vec<f64> = []
+    on: Vec<bool> = []
+    ends: Vec<u64> = []
+}
+
+priv const MAX_DEPTH: u64 = 8
+
+/// Appends the points of glyph `g` at normalized wght `n`, transformed by (a, b, c, dd, e, ff):
+/// x' = a x + c y + e, y' = b x + dd y + ff.
+priv fn glyph_points(f: Face, d: [u8], g: u64, n: f64, depth: u64, mut p: Points, t: [f64; 6]) {
+    if depth > MAX_DEPTH { return }
+    let (at, len) = glyf_span(d, f, g)
+    if len < 10 { return }
+    let contours = i16_at(d, at)
+    let tup = Tuples {}
+    if contours >= 0 {
+        let nc = contours.to_u64()
+        if nc == 0 { return }
+        let ends_at = at + 10
+        let count = u16_at(d, ends_at + 2 * (nc - 1)).to_u64() + 1
+        let ins = u16_at(d, ends_at + 2 * nc).to_u64()
+        let q = ends_at + 2 * nc + 2 + ins
+        let flags: Vec<u8> = Vec.with_capacity(count)
+        while flags.len() < count {
+            let fl = u8_at(d, q).to_u8()
+            q += 1
+            flags.push(fl)
+            if (fl & 8) != 0 {
+                let r = u8_at(d, q).to_u64()
+                q += 1
+                for _ in 0..r {
+                    if flags.len() < count { flags.push(fl) }
+                }
+            }
+        }
+        let xs: Vec<f64> = Vec.with_capacity(count + 4)
+        let ys: Vec<f64> = Vec.with_capacity(count + 4)
+        let v: i32 = 0
+        for k in 0..count {
+            let fl = flags[k]
+            if (fl & 2) != 0 {
+                let dx = u8_at(d, q).to_i32()
+                q += 1
+                v = if (fl & 16) != 0 { v + dx } else { v - dx }
+            } else if (fl & 16) == 0 {
+                v = v + i16_at(d, q)
+                q += 2
+            }
+            xs.push(v.to_f64())
+        }
+        v = 0
+        for k in 0..count {
+            let fl = flags[k]
+            if (fl & 4) != 0 {
+                let dy = u8_at(d, q).to_i32()
+                q += 1
+                v = if (fl & 32) != 0 { v + dy } else { v - dy }
+            } else if (fl & 32) == 0 {
+                v = v + i16_at(d, q)
+                q += 2
+            }
+            ys.push(v.to_f64())
+        }
+        // Phantom points: origin and advance.
+        let lsb = f.lsb[g].to_f64()
+        let xmin = i16_at(d, at + 2).to_f64()
+        xs.push(xmin - lsb)
+        ys.push(0.0)
+        xs.push(xmin - lsb + f.adv[g].to_f64())
+        ys.push(0.0)
+        xs.push(0.0)
+        ys.push(0.0)
+        xs.push(0.0)
+        ys.push(0.0)
+        let ends: Vec<u64> = Vec.with_capacity(nc)
+        for c in 0..nc { ends.push(u16_at(d, ends_at + 2 * c).to_u64()) }
+        if n != 0.0 && f.gvar != 0 {
+            decode_gvar(d, f, g, count + 4, mut tup)
+            apply_tuples(f, tup, n, ends, mut xs, mut ys)
+        }
+        let shift = xs[count]
+        let base = p.x.len()
+        for k in 0..count {
+            let x = xs[k] - shift
+            let y = ys[k]
+            p.x.push(t[0] * x + t[2] * y + t[4])
+            p.y.push(t[1] * x + t[3] * y + t[5])
+            p.on.push((flags[k] & 1) != 0)
+        }
+        for c in 0..nc { p.ends.push(base + ends[c]) }
+        return
+    }
+    // Composite.
+    let comps: u64 = 0
+    let q = at + 10
+    loop {
+        let fl = u16_at(d, q)
+        comps += 1
+        q += 4
+        q += if (fl & 1) != 0 { 4 } else { 2 }
+        if (fl & 8) != 0 { q += 2 } else if (fl & 0x40) != 0 { q += 4 } else if (fl & 0x80) != 0 { q += 8 }
+        if (fl & 0x20) == 0 || q >= at + len { break }
+    }
+    // Component offsets as points, so gvar can move them.
+    let ox: Vec<f64> = Vec.with_capacity(comps + 4)
+    let oy: Vec<f64> = Vec.with_capacity(comps + 4)
+    q = at + 10
+    for _ in 0..comps {
+        let fl = u16_at(d, q)
+        let words = (fl & 1) != 0
+        let xy = (fl & 2) != 0
+        let (a1, a2) = if words {
+            if xy { (i16_at(d, q + 4).to_f64(), i16_at(d, q + 6).to_f64()) } else { (u16_at(d, q + 4).to_f64(), u16_at(d, q + 6).to_f64()) }
+        } else {
+            if xy { (u8_at(d, q + 4).to_u8().to_i8().to_f64(), u8_at(d, q + 5).to_u8().to_i8().to_f64()) } else { (u8_at(d, q + 4).to_f64(), u8_at(d, q + 5).to_f64()) }
+        }
+        ox.push(a1)
+        oy.push(a2)
+        q += if words { 8 } else { 6 }
+        if (fl & 8) != 0 { q += 2 } else if (fl & 0x40) != 0 { q += 4 } else if (fl & 0x80) != 0 { q += 8 }
+    }
+    let lsb = f.lsb[g].to_f64()
+    let xmin = i16_at(d, at + 2).to_f64()
+    ox.push(xmin - lsb)
+    oy.push(0.0)
+    ox.push(xmin - lsb + f.adv[g].to_f64())
+    oy.push(0.0)
+    ox.push(0.0)
+    oy.push(0.0)
+    ox.push(0.0)
+    oy.push(0.0)
+    let raw_x = ox.clone()
+    let raw_y = oy.clone()
+    if n != 0.0 && f.gvar != 0 {
+        decode_gvar(d, f, g, comps + 4, mut tup)
+        let none: Vec<u64> = []
+        apply_tuples(f, tup, n, none, mut ox, mut oy)
+    }
+    let shift = ox[comps]
+    let first = p.x.len()
+    q = at + 10
+    for k in 0..comps {
+        let fl = u16_at(d, q)
+        let child = u16_at(d, q + 2).to_u64()
+        let words = (fl & 1) != 0
+        let xy = (fl & 2) != 0
+        q += if words { 8 } else { 6 }
+        let a: f64 = 1.0
+        let bb: f64 = 0.0
+        let c: f64 = 0.0
+        let dd: f64 = 1.0
+        if (fl & 8) != 0 {
+            a = f2dot14_at(d, q)
+            dd = a
+            q += 2
+        } else if (fl & 0x40) != 0 {
+            a = f2dot14_at(d, q)
+            dd = f2dot14_at(d, q + 2)
+            q += 4
+        } else if (fl & 0x80) != 0 {
+            a = f2dot14_at(d, q)
+            bb = f2dot14_at(d, q + 2)
+            c = f2dot14_at(d, q + 4)
+            dd = f2dot14_at(d, q + 6)
+            q += 8
+        }
+        let start = p.x.len()
+        // The child in its own space, then placed.
+        let inner: [f64; 6] = [a, bb, c, dd, 0.0, 0.0]
+        glyph_points(f, d, child, n, depth + 1, mut p, inner)
+        let (dx, dy) = if xy {
+            let ex = ox[k]
+            let ey = oy[k]
+            if (fl & 0x800) != 0 && (fl & 0x1000) == 0 {
+                (a * ex + c * ey, bb * ex + dd * ey)
+            } else {
+                (ex, ey)
+            }
+        } else {
+            // Point matching: the child's point raw_y[k] lands on the parent's point raw_x[k].
+            let pp = first + raw_x[k].to_u64()
+            let cp = start + raw_y[k].to_u64()
+            if pp < start && cp < p.x.len() { (p.x[pp] - p.x[cp], p.y[pp] - p.y[cp]) } else { (0.0f64, 0.0f64) }
+        }
+        for i in start..p.x.len() {
+            p.x[i] = p.x[i] + dx
+            p.y[i] = p.y[i] + dy
+        }
+    }
+    // Origin at the left phantom point, then the outer transform.
+    for i in first..p.x.len() {
+        let x = p.x[i] - shift
+        let y = p.y[i]
+        p.x[i] = t[0] * x + t[2] * y + t[4]
+        p.y[i] = t[1] * x + t[3] * y + t[5]
+    }
+}
+
+/// Adds the deltas of every tuple at `n` to the points, inferring untouched contour points.
+priv fn apply_tuples(f: Face, t: Tuples, n: f64, ends: Vec<u64>, mut xs: Vec<f64>, mut ys: Vec<f64>) {
+    let total = xs.len()
+    let orig_x = xs.clone()
+    let orig_y = ys.clone()
+    let dx: Vec<f64> = Vec.filled(total, 0.0)
+    let dy: Vec<f64> = Vec.filled(total, 0.0)
+    let touched: Vec<bool> = Vec.filled(total, false)
+    for i in 0..tuples_count(t) {
+        let s = tuple_scalar(t, f, i, n)
+        if s == 0.0 { continue }
+        let a = t.first[i]
+        let b = t.first[i + 1]
+        if t.all[i] {
+            for j in a..b {
+                let pt = t.points[j].to_u64()
+                if pt < total {
+                    xs[pt] = xs[pt] + s * t.dx[j]
+                    ys[pt] = ys[pt] + s * t.dy[j]
+                }
+            }
+            continue
+        }
+        for k in 0..total {
+            dx[k] = 0.0
+            dy[k] = 0.0
+            touched[k] = false
+        }
+        for j in a..b {
+            let pt = t.points[j].to_u64()
+            if pt < total {
+                dx[pt] = t.dx[j]
+                dy[pt] = t.dy[j]
+                touched[pt] = true
+            }
+        }
+        // Infer the deltas of untouched points contour by contour.
+        let start: u64 = 0
+        for c in 0..ends.len() {
+            let end = ends[c]
+            if end >= total { break }
+            iup_contour(start, end, orig_x, mut dx, touched)
+            iup_contour(start, end, orig_y, mut dy, touched)
+            start = end + 1
+        }
+        for k in 0..total {
+            xs[k] = xs[k] + s * dx[k]
+            ys[k] = ys[k] + s * dy[k]
+        }
+    }
+}
+
+/// Interpolates deltas of untouched points in one contour along one axis.
+priv fn iup_contour(start: u64, end: u64, orig: Vec<f64>, mut delta: Vec<f64>, touched: Vec<bool>) {
+    let first_touched = NONE
+    let count: u64 = 0
+    for k in start..=end {
+        if touched[k] {
+            if first_touched == NONE { first_touched = k }
+            count += 1
+        }
+    }
+    if count == 0 { return }
+    if count == 1 {
+        let v = delta[first_touched]
+        for k in start..=end { delta[k] = v }
+        return
+    }
+    let len = end - start + 1
+    // Walk from each touched point to the next one, cyclically.
+    let i1 = first_touched
+    loop {
+        let i2 = i1
+        let steps: u64 = 0
+        loop {
+            i2 = if i2 == end { start } else { i2 + 1 }
+            steps += 1
+            if touched[i2] || steps > len { break }
+        }
+        let x1 = orig[i1]
+        let x2 = orig[i2]
+        let d1 = delta[i1]
+        let d2 = delta[i2]
+        let k = if i1 == end { start } else { i1 + 1 }
+        while k != i2 {
+            let x = orig[k]
+            let v: f64 = if x1 == x2 {
+                if d1 == d2 { d1 } else { 0.0 }
+            } else {
+                let (lo, dlo, hi, dhi) = if x1 < x2 { (x1, d1, x2, d2) } else { (x2, d2, x1, d1) }
+                if x <= lo { dlo } else if x >= hi { dhi } else { dlo + (x - lo) * (dhi - dlo) / (hi - lo) }
+            }
+            delta[k] = v
+            k = if k == end { start } else { k + 1 }
+        }
+        i1 = i2
+        if i1 == first_touched { break }
+    }
+}
+
+/// Converts quadratic contours to path verbs, raising each curve to a cubic.
+priv fn points_to_path(p: Points, mut out: Vec<f32>) {
+    let start: u64 = 0
+    for c in 0..p.ends.len() {
+        let end = p.ends[c]
+        if end < start || end >= p.x.len() {
+            start = end + 1
+            continue
+        }
+        let n = end - start + 1
+        // Start at an on-curve point, or between two off-curve points.
+        let first = NONE
+        for k in start..=end {
+            if p.on[k] {
+                first = k
+                break
+            }
+        }
+        let (sx, sy) = if first == NONE {
+            ((p.x[start] + p.x[end]) / 2.0, (p.y[start] + p.y[end]) / 2.0)
+        } else {
+            (p.x[first], p.y[first])
+        }
+        let origin = if first == NONE { end } else { first }
+        out.push(0.0)
+        out.push(sx.to_f32())
+        out.push(sy.to_f32())
+        let cx = sx
+        let cy = sy
+        let ctrl = false
+        let qx: f64 = 0.0
+        let qy: f64 = 0.0
+        for step in 1..=n {
+            let k = start + (origin - start + step) % n
+            let x = p.x[k]
+            let y = p.y[k]
+            if p.on[k] {
+                if ctrl {
+                    push_quad(mut out, cx, cy, qx, qy, x, y)
+                    ctrl = false
+                } else if step < n || x != sx || y != sy {
+                    out.push(1.0)
+                    out.push(x.to_f32())
+                    out.push(y.to_f32())
+                }
+                cx = x
+                cy = y
+            } else {
+                if ctrl {
+                    let mx = (qx + x) / 2.0
+                    let my = (qy + y) / 2.0
+                    push_quad(mut out, cx, cy, qx, qy, mx, my)
+                    cx = mx
+                    cy = my
+                }
+                qx = x
+                qy = y
+                ctrl = true
+            }
+        }
+        if ctrl { push_quad(mut out, cx, cy, qx, qy, sx, sy) }
+        out.push(3.0)
+        start = end + 1
+    }
+}
+
+priv fn push_quad(mut out: Vec<f32>, x0: f64, y0: f64, qx: f64, qy: f64, x1: f64, y1: f64) {
+    out.push(2.0)
+    out.push((x0 + 2.0 / 3.0 * (qx - x0)).to_f32())
+    out.push((y0 + 2.0 / 3.0 * (qy - y0)).to_f32())
+    out.push((x1 + 2.0 / 3.0 * (qx - x1)).to_f32())
+    out.push((y1 + 2.0 / 3.0 * (qy - y1)).to_f32())
+    out.push(x1.to_f32())
+    out.push(y1.to_f32())
+}
+
+/// Outline of glyph `g` at a weight, as path verbs in font units.
+priv fn glyph_outline(f: Face, g: u32, weight: f64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if f.outlines != 1 || g.to_u64() >= f.glyphs { return out }
+    let d = f.data.view_of()
+    let p = Points {}
+    let id: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    glyph_points(f, d, g.to_u64(), norm_weight(f, weight), 0, mut p, id)
+    points_to_path(p, mut out)
+    out
+}

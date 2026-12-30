@@ -1,0 +1,386 @@
+namespace font
+
+// Reading the tables at load time into flat arrays.
+
+priv const PLATFORM_LIMIT: u64 = 65536
+
+priv fn load_face(d: [u8]) -> Face fails { Error } {
+    if d.len() < 12 { fail Error { what: "file too short" } }
+    let magic = u32_at(d, 0)
+    if magic == tag("wOF2") { fail Error { what: "WOFF2 is not supported" } }
+    if magic == tag("wOFF") { fail Error { what: "WOFF is not supported" } }
+    if magic == tag("ttcf") { fail Error { what: "font collections (ttc) are not supported" } }
+    if magic == tag("OTTO") { fail Error { what: "CFF and CFF2 outlines (OpenType with PostScript outlines) are not supported" } }
+    if magic != 0x00010000 && magic != tag("true") {
+        fail Error { what: "not a TrueType or OpenType file" }
+    }
+    let (head, head_len) = find_table(d, tag("head"))
+    if head_len < 54 { fail Error { what: "missing head table" } }
+    let (maxp, _) = find_table(d, tag("maxp"))
+    if maxp == 0 { fail Error { what: "missing maxp table" } }
+    let (hhea, hhea_len) = find_table(d, tag("hhea"))
+    if hhea_len < 36 { fail Error { what: "missing hhea table" } }
+    let (hmtx, hmtx_len) = find_table(d, tag("hmtx"))
+    if hmtx == 0 { fail Error { what: "missing hmtx table" } }
+    let (cmap, _) = find_table(d, tag("cmap"))
+    if cmap == 0 { fail Error { what: "missing cmap table" } }
+    let (glyf, glyf_len) = find_table(d, tag("glyf"))
+    let (loca, loca_len) = find_table(d, tag("loca"))
+    let (cff, _) = find_table(d, tag("CFF "))
+    let (cff2, _) = find_table(d, tag("CFF2"))
+
+    let units = u16_at(d, head + 18).to_f64()
+    let loca_long = i16_at(d, head + 50) == 1
+    let glyphs = u16_at(d, maxp + 4).to_u64()
+    let f = Face { units, data: [] }
+    f.glyphs = glyphs
+    f.outlines = if glyf != 0 && loca != 0 { 1u8 } else if cff2 != 0 { 3 } else if cff != 0 { 2 } else { 0 }
+    f.glyf = glyf
+    f.glyf_len = glyf_len
+    f.loca = loca
+    f.loca_len = loca_len
+    f.loca_long = loca_long
+
+    // Metrics.
+    f.hhea_ascent = i16_at(d, hhea + 4).to_f64()
+    f.hhea_descent = i16_at(d, hhea + 6).to_f64()
+    f.hhea_gap = i16_at(d, hhea + 8).to_f64()
+    let (os2, os2_len) = find_table(d, tag("OS/2"))
+    if os2 != 0 && os2_len >= 78 {
+        f.weight = u16_at(d, os2 + 4).to_f64()
+        let sel = u16_at(d, os2 + 62)
+        f.italic = (sel & 0x201) != 0
+        f.typo_ascent = i16_at(d, os2 + 68).to_f64()
+        f.typo_descent = i16_at(d, os2 + 70).to_f64()
+        f.typo_gap = i16_at(d, os2 + 72).to_f64()
+        f.win_ascent = u16_at(d, os2 + 74).to_f64()
+        f.win_descent = u16_at(d, os2 + 76).to_f64()
+        f.use_typo = (sel & 0x80) != 0
+    } else {
+        f.typo_ascent = f.hhea_ascent
+        f.typo_descent = f.hhea_descent
+        f.typo_gap = f.hhea_gap
+        f.win_ascent = f.hhea_ascent
+        f.win_descent = -f.hhea_descent
+    }
+    let mac_style = u16_at(d, head + 44)
+    if (mac_style & 2) != 0 { f.italic = true }
+    f.weight_min = f.weight
+    f.weight_max = f.weight
+
+    // Advances.
+    let long_count = u16_at(d, hhea + 34).to_u64()
+    if long_count == 0 || long_count > glyphs || long_count * 4 > hmtx_len { fail Error { what: "broken hmtx table" } }
+    let adv: Vec<f32> = Vec.with_capacity(glyphs)
+    let lsb: Vec<f32> = Vec.with_capacity(glyphs)
+    let last: f32 = 0.0
+    for g in 0..glyphs {
+        if g < long_count {
+            last = u16_at(d, hmtx + 4 * g).to_f32()
+            adv.push(last)
+            lsb.push(i16_at(d, hmtx + 4 * g + 2).to_f32())
+        } else {
+            adv.push(last)
+            lsb.push(i16_at(d, hmtx + 4 * long_count + 2 * (g - long_count)).to_f32())
+        }
+    }
+    f.adv = adv
+    f.lsb = lsb
+
+    read_names(d, mut f)
+    read_cmap(d, cmap, mut f)?
+    read_axes(d, mut f)
+    if f.wght_axis != NO_AXIS {
+        let (gvar, gvar_len) = find_table(d, tag("gvar"))
+        f.gvar = gvar
+        f.gvar_len = gvar_len
+        let (hvar, _) = find_table(d, tag("HVAR"))
+        if hvar != 0 {
+            read_hvar_advances(d, hvar, mut f)
+        } else if gvar != 0 && f.outlines == 1 {
+            read_gvar_advances(d, mut f)
+        }
+    }
+    read_layout(d, mut f)
+    f
+}
+
+priv fn read_names(d: [u8], mut f: Face) {
+    let (name, name_len) = find_table(d, tag("name"))
+    if name == 0 { return }
+    let count = u16_at(d, name + 2).to_u64()
+    let strings = name + u16_at(d, name + 4).to_u64()
+    // Prefer typographic family (16), then family (1); Windows Unicode, then Mac Roman.
+    let best: u64 = 0
+    let best_score: u64 = 0
+    for i in 0..count {
+        let rec = name + 6 + 12 * i
+        let platform = u16_at(d, rec)
+        let id = u16_at(d, rec + 6)
+        if id != 1 && id != 16 { continue }
+        let score: u64 = if id == 16 { 4 } else { 2 }
+        let score2 = if platform == 3 || platform == 0 { score + 1 } else { score }
+        if score2 > best_score {
+            best_score = score2
+            best = rec
+        }
+    }
+    if best_score == 0 { return }
+    let platform = u16_at(d, best)
+    let len = u16_at(d, best + 8).to_u64()
+    let off = strings + u16_at(d, best + 10).to_u64()
+    if off + len > name + name_len { return }
+    let b = std.bytes.Bytes.new()
+    if platform == 3 || platform == 0 {
+        for i in 0..len / 2 {
+            let c = u16_at(d, off + 2 * i)
+            if c < 128 { b.push_byte(c.to_u8()) }
+        }
+    } else {
+        for i in 0..len {
+            let c = u8_at(d, off + i)
+            if c < 128 { b.push_byte(c.to_u8()) }
+        }
+    }
+    f.family = b.to_str() ?? ""
+}
+
+// cmap: a full table for the basic plane and a sorted list of ranges above it.
+
+priv fn read_cmap(d: [u8], cmap: u64, mut f: Face) fails { Error } {
+    let n = u16_at(d, cmap + 2).to_u64()
+    let best: u64 = 0
+    let best_score: u64 = 0
+    for i in 0..n {
+        let rec = cmap + 4 + 8 * i
+        let platform = u16_at(d, rec)
+        let encoding = u16_at(d, rec + 2)
+        let sub = cmap + u32_at(d, rec + 4).to_u64()
+        let format = u16_at(d, sub)
+        let unicode = platform == 0 || (platform == 3 && (encoding == 1 || encoding == 10))
+        if !unicode { continue }
+        let score: u64 = if format == 12 { 3 } else if format == 4 { 2 } else if format == 6 { 1 } else { 0 }
+        if score > best_score {
+            best_score = score
+            best = sub
+        }
+    }
+    if best_score == 0 {
+        // A symbol font: map 0xF000 + byte as Chrome's fallback would not; take what is there.
+        for i in 0..n {
+            let rec = cmap + 4 + 8 * i
+            let sub = cmap + u32_at(d, rec + 4).to_u64()
+            let format = u16_at(d, sub)
+            if format == 4 || format == 12 || format == 6 {
+                best = sub
+                best_score = 1
+            }
+        }
+    }
+    if best_score == 0 { fail Error { what: "no usable cmap subtable (formats 4, 6, 12)" } }
+    let bmp: Vec<u16> = Vec.filled(PLATFORM_LIMIT, 0u16)
+    let format = u16_at(d, best)
+    if format == 4 {
+        let segs = u16_at(d, best + 6).to_u64() / 2
+        let ends = best + 14
+        let starts = ends + 2 * segs + 2
+        let deltas = starts + 2 * segs
+        let ranges = deltas + 2 * segs
+        for s in 0..segs {
+            let end = u16_at(d, ends + 2 * s)
+            let start = u16_at(d, starts + 2 * s)
+            let delta = u16_at(d, deltas + 2 * s)
+            let ro = u16_at(d, ranges + 2 * s).to_u64()
+            if start > end { continue }
+            for c in start..=end {
+                if c == 0xFFFF { break }
+                let g: u32 = if ro == 0 {
+                    (c + delta) & 0xFFFF
+                } else {
+                    let at = ranges + 2 * s + ro + 2 * (c - start).to_u64()
+                    let raw = u16_at(d, at)
+                    if raw == 0 { 0 } else { (raw + delta) & 0xFFFF }
+                }
+                if g.to_u64() < f.glyphs { bmp[c.to_u64()] = g.to_u16() }
+            }
+        }
+    } else if format == 6 {
+        let first = u16_at(d, best + 6)
+        let count = u16_at(d, best + 8)
+        for i in 0..count {
+            let g = u16_at(d, best + 10 + 2 * i.to_u64())
+            let c = first + i
+            if c < 0x10000 && g.to_u64() < f.glyphs { bmp[c.to_u64()] = g.to_u16() }
+        }
+    } else {
+        let groups = u32_at(d, best + 12).to_u64()
+        for i in 0..groups {
+            let rec = best + 16 + 12 * i
+            let start = u32_at(d, rec)
+            let end = u32_at(d, rec + 4)
+            let g0 = u32_at(d, rec + 8)
+            if start > end || end > 0x10FFFF { continue }
+            if end >= 0x10000 {
+                let s2 = if start < 0x10000 { 0x10000u32 } else { start }
+                f.astral.push(s2)
+                f.astral.push(end)
+                f.astral.push(g0 + (s2 - start))
+            }
+            if start < 0x10000 {
+                let e2 = if end > 0xFFFF { 0xFFFFu32 } else { end }
+                for c in start..=e2 {
+                    let g = g0 + (c - start)
+                    if g.to_u64() < f.glyphs { bmp[c.to_u64()] = g.to_u16() }
+                }
+            }
+        }
+    }
+    f.bmp = bmp
+}
+
+/// Glyph for a code point, 0 when the face has none.
+@inline(always)
+priv fn cmap_glyph(f: Face, c: u32) -> u32 {
+    if c < 0x10000 { return f.bmp[c.to_u64()].to_u32() }
+    let n = f.astral.len() / 3
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c < f.astral[3 * mid] {
+            hi = mid
+        } else if c > f.astral[3 * mid + 1] {
+            lo = mid + 1
+        } else {
+            let g = f.astral[3 * mid + 2] + (c - f.astral[3 * mid])
+            if g.to_u64() < f.glyphs { return g }
+            return 0
+        }
+    }
+    0
+}
+
+// fvar and avar.
+
+priv const NO_AXIS: u64 = 0xFFFF
+
+priv fn read_axes(d: [u8], mut f: Face) {
+    let (fvar, _) = find_table(d, tag("fvar"))
+    if fvar == 0 { return }
+    let axes_at = fvar + u16_at(d, fvar + 4).to_u64()
+    let count = u16_at(d, fvar + 8).to_u64()
+    let size = u16_at(d, fvar + 10).to_u64()
+    f.axis_count = count
+    for i in 0..count {
+        let a = axes_at + size * i
+        let t = u32_at(d, a)
+        let lo = fixed_at(d, a + 4)
+        let def = fixed_at(d, a + 8)
+        let hi = fixed_at(d, a + 12)
+        if t == tag("wght") {
+            f.wght_axis = i
+            f.wght_min = lo
+            f.wght_def = def
+            f.wght_max = hi
+            f.weight = def
+            f.weight_min = lo
+            f.weight_max = hi
+        }
+        if t == tag("ital") && def >= 1.0 { f.italic = true }
+    }
+    let (avar, _) = find_table(d, tag("avar"))
+    if avar == 0 || f.wght_axis == NO_AXIS { return }
+    let at = avar + 8
+    let n = u16_at(d, avar + 6).to_u64()
+    for i in 0..n {
+        let pairs = u16_at(d, at).to_u64()
+        if i == f.wght_axis {
+            for p in 0..pairs {
+                f.avar.push(f2dot14_at(d, at + 2 + 4 * p))
+                f.avar.push(f2dot14_at(d, at + 4 + 4 * p))
+            }
+        }
+        at = at + 2 + 4 * pairs
+    }
+}
+
+/// Normalized wght coordinate in 16.16 fixed, as FreeType computes it (rounded division), then
+/// mapped through avar.
+priv fn norm_weight_fixed(f: Face, weight: f64) -> f64 {
+    if f.wght_axis == NO_AXIS { return 0.0 }
+    let w = std.f64.clamp(weight, f.wght_min, f.wght_max)
+    let n: f64 = if w < f.wght_def {
+        if f.wght_def > f.wght_min { (w - f.wght_def) / (f.wght_def - f.wght_min) } else { 0.0 }
+    } else if w > f.wght_def {
+        if f.wght_max > f.wght_def { (w - f.wght_def) / (f.wght_max - f.wght_def) } else { 0.0 }
+    } else { 0.0 }
+    let q = round_half_up(n * 65536.0) / 65536.0
+    if f.avar.len() < 4 { return q }
+    let pairs = f.avar.len() / 2
+    for p in 1..pairs {
+        let x1 = f.avar[2 * p]
+        if q <= x1 {
+            let x0 = f.avar[2 * p - 2]
+            let y0 = f.avar[2 * p - 1]
+            let y1 = f.avar[2 * p + 1]
+            if x1 == x0 { return y1 }
+            return round_half_up((y0 + (q - x0) * (y1 - y0) / (x1 - x0)) * 65536.0) / 65536.0
+        }
+    }
+    q
+}
+
+priv fn round_half_up(x: f64) -> f64 {
+    std.f64.floor(x + 0.5)
+}
+
+/// Normalized wght coordinate for gvar.
+priv fn norm_weight(f: Face, weight: f64) -> f64 {
+    norm_weight_fixed(f, weight)
+}
+
+/// Normalized wght coordinate in 2.14, from the 16.16 one, for item variation stores.
+priv fn norm_weight_2dot14(f: Face, weight: f64) -> f64 {
+    let n = norm_weight_fixed(f, weight)
+    std.f64.floor((n * 65536.0 + 2.0) / 4.0) / 16384.0
+}
+
+/// Scalar of a stored region at the normalized wght coordinate `n`. Other axes sit at 0.
+priv fn region_scalar(f: Face, r: u32, n: f64) -> f64 {
+    let base = r.to_u64() * f.axis_count * 3
+    let s: f64 = 1.0
+    for a in 0..f.axis_count {
+        let start = f.regions[base + 3 * a]
+        let peak = f.regions[base + 3 * a + 1]
+        let end = f.regions[base + 3 * a + 2]
+        let v = if a == f.wght_axis { n } else { 0.0 }
+        if peak == 0.0 || v == peak { continue }
+        if start > peak || peak > end { continue }
+        if start < 0.0 && end > 0.0 { continue }
+        if v <= start || v >= end { return 0.0 }
+        if v < peak {
+            s = s * (v - start) / (peak - start)
+        } else {
+            s = s * (end - v) / (end - peak)
+        }
+    }
+    s
+}
+
+/// Index of a region given as start, peak, end per axis, added when new.
+priv fn region_index(mut f: Face, r: [f64]) -> u32 {
+    let k = 3 * f.axis_count
+    let count = if k == 0 { 0 } else { f.regions.len() / k }
+    for i in 0..count {
+        let same: bool = true
+        for j in 0..k {
+            if f.regions[i * k + j] != r[j] {
+                same = false
+                break
+            }
+        }
+        if same { return i.to_u32() }
+    }
+    for j in 0..k { f.regions.push(r[j]) }
+    count.to_u32()
+}

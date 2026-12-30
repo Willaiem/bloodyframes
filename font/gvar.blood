@@ -1,0 +1,376 @@
+namespace font
+
+// gvar: glyph variation tuples.
+
+/// The tuples of one glyph, decoded. Points of tuple t are `points[first[t]..first[t + 1]]`, with
+/// the matching deltas in `dx`, `dy`. A tuple with every point has `all[t]` set and lists them all.
+priv struct Tuples {
+    regions: Vec<f64> = []
+    all: Vec<bool> = []
+    first: Vec<u64> = []
+    points: Vec<u32> = []
+    dx: Vec<f64> = []
+    dy: Vec<f64> = []
+}
+
+priv fn tuples_count(t: Tuples) -> u64 {
+    t.all.len()
+}
+
+priv fn Tuples.clear(mut t: Tuples) {
+    t.regions.clear()
+    t.all.clear()
+    t.first.clear()
+    t.points.clear()
+    t.dx.clear()
+    t.dy.clear()
+}
+
+/// Scalar of tuple `i` at normalized wght `n`.
+priv fn tuple_scalar(t: Tuples, f: Face, i: u64, n: f64) -> f64 {
+    let k = 3 * f.axis_count
+    let s: f64 = 1.0
+    for a in 0..f.axis_count {
+        let start = t.regions[i * k + 3 * a]
+        let peak = t.regions[i * k + 3 * a + 1]
+        let end = t.regions[i * k + 3 * a + 2]
+        let v = if a == f.wght_axis { n } else { 0.0 }
+        if peak == 0.0 || v == peak { continue }
+        if start > peak || peak > end { continue }
+        if start < 0.0 && end > 0.0 { continue }
+        if v <= start || v >= end { return 0.0 }
+        if v < peak {
+            s = s * (v - start) / (peak - start)
+        } else {
+            s = s * (end - v) / (end - peak)
+        }
+    }
+    s
+}
+
+/// Reads packed point numbers at `at` into `out`. Returns the offset after them and whether the
+/// list means every point.
+priv fn read_points(d: [u8], at: u64, end: u64, mut out: Vec<u32>) -> (u64, bool) {
+    let p = at
+    if p >= end { return (p, true) }
+    let count = u8_at(d, p).to_u64()
+    p += 1
+    if count == 0 { return (p, true) }
+    if (count & 0x80) != 0 {
+        count = ((count & 0x7F) << 8) | u8_at(d, p).to_u64()
+        p += 1
+    }
+    let last: u32 = 0
+    let got: u64 = 0
+    while got < count && p < end {
+        let ctl = u8_at(d, p)
+        p += 1
+        let run = (ctl & 0x7F).to_u64() + 1
+        let words = (ctl & 0x80) != 0
+        for _ in 0..run {
+            if got >= count { break }
+            let v = if words {
+                let w = u16_at(d, p)
+                p += 2
+                w
+            } else {
+                let b = u8_at(d, p)
+                p += 1
+                b
+            }
+            last = (last + v) & 0xFFFF
+            out.push(last)
+            got += 1
+        }
+    }
+    (p, false)
+}
+
+/// Reads `count` packed deltas at `at` into `out`; returns the offset after them.
+priv fn read_deltas(d: [u8], at: u64, end: u64, count: u64, mut out: Vec<f64>) -> u64 {
+    let p = at
+    let got: u64 = 0
+    while got < count && p < end {
+        let ctl = u8_at(d, p)
+        p += 1
+        let run = (ctl & 0x3F).to_u64() + 1
+        let kind = ctl & 0xC0
+        for _ in 0..run {
+            if got >= count { break }
+            let v: f64 = if kind == 0x80 {
+                0.0
+            } else if kind == 0x40 {
+                let w = i16_at(d, p)
+                p += 2
+                w.to_f64()
+            } else if kind == 0xC0 {
+                let w = i32_at(d, p)
+                p += 4
+                w.to_f64()
+            } else {
+                let b = u8_at(d, p).to_u8().to_i8()
+                p += 1
+                b.to_f64()
+            }
+            out.push(v)
+            got += 1
+        }
+    }
+    while got < count {
+        out.push(0.0)
+        got += 1
+    }
+    p
+}
+
+/// Decodes the gvar tuples of `glyph`, which has `n_points` points with the 4 phantom points.
+priv fn decode_gvar(d: [u8], f: Face, glyph: u64, n_points: u64, mut t: Tuples) {
+    t.clear()
+    let g = f.gvar
+    if g == 0 || glyph >= f.glyphs { return }
+    let axes = u16_at(d, g + 4).to_u64()
+    if axes != f.axis_count { return }
+    let shared_count = u16_at(d, g + 6).to_u64()
+    let shared = g + u32_at(d, g + 8).to_u64()
+    let flags = u16_at(d, g + 14)
+    let data = g + u32_at(d, g + 16).to_u64()
+    let (start, stop) = if (flags & 1) != 0 {
+        (u32_at(d, g + 20 + 4 * glyph).to_u64(), u32_at(d, g + 24 + 4 * glyph).to_u64())
+    } else {
+        (2 * u16_at(d, g + 20 + 2 * glyph).to_u64(), 2 * u16_at(d, g + 22 + 2 * glyph).to_u64())
+    }
+    if stop <= start { return }
+    let gv = data + start
+    let end = data + stop
+    if end > g + f.gvar_len { return }
+    let head = u16_at(d, gv)
+    let count = (head & 0x0FFF).to_u64()
+    let serial = gv + u16_at(d, gv + 2).to_u64()
+    let shared_points: Vec<u32> = []
+    let shared_all = true
+    if (head & 0x8000) != 0 {
+        let (p, all) = read_points(d, serial, end, mut shared_points)
+        serial = p
+        shared_all = all
+    }
+    let hdr = gv + 4
+    let own: Vec<u32> = []
+    for _ in 0..count {
+        let size = u16_at(d, hdr).to_u64()
+        let index = u16_at(d, hdr + 2)
+        let h = hdr + 4
+        let peak_at = if (index & 0x8000) != 0 {
+            let at = h
+            h += 2 * axes
+            at
+        } else {
+            let i = (index & 0x0FFF).to_u64()
+            if i >= shared_count { 0 } else { shared + 2 * axes * i }
+        }
+        let inter = (index & 0x4000) != 0
+        let start_at = h
+        let end_at = h + 2 * axes
+        if inter { h += 4 * axes }
+        hdr = h
+        let next_serial = serial + size
+        if peak_at == 0 {
+            serial = next_serial
+            continue
+        }
+        for a in 0..axes {
+            let peak = f2dot14_at(d, peak_at + 2 * a)
+            if inter {
+                t.regions.push(f2dot14_at(d, start_at + 2 * a))
+                t.regions.push(peak)
+                t.regions.push(f2dot14_at(d, end_at + 2 * a))
+            } else {
+                t.regions.push(std.f64.min(peak, 0.0))
+                t.regions.push(peak)
+                t.regions.push(std.f64.max(peak, 0.0))
+            }
+        }
+        let p = serial
+        let all = shared_all
+        t.first.push(t.points.len())
+        if (index & 0x2000) != 0 {
+            own.clear()
+            let (p2, all2) = read_points(d, p, next_serial, mut own)
+            p = p2
+            all = all2
+            if !all { for x in own { t.points.push(x) } }
+        } else if !all {
+            for x in shared_points { t.points.push(x) }
+        }
+        if all {
+            for i in 0..n_points { t.points.push(i.to_u32()) }
+        }
+        let n = t.points.len() - t.first[t.first.len() - 1]
+        p = read_deltas(d, p, next_serial, n, mut t.dx)
+        let _ = read_deltas(d, p, next_serial, n, mut t.dy)
+        t.all.push(all)
+        serial = next_serial
+    }
+    t.first.push(t.points.len())
+}
+
+/// Number of points of a glyph with its 4 phantom points, as gvar counts them.
+priv fn gvar_point_count(d: [u8], f: Face, glyph: u64) -> u64 {
+    let (at, len) = glyf_span(d, f, glyph)
+    if len == 0 { return 4 }
+    let contours = i16_at(d, at)
+    if contours >= 0 {
+        if contours == 0 { return 4 }
+        let last = u16_at(d, at + 10 + 2 * (contours.to_u64() - 1)).to_u64()
+        return last + 1 + 4
+    }
+    // Composite: one point per component.
+    let p = at + 10
+    let n: u64 = 0
+    loop {
+        let flags = u16_at(d, p)
+        n += 1
+        p += 4
+        p += if (flags & 1) != 0 { 4 } else { 2 }
+        if (flags & 8) != 0 {
+            p += 2
+        } else if (flags & 0x40) != 0 {
+            p += 4
+        } else if (flags & 0x80) != 0 {
+            p += 8
+        }
+        if (flags & 0x20) == 0 || p >= at + len { break }
+    }
+    n + 4
+}
+
+/// Offset and length of a glyph in glyf.
+priv fn glyf_span(d: [u8], f: Face, glyph: u64) -> (u64, u64) {
+    if f.outlines != 1 || glyph >= f.glyphs { return (0, 0) }
+    let (a, b) = if f.loca_long {
+        (u32_at(d, f.loca + 4 * glyph).to_u64(), u32_at(d, f.loca + 4 * glyph + 4).to_u64())
+    } else {
+        (2 * u16_at(d, f.loca + 2 * glyph).to_u64(), 2 * u16_at(d, f.loca + 2 * glyph + 2).to_u64())
+    }
+    if b <= a || b > f.glyf_len { return (0, 0) }
+    (f.glyf + a, b - a)
+}
+
+/// Stores, per glyph, the tuples that move its advance (phantom point 2 minus phantom point 1).
+priv fn read_gvar_advances(d: [u8], mut f: Face) {
+    let t = Tuples {}
+    let k = 3 * f.axis_count
+    let r: Vec<f64> = Vec.filled(k, 0.0)
+    f.adv_first.push(0)
+    for g in 0..f.glyphs {
+        let n = gvar_point_count(d, f, g)
+        decode_gvar(d, f, g, n, mut t)
+        for i in 0..tuples_count(t) {
+            let a = t.first[i]
+            let b = t.first[i + 1]
+            let d1: f64 = 0.0
+            let d2: f64 = 0.0
+            for j in a..b {
+                let p = t.points[j].to_u64()
+                if p == n - 4 { d1 = t.dx[j] }
+                if p == n - 3 { d2 = t.dx[j] }
+            }
+            if d2 - d1 == 0.0 { continue }
+            for j in 0..k { r[j] = t.regions[i * k + j] }
+            let ri = region_index(mut f, r)
+            f.adv_region.push(ri)
+            f.adv_delta.push((d2 - d1).to_f32())
+        }
+        f.adv_first.push(f.adv_region.len().to_u32())
+    }
+}
+
+/// Advance of a glyph in font units at the normalized wght `n`.
+priv fn advance_units(f: Face, g: u32, n: f64) -> f64 {
+    let gi = g.to_u64()
+    if gi >= f.glyphs { return 0.0 }
+    let a = f.adv[gi].to_f64()
+    if n == 0.0 || f.adv_first.len() <= gi + 1 { return a }
+    let lo = f.adv_first[gi].to_u64()
+    let hi = f.adv_first[gi + 1].to_u64()
+    let s = a
+    for i in lo..hi {
+        let sc = region_scalar(f, f.adv_region[i], n)
+        if sc != 0.0 { s = s + sc * f.adv_delta[i].to_f64() }
+    }
+    s
+}
+
+/// Advance variations from HVAR: per glyph, the item its advance mapping names.
+priv fn read_hvar_advances(d: [u8], h: u64, mut f: Face) {
+    let s = h + u32_at(d, h + 4).to_u64()
+    let map = u32_at(d, h + 8).to_u64()
+    let regions = s + u32_at(d, s + 2).to_u64()
+    let axes = u16_at(d, regions).to_u64()
+    let rc = u16_at(d, regions + 2).to_u64()
+    let nsets = u16_at(d, s + 6).to_u64()
+    if axes != f.axis_count { return }
+    let k = 3 * axes
+    let r: Vec<f64> = Vec.filled(k, 0.0)
+    f.adv_first.push(0)
+    for g in 0..f.glyphs {
+        let (outer, inner) = if map == 0 { (0u64, g) } else { delta_set_index(d, h + map, g) }
+        if outer < nsets {
+            let data = s + u32_at(d, s + 8 + 4 * outer).to_u64()
+            let items = u16_at(d, data).to_u64()
+            let word = u16_at(d, data + 2)
+            let long = (word & 0x8000) != 0
+            let words = (word & 0x7FFF).to_u64()
+            let nreg = u16_at(d, data + 4).to_u64()
+            if inner < items {
+                let row_size = if long { 4 * words + 2 * (nreg - words) } else { 2 * words + (nreg - words) }
+                let p = data + 6 + 2 * nreg + row_size * inner
+                for ri in 0..nreg {
+                    let v: f64 = if ri < words {
+                        if long {
+                            let x = i32_at(d, p).to_f64()
+                            p += 4
+                            x
+                        } else {
+                            let x = i16_at(d, p).to_f64()
+                            p += 2
+                            x
+                        }
+                    } else if long {
+                        let x = i16_at(d, p).to_f64()
+                        p += 2
+                        x
+                    } else {
+                        let x = u8_at(d, p).to_u8().to_i8().to_f64()
+                        p += 1
+                        x
+                    }
+                    let reg = u16_at(d, data + 6 + 2 * ri).to_u64()
+                    if v == 0.0 || reg >= rc { continue }
+                    for a in 0..axes {
+                        let rec = regions + 4 + 6 * axes * reg + 6 * a
+                        r[3 * a] = f2dot14_at(d, rec)
+                        r[3 * a + 1] = f2dot14_at(d, rec + 2)
+                        r[3 * a + 2] = f2dot14_at(d, rec + 4)
+                    }
+                    let idx = region_index(mut f, r)
+                    f.adv_region.push(idx)
+                    f.adv_delta.push(v.to_f32())
+                }
+            }
+        }
+        f.adv_first.push(f.adv_region.len().to_u32())
+    }
+}
+
+/// Outer and inner index of item `i` in a DeltaSetIndexMap.
+priv fn delta_set_index(d: [u8], m: u64, i: u64) -> (u64, u64) {
+    let format = u8_at(d, m)
+    let entry = u8_at(d, m + 1)
+    let (count, data) = if format == 1 { (u32_at(d, m + 2).to_u64(), m + 6) } else { (u16_at(d, m + 2).to_u64(), m + 4) }
+    if count == 0 { return (0, i) }
+    let size = ((entry >> 4) & 3).to_u64() + 1
+    let bits = (entry & 0xF).to_u64() + 1
+    let at = data + size * std.num.min(i, count - 1)
+    let v: u64 = if size == 1 { u8_at(d, at).to_u64() } else if size == 2 { u16_at(d, at).to_u64() } else if size == 3 { u24_at(d, at).to_u64() } else { u32_at(d, at).to_u64() }
+    (v >> bits, v & ((1u64 << bits) - 1))
+}

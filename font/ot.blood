@@ -1,0 +1,673 @@
+namespace font
+
+// OpenType layout: GDEF, GSUB, GPOS and the old kern table.
+
+// Feature bits.
+priv const F_CCMP: u32 = 1
+priv const F_LOCL: u32 = 2
+priv const F_RLIG: u32 = 4
+priv const F_LIGA: u32 = 8
+priv const F_CLIG: u32 = 16
+priv const F_CALT: u32 = 32
+priv const F_TNUM: u32 = 64
+priv const F_PNUM: u32 = 128
+priv const F_LNUM: u32 = 256
+priv const F_RCLT: u32 = 512
+priv const F_KERN: u32 = 1024
+priv const F_MARK: u32 = 2048
+priv const F_MKMK: u32 = 4096
+priv const F_DIST: u32 = 8192
+priv const F_CURS: u32 = 16384
+priv const F_ABVM: u32 = 32768
+priv const F_BLWM: u32 = 65536
+priv const F_RVRN: u32 = 131072
+priv const F_REQUIRED: u32 = 0x80000000
+
+// Glyph classes from GDEF.
+priv const C_BASE: u8 = 1
+priv const C_LIGA: u8 = 2
+priv const C_MARK: u8 = 3
+priv const C_COMP: u8 = 4
+
+// Scripts we pick lookups for.
+priv const S_DFLT: u64 = 0
+priv const S_LATN: u64 = 1
+priv const S_CYRL: u64 = 2
+priv const S_GREK: u64 = 3
+priv const SCRIPTS: u64 = 4
+
+priv struct Layout {
+    gdef: u64 = 0
+    gsub: u64 = 0
+    gpos: u64 = 0
+    kern: u64 = 0
+    // GDEF item variation store, 0 when none.
+    ivs: u64 = 0
+    mark_sets: u64 = 0
+    // Per glyph: class and mark attachment class.
+    class: Vec<u8> = []
+    mark_class: Vec<u8> = []
+    // Lookup offsets.
+    sub_lookups: Vec<u64> = []
+    pos_lookups: Vec<u64> = []
+    // Per script and lookup: the features that use it. Index script * count + lookup.
+    sub_mask: Vec<u32> = []
+    pos_mask: Vec<u32> = []
+    // Item variation store, decoded: per data set the first value, region count and first
+    // region index; deltas per item row; regions as start, peak, end per axis.
+    ivs_base: Vec<u64> = []
+    ivs_nreg: Vec<u64> = []
+    ivs_items: Vec<u64> = []
+    ivs_rstart: Vec<u64> = []
+    ivs_regs: Vec<u64> = []
+    ivs_vals: Vec<f64> = []
+    ivs_regions: Vec<f64> = []
+    // Pair positioning subtables, sorted by offset, with per glyph coverage index and classes.
+    pair_off: Vec<u64> = []
+    pair_cov: Vec<u16> = []
+    pair_c1: Vec<u16> = []
+    pair_c2: Vec<u16> = []
+    // Lookups unpacked: flags, mark filtering set, and real subtables (type and offset) of
+    // lookup li at sub_start[li]..sub_start[li + 1]. GPOS keeps the compiled pair index too.
+    sub_flags: Vec<u32> = []
+    sub_set: Vec<u64> = []
+    sub_start: Vec<u64> = []
+    sub_kind: Vec<u32> = []
+    sub_off: Vec<u64> = []
+    pos_flags: Vec<u32> = []
+    pos_set: Vec<u64> = []
+    pos_start: Vec<u64> = []
+    pos_kind: Vec<u32> = []
+    pos_off: Vec<u64> = []
+    pos_pair: Vec<u64> = []
+    // Feature variation conditions, see read_lookups.
+    sub_conds: Vec<f64> = []
+    sub_cstart: Vec<u64> = []
+    pos_conds: Vec<f64> = []
+    pos_cstart: Vec<u64> = []
+    // Per script, the first script with the same lookups and features.
+    canon: Vec<u64> = []
+    // Per script, the lookups some feature uses: indexes at act[script]..act[script + 1].
+    sub_act_start: Vec<u64> = []
+    sub_act: Vec<u64> = []
+    pos_act_start: Vec<u64> = []
+    pos_act: Vec<u64> = []
+    // Per lookup, a bit per glyph that may start a match: `words` u64 per lookup.
+    words: u64 = 0
+    sub_first: Vec<u64> = []
+    pos_first: Vec<u64> = []
+    // kern table format 0 pairs: (left << 16 | right) sorted, with values.
+    kern_pairs: Vec<u32> = []
+    kern_values: Vec<i16> = []
+}
+
+priv fn feature_bit(t: u32) -> u32 {
+    if t == tag("ccmp") { F_CCMP }
+    else if t == tag("locl") { F_LOCL }
+    else if t == tag("rlig") { F_RLIG }
+    else if t == tag("liga") { F_LIGA }
+    else if t == tag("clig") { F_CLIG }
+    else if t == tag("calt") { F_CALT }
+    else if t == tag("tnum") { F_TNUM }
+    else if t == tag("pnum") { F_PNUM }
+    else if t == tag("lnum") { F_LNUM }
+    else if t == tag("rclt") { F_RCLT }
+    else if t == tag("kern") { F_KERN }
+    else if t == tag("mark") { F_MARK }
+    else if t == tag("mkmk") { F_MKMK }
+    else if t == tag("dist") { F_DIST }
+    else if t == tag("curs") { F_CURS }
+    else if t == tag("abvm") { F_ABVM }
+    else if t == tag("blwm") { F_BLWM }
+    else if t == tag("rvrn") { F_RVRN }
+    else { 0 }
+}
+
+priv fn script_tag(s: u64) -> u32 {
+    if s == S_LATN { tag("latn") } else if s == S_CYRL { tag("cyrl") } else if s == S_GREK { tag("grek") } else { tag("DFLT") }
+}
+
+priv fn read_layout(d: [u8], mut f: Face) {
+    let (gdef, _) = find_table(d, tag("GDEF"))
+    let (gsub, _) = find_table(d, tag("GSUB"))
+    let (gpos, _) = find_table(d, tag("GPOS"))
+    let (kern, _) = find_table(d, tag("kern"))
+    let l = Layout { gdef, gsub, gpos, kern }
+    let n = f.glyphs
+    l.class = Vec.filled(n, 0u8)
+    l.mark_class = Vec.filled(n, 0u8)
+    if gdef != 0 {
+        let minor = u16_at(d, gdef + 2)
+        let cd = u16_at(d, gdef + 4).to_u64()
+        if cd != 0 { fill_classes(d, gdef + cd, mut l.class) }
+        let mc = u16_at(d, gdef + 10).to_u64()
+        if mc != 0 { fill_classes(d, gdef + mc, mut l.mark_class) }
+        if minor >= 2 {
+            let ms = u16_at(d, gdef + 12).to_u64()
+            if ms != 0 { l.mark_sets = gdef + ms }
+        }
+        if minor >= 3 {
+            let iv = u32_at(d, gdef + 14).to_u64()
+            if iv != 0 { l.ivs = gdef + iv }
+        }
+    } else {
+        // No GDEF: combining marks by code point, as shapers do.
+        for c in 0x300u32..0x370 {
+            let g = cmap_glyph(f, c).to_u64()
+            if g != 0 { l.class[g] = C_MARK }
+        }
+    }
+    if gsub != 0 { read_lookups(d, gsub, mut l.sub_lookups, mut l.sub_mask, mut l.sub_conds, mut l.sub_cstart) }
+    if gpos != 0 { read_lookups(d, gpos, mut l.pos_lookups, mut l.pos_mask, mut l.pos_conds, mut l.pos_cstart) }
+    if kern != 0 && gpos == 0 { read_kern(d, kern, mut l) }
+    if l.ivs != 0 { decode_ivs(d, f.axis_count, mut l) }
+    if gpos != 0 { compile_pairs(d, n, mut l) }
+    for sc in 0..SCRIPTS {
+        let c = sc
+        for o in 0..sc {
+            if same_rows(l.sub_mask, l.sub_lookups.len(), o, sc) && same_rows(l.pos_mask, l.pos_lookups.len(), o, sc) {
+                c = o
+                break
+            }
+        }
+        l.canon.push(c)
+    }
+    active_lookups(l.sub_mask, l.sub_lookups.len(), mut l.sub_act_start, mut l.sub_act)
+    active_lookups(l.pos_mask, l.pos_lookups.len(), mut l.pos_act_start, mut l.pos_act)
+    unpack_lookups(d, false, mut l)
+    unpack_lookups(d, true, mut l)
+    l.words = (n + 63) / 64
+    first_glyphs(d, false, l.sub_lookups, l.words, mut l.sub_first)
+    first_glyphs(d, true, l.pos_lookups, l.words, mut l.pos_first)
+    f.ot = l
+}
+
+/// Fills a class per glyph from a ClassDef table.
+priv fn fill_classes(d: [u8], cd: u64, mut out: Vec<u8>) {
+    let format = u16_at(d, cd)
+    if format == 1 {
+        let start = u16_at(d, cd + 2).to_u64()
+        let count = u16_at(d, cd + 4).to_u64()
+        for i in 0..count {
+            let g = start + i
+            if g < out.len() { out[g] = u16_at(d, cd + 6 + 2 * i).to_u8() }
+        }
+    } else if format == 2 {
+        let count = u16_at(d, cd + 2).to_u64()
+        for i in 0..count {
+            let r = cd + 4 + 6 * i
+            let a = u16_at(d, r).to_u64()
+            let b = u16_at(d, r + 2).to_u64()
+            let c = u16_at(d, r + 4).to_u8()
+            if a > b { continue }
+            for g in a..=b {
+                if g < out.len() { out[g] = c }
+            }
+        }
+    }
+}
+
+/// Lookup offsets of a GSUB or GPOS table, and per script the features using each lookup.
+/// With FeatureVariations, `mask` holds one block of SCRIPTS * lookups per variant after the
+/// default block; variant v applies when every condition in conds[cstart[v]..cstart[v + 1]]
+/// (axis, min, max) holds.
+priv fn read_lookups(d: [u8], t: u64, mut lookups: Vec<u64>, mut mask: Vec<u32>, mut conds: Vec<f64>, mut cstart: Vec<u64>) {
+    let list = t + u16_at(d, t + 8).to_u64()
+    let count = u16_at(d, list).to_u64()
+    for i in 0..count { lookups.push(list + u16_at(d, list + 2 + 2 * i).to_u64()) }
+    mask.clear()
+    for _ in 0..SCRIPTS * count { mask.push(0) }
+    fill_masks(d, t, count, 0, 0, mut mask)
+    if u32_at(d, t) != 0x10001 { return }
+    let fv_off = u32_at(d, t + 10).to_u64()
+    if fv_off == 0 { return }
+    let fv = t + fv_off
+    let nrec = std.num.min(u32_at(d, fv + 4).to_u64(), 64)
+    for r in 0..nrec {
+        let cs = fv + u32_at(d, fv + 8 + 8 * r).to_u64()
+        let sub = fv + u32_at(d, fv + 12 + 8 * r).to_u64()
+        cstart.push(conds.len())
+        let nc = u16_at(d, cs).to_u64()
+        for c in 0..nc {
+            let co = cs + u32_at(d, cs + 2 + 4 * c).to_u64()
+            if u16_at(d, co) == 1 {
+                conds.push(u16_at(d, co + 2).to_f64())
+                conds.push(f2dot14_at(d, co + 4))
+                conds.push(f2dot14_at(d, co + 6))
+            } else {
+                // A condition we cannot evaluate: the variant never applies.
+                conds.push(-1.0)
+                conds.push(1.0)
+                conds.push(-1.0)
+            }
+        }
+        let base = mask.len()
+        for _ in 0..SCRIPTS * count { mask.push(0) }
+        fill_masks(d, t, count, sub, base, mut mask)
+    }
+    cstart.push(conds.len())
+}
+
+/// Fills one block of masks; `subst` is a FeatureTableSubstitution offset or 0.
+priv fn fill_masks(d: [u8], t: u64, count: u64, subst: u64, base: u64, mut mask: Vec<u32>) {
+    let scripts = t + u16_at(d, t + 4).to_u64()
+    let features = t + u16_at(d, t + 6).to_u64()
+    let nscripts = u16_at(d, scripts).to_u64()
+    for s in 0..SCRIPTS {
+        // Find the script, falling back to DFLT, then latn.
+        let found: u64 = 0
+        for pass in 0..3u64 {
+            let want = if pass == 0 { script_tag(s) } else if pass == 1 { tag("DFLT") } else { tag("latn") }
+            for i in 0..nscripts {
+                if u32_at(d, scripts + 2 + 6 * i) == want {
+                    found = scripts + u16_at(d, scripts + 6 + 6 * i).to_u64()
+                    break
+                }
+            }
+            if found != 0 { break }
+        }
+        if found == 0 { continue }
+        let def = u16_at(d, found).to_u64()
+        if def == 0 { continue }
+        let lang = found + def
+        let req = u16_at(d, lang + 2).to_u64()
+        let nf = u16_at(d, lang + 4).to_u64()
+        for k in 0..nf + 1 {
+            let fi = if k == nf { req } else { u16_at(d, lang + 6 + 2 * k).to_u64() }
+            if fi == 0xFFFF || fi >= u16_at(d, features).to_u64() { continue }
+            let rec = features + 2 + 6 * fi
+            let bit = if k == nf { F_REQUIRED } else { feature_bit(u32_at(d, rec)) }
+            if bit == 0 { continue }
+            let ft = features + u16_at(d, rec + 4).to_u64()
+            if subst != 0 {
+                let ns = u16_at(d, subst + 4).to_u64()
+                for j in 0..ns {
+                    if u16_at(d, subst + 6 + 6 * j).to_u64() == fi {
+                        ft = subst + u32_at(d, subst + 8 + 6 * j).to_u64()
+                        break
+                    }
+                }
+            }
+            let nl = u16_at(d, ft + 2).to_u64()
+            for j in 0..nl {
+                let li = u16_at(d, ft + 4 + 2 * j).to_u64()
+                if li < count { mask[base + s * count + li] = mask[base + s * count + li] | bit }
+            }
+        }
+    }
+}
+
+/// Which feature variant applies at normalized wght `n`: 0 for the default, v + 1 for record v.
+priv fn feature_variant(conds: Vec<f64>, cstart: Vec<u64>, wght_axis: u64, n: f64) -> u64 {
+    if cstart.len() < 2 { return 0 }
+    for v in 0..cstart.len() - 1 {
+        let ok = true
+        let c = cstart[v]
+        while c < cstart[v + 1] {
+            let axis = conds[c].to_u64()
+            let x = if conds[c] >= 0.0 && axis == wght_axis { n } else { 0.0 }
+            if conds[c] < 0.0 || x < conds[c + 1] || x > conds[c + 2] {
+                ok = false
+                break
+            }
+            c += 3
+        }
+        if ok { return v + 1 }
+    }
+    0
+}
+
+priv fn read_kern(d: [u8], k: u64, mut l: Layout) {
+    let version = u16_at(d, k)
+    if version != 0 { return }
+    let n = u16_at(d, k + 2).to_u64()
+    let at = k + 4
+    let pairs: Vec<(u32, i16)> = []
+    for _ in 0..n {
+        let len = u16_at(d, at + 2).to_u64()
+        let cov = u16_at(d, at + 4)
+        // Horizontal, not minimum, not cross stream, format 0.
+        if (cov & 0xFF07) == 1 {
+            let np = u16_at(d, at + 6).to_u64()
+            for i in 0..np {
+                let r = at + 14 + 6 * i
+                pairs.push(((u16_at(d, r) << 16) | u16_at(d, r + 2), i16_at(d, r + 4).to_i16()))
+            }
+        }
+        if len == 0 { break }
+        at += len
+    }
+    pairs.sort_by { a, b => a.0.cmp(b.0) }
+    for p in pairs {
+        l.kern_pairs.push(p.0)
+        l.kern_values.push(p.1)
+    }
+}
+
+// Coverage and class lookups.
+
+/// Coverage index of `g`, or NOT_COVERED.
+priv const NOT_COVERED: u64 = 0xFFFFFFFF
+
+priv fn coverage(d: [u8], c: u64, g: u32) -> u64 {
+    let format = u16_at(d, c)
+    let n = u16_at(d, c + 2).to_u64()
+    let lo: u64 = 0
+    let hi = n
+    if format == 1 {
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let v = u16_at(d, c + 4 + 2 * mid)
+            if g < v { hi = mid } else if g > v { lo = mid + 1 } else { return mid }
+        }
+    } else if format == 2 {
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let r = c + 4 + 6 * mid
+            if g < u16_at(d, r) {
+                hi = mid
+            } else if g > u16_at(d, r + 2) {
+                lo = mid + 1
+            } else {
+                return u16_at(d, r + 4).to_u64() + (g - u16_at(d, r)).to_u64()
+            }
+        }
+    }
+    NOT_COVERED
+}
+
+priv fn class_of(d: [u8], c: u64, g: u32) -> u32 {
+    let format = u16_at(d, c)
+    if format == 1 {
+        let start = u16_at(d, c + 2)
+        let n = u16_at(d, c + 4)
+        if g >= start && g - start < n { return u16_at(d, c + 6 + 2 * (g - start).to_u64()) }
+    } else if format == 2 {
+        let lo: u64 = 0
+        let hi = u16_at(d, c + 2).to_u64()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let r = c + 4 + 6 * mid
+            if g < u16_at(d, r) {
+                hi = mid
+            } else if g > u16_at(d, r + 2) {
+                lo = mid + 1
+            } else {
+                return u16_at(d, r + 4)
+            }
+        }
+    }
+    0
+}
+
+// Item variation store (GDEF): delta in font units at normalized wght `n`.
+
+/// Sets the bits of the glyphs a coverage table lists.
+priv fn mark_coverage(d: [u8], c: u64, mut bits: Vec<u64>, row: u64, words: u64) {
+    let format = u16_at(d, c)
+    let n = u16_at(d, c + 2).to_u64()
+    let limit = words * 64
+    if format == 1 {
+        for i in 0..n {
+            let g = u16_at(d, c + 4 + 2 * i).to_u64()
+            if g < limit { bits[row + g / 64] = bits[row + g / 64] | (1u64 << (g % 64)) }
+        }
+    } else if format == 2 {
+        for i in 0..n {
+            let a = u16_at(d, c + 4 + 6 * i).to_u64()
+            let b = u16_at(d, c + 6 + 6 * i).to_u64()
+            if a > b { continue }
+            for g in a..=b {
+                if g < limit { bits[row + g / 64] = bits[row + g / 64] | (1u64 << (g % 64)) }
+            }
+        }
+    } else {
+        for w in 0..words { bits[row + w] = std.u64.MAX }
+    }
+}
+
+/// For each lookup, the glyphs its subtables can start at.
+priv fn first_glyphs(d: [u8], pos: bool, lookups: Vec<u64>, words: u64, mut bits: Vec<u64>) {
+    bits.clear()
+    for _ in 0..lookups.len() * words { bits.push(0) }
+    for li in 0..lookups.len() {
+        let l = lookups[li]
+        let kind = u16_at(d, l)
+        let nsub = u16_at(d, l + 4).to_u64()
+        let row = li * words
+        for k in 0..nsub {
+            let (t, st) = real_subtable(d, pos, kind, l + u16_at(d, l + 6 + 2 * k).to_u64())
+            let format = u16_at(d, st)
+            let context = if pos { t == 7 || t == 8 } else { t == 5 || t == 6 }
+            let chain = if pos { t == 8 } else { t == 6 }
+            let cov = if context && format == 3 {
+                if chain {
+                    let nb = u16_at(d, st + 2).to_u64()
+                    let ni = st + 4 + 2 * nb
+                    if u16_at(d, ni) == 0 { 0 } else { st + u16_at(d, ni + 2).to_u64() }
+                } else {
+                    if u16_at(d, st + 2) == 0 { 0 } else { st + u16_at(d, st + 6).to_u64() }
+                }
+            } else {
+                st + u16_at(d, st + 2).to_u64()
+            }
+            if cov == 0 { continue }
+            mark_coverage(d, cov, mut bits, row, words)
+        }
+    }
+}
+
+priv fn decode_ivs(d: [u8], axis_count: u64, mut l: Layout) {
+    let s = l.ivs
+    let regions = s + u32_at(d, s + 2).to_u64()
+    let axes = u16_at(d, regions).to_u64()
+    let rc = u16_at(d, regions + 2).to_u64()
+    if axes != axis_count { return }
+    for r in 0..rc {
+        for a in 0..axes {
+            let rec = regions + 4 + 6 * axes * r + 6 * a
+            l.ivs_regions.push(f2dot14_at(d, rec))
+            l.ivs_regions.push(f2dot14_at(d, rec + 2))
+            l.ivs_regions.push(f2dot14_at(d, rec + 4))
+        }
+    }
+    let nsets = u16_at(d, s + 6).to_u64()
+    for o in 0..nsets {
+        let data = s + u32_at(d, s + 8 + 4 * o).to_u64()
+        let items = u16_at(d, data).to_u64()
+        let word = u16_at(d, data + 2)
+        let long = (word & 0x8000) != 0
+        let words = (word & 0x7FFF).to_u64()
+        let nreg = u16_at(d, data + 4).to_u64()
+        l.ivs_base.push(l.ivs_vals.len())
+        l.ivs_nreg.push(nreg)
+        l.ivs_items.push(items)
+        l.ivs_rstart.push(l.ivs_regs.len())
+        for r in 0..nreg {
+            let ri = u16_at(d, data + 6 + 2 * r).to_u64()
+            l.ivs_regs.push(if ri < rc { ri } else { NOT_COVERED })
+        }
+        let p = data + 6 + 2 * nreg
+        for _ in 0..items {
+            for r in 0..nreg {
+                let v: f64 = if r < words {
+                    if long {
+                        let x = i32_at(d, p).to_f64()
+                        p += 4
+                        x
+                    } else {
+                        let x = i16_at(d, p).to_f64()
+                        p += 2
+                        x
+                    }
+                } else if long {
+                    let x = i16_at(d, p).to_f64()
+                    p += 2
+                    x
+                } else {
+                    let x = u8_at(d, p).to_u8().to_i8().to_f64()
+                    p += 1
+                    x
+                }
+                l.ivs_vals.push(v)
+            }
+        }
+    }
+}
+
+/// Scalars of the item variation store regions at normalized wght `n`.
+priv fn ivs_scalars(f: Face, n: f64, mut out: Vec<f64>) {
+    out.clear()
+    let k = 3 * f.axis_count
+    if k == 0 { return }
+    let rc = f.ot.ivs_regions.len() / k
+    for r in 0..rc {
+        let sc: f64 = 1.0
+        for a in 0..f.axis_count {
+            let start = f.ot.ivs_regions[r * k + 3 * a]
+            let peak = f.ot.ivs_regions[r * k + 3 * a + 1]
+            let end = f.ot.ivs_regions[r * k + 3 * a + 2]
+            let v = if a == f.wght_axis { n } else { 0.0 }
+            if peak == 0.0 || v == peak { continue }
+            if start > peak || peak > end { continue }
+            if start < 0.0 && end > 0.0 { continue }
+            if v <= start || v >= end {
+                sc = 0.0
+                break
+            }
+            if v < peak { sc = sc * (v - start) / (peak - start) } else { sc = sc * (end - v) / (end - peak) }
+        }
+        out.push(sc)
+    }
+}
+
+/// Delta in font units of item (outer, inner), with region scalars from `ivs_scalars`.
+priv fn ivs_value(f: Face, outer: u32, inner: u32, sc: Vec<f64>) -> f64 {
+    let o = outer.to_u64()
+    if o >= f.ot.ivs_base.len() { return 0.0 }
+    let i = inner.to_u64()
+    if i >= f.ot.ivs_items[o] { return 0.0 }
+    let nreg = f.ot.ivs_nreg[o]
+    let row = f.ot.ivs_base[o] + i * nreg
+    let rs = f.ot.ivs_rstart[o]
+    let sum: f64 = 0.0
+    for r in 0..nreg {
+        let v = f.ot.ivs_vals[row + r]
+        if v == 0.0 { continue }
+        let ri = f.ot.ivs_regs[rs + r]
+        if ri >= sc.len() { continue }
+        sum = sum + sc[ri] * v
+    }
+    sum
+}
+
+/// Per glyph coverage index and classes of every pair positioning subtable.
+priv fn compile_pairs(d: [u8], glyphs: u64, mut l: Layout) {
+    let offs: Vec<u64> = []
+    for li in 0..l.pos_lookups.len() {
+        let lk = l.pos_lookups[li]
+        let kind = u16_at(d, lk)
+        let nsub = u16_at(d, lk + 4).to_u64()
+        for k in 0..nsub {
+            let (t, st) = real_subtable(d, true, kind, lk + u16_at(d, lk + 6 + 2 * k).to_u64())
+            if t == 2 && !offs.contains(st) { offs.push(st) }
+        }
+    }
+    offs.sort()
+    // Keep memory bounded on huge fonts: binary search is the fallback.
+    if offs.len() * glyphs > 4000000 { return }
+    for st in offs {
+        let cov = st + u16_at(d, st + 2).to_u64()
+        let format = u16_at(d, st)
+        let c1 = if format == 2 { st + u16_at(d, st + 8).to_u64() } else { 0 }
+        let c2 = if format == 2 { st + u16_at(d, st + 10).to_u64() } else { 0 }
+        for g in 0..glyphs {
+            let ci = coverage(d, cov, g.to_u32())
+            l.pair_cov.push(if ci == NOT_COVERED || ci > 0xFFFE { 0xFFFFu16 } else { ci.to_u16() })
+            l.pair_c1.push(if c1 != 0 { class_of(d, c1, g.to_u32()).to_u16() } else { 0 })
+            l.pair_c2.push(if c2 != 0 { class_of(d, c2, g.to_u32()).to_u16() } else { 0 })
+        }
+        l.pair_off.push(st)
+    }
+}
+
+/// Index of a compiled pair subtable, or NOT_COVERED.
+priv fn pair_index(l: Layout, st: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = l.pair_off.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let v = l.pair_off[mid]
+        if st < v { hi = mid } else if st > v { lo = mid + 1 } else { return mid }
+    }
+    NOT_COVERED
+}
+
+priv fn lookup_set(d: [u8], mark_sets: u64, l: u64, flags: u32) -> u64 {
+    if (flags & 0x10) == 0 || mark_sets == 0 { return 0 }
+    let nsub = u16_at(d, l + 4).to_u64()
+    let idx = u16_at(d, l + 6 + 2 * nsub).to_u64()
+    if idx >= u16_at(d, mark_sets + 2).to_u64() { return 0 }
+    mark_sets + u32_at(d, mark_sets + 4 + 4 * idx).to_u64()
+}
+
+priv fn unpack_lookups(d: [u8], pos: bool, mut l: Layout) {
+    let n = if pos { l.pos_lookups.len() } else { l.sub_lookups.len() }
+    for li in 0..n {
+        let lk = if pos { l.pos_lookups[li] } else { l.sub_lookups[li] }
+        let kind = u16_at(d, lk)
+        let flags = u16_at(d, lk + 2)
+        let set = lookup_set(d, l.mark_sets, lk, flags)
+        let nsub = u16_at(d, lk + 4).to_u64()
+        if pos {
+            l.pos_flags.push(flags)
+            l.pos_set.push(set)
+            l.pos_start.push(l.pos_kind.len())
+        } else {
+            l.sub_flags.push(flags)
+            l.sub_set.push(set)
+            l.sub_start.push(l.sub_kind.len())
+        }
+        for k in 0..nsub {
+            let (t, st) = real_subtable(d, pos, kind, lk + u16_at(d, lk + 6 + 2 * k).to_u64())
+            if pos {
+                l.pos_kind.push(t)
+                l.pos_off.push(st)
+                l.pos_pair.push(if t == 2 { pair_index(l, st) } else { NOT_COVERED })
+            } else {
+                l.sub_kind.push(t)
+                l.sub_off.push(st)
+            }
+        }
+    }
+    if pos { l.pos_start.push(l.pos_kind.len()) } else { l.sub_start.push(l.sub_kind.len()) }
+}
+
+priv fn active_lookups(mask: Vec<u32>, count: u64, mut start: Vec<u64>, mut act: Vec<u64>) {
+    for sc in 0..SCRIPTS {
+        start.push(act.len())
+        for li in 0..count {
+            let any: u32 = 0
+            let at = sc * count + li
+            while at < mask.len() {
+                any = any | mask[at]
+                at += SCRIPTS * count
+            }
+            if any != 0 { act.push(li) }
+        }
+    }
+    start.push(act.len())
+}
+
+priv fn same_rows(mask: Vec<u32>, count: u64, a: u64, b: u64) -> bool {
+    if count == 0 { return true }
+    let block = SCRIPTS * count
+    let v: u64 = 0
+    while v * block < mask.len() {
+        for li in 0..count {
+            if mask[v * block + a * count + li] != mask[v * block + b * count + li] { return false }
+        }
+        v += 1
+    }
+    true
+}

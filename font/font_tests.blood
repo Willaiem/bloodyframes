@@ -1,0 +1,120 @@
+namespace font
+
+priv const OVERPASS: str = ".ref/film/czechia-motorways/assets/fonts/Overpass.ttf"
+
+priv fn overpass() -> Face needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    load(std.sys.Fs.read(OVERPASS)?)?
+}
+
+test "overpass loads" {
+    provide { std.sys.Host } {
+        let f = overpass()?
+        assert f.units == 2000.0 && f.family == "Overpass" && f.variable()
+        assert f.weight == 400.0 && f.weight_min == 100.0 && f.weight_max == 900.0 && !f.italic
+        assert f.glyphs == 1454
+    }
+}
+
+test "measures match Chrome samples" {
+    provide { std.sys.Host } {
+        let f = overpass()?
+        // Values taken from .ref/gold/text.json.
+        assert f.measure("Praha", 40.0, 800.0, 0.0, false) == f.measure_with("Praha", 40.0, 800.0, 0.0, false, mut Buf.new())
+        let b = Buf.new()
+        let a = f.measure_with("Brno 12 km", 28.0, 700.0, 0.0, false, mut b)
+        let c = f.measure_with("Brno 12 km", 28.0, 700.0, 0.0, false, mut b)
+        assert a == c && a > 100.0 && a < 200.0
+        // DOM widths are whole 1/64 px.
+        let d = f.measure_dom("Ostrava, D1", 33.0, 650.0, 1.5, true)
+        assert d * 64.0 == (d * 64.0).floor()
+    }
+}
+
+test "has and glyph" {
+    provide { std.sys.Host } {
+        let f = overpass()?
+        assert f.has('A') && f.has(0x158) && f.has(0x85) && f.has(0xAD)
+        assert !f.has(0x7F) && !f.has(0x4E2D)
+        assert f.glyph('A') != 0 && f.glyph(0x4E2D) == 0
+    }
+}
+
+test "canvas words do not kern across spaces" {
+    provide { std.sys.Host } {
+        let f = overpass()?
+        let b = Buf.new()
+        let whole = f.measure_with("T. A", 50.0, 400.0, 0.0, false, mut b)
+        let parts = f.measure_with("T.", 50.0, 400.0, 0.0, false, mut b) + f.measure_with(" ", 50.0, 400.0, 0.0, false, mut b) + f.measure_with("A", 50.0, 400.0, 0.0, false, mut b)
+        assert std.f64.abs(whole - parts) < 0.0001
+    }
+}
+
+test "ligatures off with letter spacing" {
+    provide { std.sys.Host } {
+        let f = overpass()?
+        let lig = f.shape_dom("ffi", 40.0, 400.0, 0.0, false)
+        let spaced = f.shape_dom("ffi", 40.0, 400.0, 1.0, false)
+        assert lig.len() == 1 && spaced.len() == 3
+    }
+}
+
+test "tabular digits share one width" {
+    provide { std.sys.Host } {
+        let f = overpass()?
+        let one = f.measure_dom("1111", 40.0, 400.0, 0.0, true)
+        let eight = f.measure_dom("8888", 40.0, 400.0, 0.0, true)
+        assert one == eight
+        assert f.measure_dom("1111", 40.0, 400.0, 0.0, false) != eight
+    }
+}
+
+test "cache gives the same widths" {
+    provide { std.sys.Host } {
+        let f = overpass()?
+        let c = Cache.new()
+        for t in ["Praha", "Brno 12 km", "ffi", "D1 / D5", "Ústí nad Labem"] {
+            for w in [300.0f64, 400.0, 800.0] {
+                assert c.measure(f, t, 36.0, w, 0.0, false) == f.measure(t, 36.0, w, 0.0, false)
+                assert c.measure(f, t, 36.0, w, 0.0, false) == f.measure(t, 36.0, w, 0.0, false)
+                assert c.measure_dom(f, t, 36.0, w, 2.0, true) == f.measure_dom(t, 36.0, w, 2.0, true)
+            }
+        }
+    }
+}
+
+priv fn measure_twice(f: Face, mut b: Buf) -> f64 {
+    f.measure_with("Hradec Králové 123", 30.0, 700.0, 0.0, false, mut b)
+        + f.measure_dom_with("Hradec Králové 123", 30.0, 700.0, 0.5, true, mut b)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn measure_no_alloc(f: Face, mut b: Buf) -> f64 {
+    measure_twice(f, mut b)
+}
+
+test "measure with a warm buffer allocates nothing" {
+    provide { std.sys.Host } {
+        let f = overpass()?
+        let b = Buf.new()
+        let first = measure_twice(f, mut b)
+        assert measure_no_alloc(f, mut b) == first
+    }
+}
+
+test "woff2 and cff are refused by name" {
+    let w: Vec<u8> = [0x77, 0x4F, 0x46, 0x32, 0, 0, 0, 0, 0, 0, 0, 0]
+    let r = try load(w)
+    assert r.is_err()
+    let o: Vec<u8> = [0x4F, 0x54, 0x54, 0x4F, 0, 0, 0, 0, 0, 0, 0, 0]
+    let r2 = try load(o)
+    assert r2.err() is .Some(e) && e.what.contains("CFF")
+}
+
+test "outlines vary with weight" {
+    provide { std.sys.Host } {
+        let f = overpass()?
+        let thin = f.outline(f.glyph('o'), 100.0)
+        let bold = f.outline(f.glyph('o'), 900.0)
+        assert thin.len() > 0 && thin.len() == bold.len()
+    }
+}

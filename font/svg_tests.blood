@@ -1,0 +1,66 @@
+namespace font
+
+// Prints an SVG of some text, to look at the shapes:
+// blood test font/svg_tests.blood, then open .ref/font/text.svg (or .ref/font/svg.py makes a PNG).
+
+priv fn svg_path(f: Face, text: str, size: f64, weight: f64, x0: f64, baseline: f64, mut out: std.bytes.Bytes) {
+    let k = size / f.units
+    out.push_str("<path fill=\"black\" fill-rule=\"nonzero\" d=\"")
+    for g in f.shape(text, size, weight, 0.0, false) {
+        let o = f.outline(g.id, weight)
+        let ox = x0 + g.x
+        let oy = baseline + g.y
+        let i: u64 = 0
+        while i < o.len() {
+            let v = o[i]
+            if v == 0.0 || v == 1.0 {
+                out.push_str(if v == 0.0 { "M" } else { "L" })
+                out.push_str("${ox + o[i + 1].to_f64() * k} ${oy - o[i + 2].to_f64() * k} ")
+                i += 3
+            } else if v == 2.0 {
+                out.push_str("C${ox + o[i + 1].to_f64() * k} ${oy - o[i + 2].to_f64() * k} ${ox + o[i + 3].to_f64() * k} ${oy - o[i + 4].to_f64() * k} ${ox + o[i + 5].to_f64() * k} ${oy - o[i + 6].to_f64() * k} ")
+                i += 7
+            } else {
+                out.push_str("Z ")
+                i += 1
+            }
+        }
+    }
+    out.push_str("\"/>\n")
+}
+
+test "svg of a text" {
+    provide { std.sys.Host } {
+        let f = load(std.sys.Fs.read(GOLD_FONT)?)?
+        let out = std.bytes.Bytes.new()
+        out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1400\" height=\"620\">\n<rect width=\"1400\" height=\"620\" fill=\"white\"/>\n")
+        let y: f64 = 70.0
+        for w in [100.0f64, 400.0, 700.0, 900.0] {
+            svg_path(f, "Vracíme čas do roku 1939. ŘSD fi ffl Wąż", 56.0, w, 20.0, y, mut out)
+            y = y + 80.0
+        }
+        svg_path(f, "Hamburgefonstiv ÅÉÎÕÜ ăçđęł 0123456789 &@%", 48.0, 650.0, 20.0, y, mut out)
+        svg_path(f, "Czechia's motorway network", 64.0, 800.0, 20.0, y + 90.0, mut out)
+        out.push_str("</svg>\n")
+        std.sys.Fs.write(".ref/font/text.svg", std.bytes.Bytes.into_vec(move out))?
+        assert true
+    }
+}
+
+test "svg of other fonts" {
+    provide { std.sys.Host } {
+        if !(std.sys.Fs.exists(FONT_DIR) ?? false) { return }
+        let out = std.bytes.Bytes.new()
+        out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1400\" height=\"900\">\n<rect width=\"1400\" height=\"900\" fill=\"white\"/>\n")
+        let y: f64 = 60.0
+        for name in ["LilitaOne-Regular.ttf", "SofiaSansSemiCondensed-VariableFont_wght.ttf", "Rubik.ttf", "InstrumentSerif-Italic.ttf", "arial.ttf", "georgia.ttf", "bahnschrift.ttf", "Commissioner.ttf", "Montserrat-Regular.ttf", "JetBrainsMono-Regular.ttf"] {
+            let bytes = std.sys.Fs.read(std.path.join(FONT_DIR, name))?
+            let f = load(bytes)?
+            svg_path(f, "${f.family}: Hamburgefonstiv ŘŠŽ 0123 fi ffl AVATAR", 44.0, f.weight_max, 20.0, y, mut out)
+            y = y + 80.0
+        }
+        out.push_str("</svg>\n")
+        std.sys.Fs.write(".ref/font/fonts.svg", std.bytes.Bytes.into_vec(move out))?
+        assert true
+    }
+}
