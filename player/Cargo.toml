@@ -1,0 +1,17 @@
+[package]
+name = "bloodyframes-player"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+fframes = { path = "../../hyperframes/austria-fframes/vendor/fframes-src/fframes", features = ["compile-time-svgtree", "cli"] }
+fframes_skia_renderer = { path = "../../hyperframes/austria-fframes/vendor/fframes-src/fframes-skia-renderer", features = ["vulkan-video", "cli"] }
+skia-safe = { version = "0.153.3", features = ["svg", "webp", "textlayout"] }
+libloading = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
