@@ -247,11 +247,14 @@ pub fn Pictures.evict(mut p: Pictures, keep_from: u64) {
     for f in gone { let _ = p.index.remove(f) }
 }
 
+/// A picture whose name starts with "@" is not in the project: Recording.open put its whole path there.
+priv fn picture_file(project: str, f: str) -> str { if f.starts_with("@") { f[1..f.len()].clone() } else { "$project/$f" } }
+
 /// Loads the pictures that `commands` draw, reading files under `project`.
 pub fn Pictures.load_for(mut p: Pictures, project: str, commands: [f32], tables: Tables) needs { std.sys.Fs } fails { std.sys.IoError } {
     let files = p.missing(commands, tables)
     for f in files {
-        let bytes = std.sys.Fs.read("$project/$f")?
+        let bytes = std.sys.Fs.read(picture_file(project, f))?
         let r = try decode_pic(bytes)
         if r is .Ok(pic) {
             p.add(f, move pic)
@@ -267,7 +270,7 @@ pub fn Pictures.load_for(mut p: Pictures, project: str, commands: [f32], tables:
 /// Reads and decodes the files on all threads, keeping the ones already loaded.
 pub fn Pictures.load_files(mut p: Pictures, project: str, files: [str]) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let blobs: Vec<Vec<u8>> = []
-    for f in files { blobs.push(std.sys.Fs.read("$project/$f")?) }
+    for f in files { blobs.push(std.sys.Fs.read(picture_file(project, f))?) }
     let pics = std.tasks.par_map_dynamic(blobs, 1) { b => try decode_pic(b) }
     let k = pics.len()
     while k > 0 {

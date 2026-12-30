@@ -80,7 +80,9 @@ pub fn Recording.open(dir: str) -> Recording needs { std.sys.Fs } fails { std.sy
             if at == files.len() { files.push(f.clone()) }
             fonts.push(at)
         }
-        tables.push(Tables { strings: tf.strings, images: tf.images, paths, fonts })
+        let images: Vec<str> = []
+        for f in tf.images { images.push(if f.starts_with("@") { "@$dir/${f[1..f.len()]}" } else { f.clone() }) }
+        tables.push(Tables { strings: tf.strings, images, paths, fonts })
     }
     Recording { dir: dir.clone(), frames: sc.frames, index, tables, fonts: files }
 }

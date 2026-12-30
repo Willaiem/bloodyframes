@@ -414,6 +414,11 @@ priv fn wb_h_picture(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) 
     wb_new_array_f64(mut vm, [w, h, st.to_f64()])
 }
 priv fn wb_h_media_duration(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_node(mut vm, a, 0)
+    if n != NONE {
+        let path = vm.host.local_path(vm.host.doc.attr_view(n, "src"))
+        if vm.host.videos.get_view(path) is .Some(v) { return wb_num(v.length) }
+    }
     vm.host.tables.note("HTMLMediaElement.duration")
     wb_num(-1.0)
 }

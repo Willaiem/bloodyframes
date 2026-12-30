@@ -355,8 +355,14 @@ priv fn Painter.own_box(k: Painter, mut p: Page, n: u32, m: Mat, mut o: Vec<f32>
             pt_stroke(mut o, m, s.outline_color, w, a.x - g, a.y - g, a.w + 2.0 * g, a.h + 2.0 * g, if r > 0.0 { r + g } else { 0.0 })
         }
         let tag = p.doc.nodes[i].tag
-        if tag == "img" { k.picture(mut p, n, m, r, mut o) }
-        if tag == "video" || tag == "svg" || tag == "iframe" { p.tables.note("<${tag}>") }
+        if tag == "img" {
+            let src = p.local_path(p.doc.attr_view(n, "src"))
+            k.picture(mut p, n, src, m, r, mut o)
+        }
+        if tag == "video" {
+            if p.video_now.get_cloned(n) is .Some(src) { k.picture(mut p, n, src, m, r, mut o) }
+        }
+        if tag == "svg" || tag == "iframe" { p.tables.note("<${tag}>") }
         if tag == "canvas" { k.canvas(p, n, m, mut o) }
     }
     pt_clips(p.doc, n)
@@ -372,14 +378,13 @@ priv fn pt_content(d: Doc, i: u64) -> Area {
     pt_snap(Area { x: a.x + l, y: a.y + t, w: a.w - l - b.r - pt_len(s.pr, a.w), h: a.h - t - b.b - pt_len(s.pb, a.w), there: true })
 }
 
-priv fn Painter.picture(k: Painter, mut p: Page, n: u32, m: Mat, r: f64, mut o: Vec<f32>) {
+priv fn Painter.picture(k: Painter, mut p: Page, n: u32, src: str, m: Mat, r: f64, mut o: Vec<f32>) {
     let i = n.to_u64()
     let pw = p.doc.nodes[i].pic_w
     let ph = p.doc.nodes[i].pic_h
     if pw <= 0.0 || ph <= 0.0 { return }
     let a = pt_content(p.doc, i)
     if a.w <= 0.0 || a.h <= 0.0 { return }
-    let src = p.local_path(p.doc.attr_view(n, "src"))
     let id = p.tables.image(src)
     let kx = a.w / pw
     let ky = a.h / ph

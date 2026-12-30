@@ -32,6 +32,9 @@ pub struct Page {
     pub pic_state: Map<u32, u8> = Map.new()
     /// Sizes of picture files already read, by path.
     pub pic_sizes: Map<str, PicSize> = Map.new()
+    /// Video files by path, and the picture that each <video> shows now, by node.
+    pub videos: Map<str, VideoFile> = Map.new()
+    pub video_now: Map<u32, str> = Map.new()
     pub requests: Vec<Request> = []
     pub next_request: u64 = 1
     /// console output, one line each, with the level first: 0 log, 2 warn, 3 error.
@@ -163,7 +166,8 @@ pub fn Page.set_attr(mut p: Page, n: u32, name0: str, value: str) {
     p.doc.set_attr(n, name, value)
     let tag = p.doc.nodes[n.to_u64()].tag.clone()
     if tag == "canvas" && (name == "width" || name == "height") { p.canvas_resized(n) }
-    if (tag == "img" || tag == "video") && (name == "src" || (tag == "video" && name == "poster")) { p.ask_picture(n, value) }
+    if tag == "img" && name == "src" { p.ask_picture(n, value) }
+    if tag == "video" && name == "src" { p.tables.note("a video whose src a script sets") }
 }
 
 pub fn Page.remove_attr(mut p: Page, n: u32, name0: str) {

@@ -17,6 +17,7 @@ pub struct Media {
     pub volume: f64 = 1.0
     pub fade_in: f64 = 0.0, pub fade_out: f64 = 0.0
     pub muted: bool = false
+    pub loops: bool = false
 }
 
 /// The project cannot be opened: no index.html, or no composition in it.
@@ -56,7 +57,7 @@ pub struct World {
 // ---------------------------------------------------------------- opening
 
 /// Opens the project in `folder` and runs it until it is ready to seek.
-pub fn open(folder: str) -> World needs { std.sys.Fs } fails { OpenError } {
+pub fn open(folder: str) -> World needs { std.sys.Fs, std.sys.Process } fails { OpenError } {
     let dir = folder.replace("\\", "/")
     while dir.ends_with("/") { dir = dir[0..dir.len() - 1].clone() }
     let text = std.sys.Fs.read_text("${dir}/index.html") catch { _ => { fail OpenError { what: "cannot read ${dir}/index.html" } } }
@@ -539,7 +540,7 @@ priv fn run_unquote(s: str) -> str {
 }
 
 /// The sizes of <img> pictures and canvases in the page as loaded.
-priv fn run_load_pictures(mut p: Page) needs { std.sys.Fs } {
+priv fn run_load_pictures(mut p: Page) needs { std.sys.Fs, std.sys.Process } {
     for i in 0..p.doc.nodes.len() {
         let n = i.to_u32()
         let node = p.doc.nodes[i]
@@ -553,8 +554,34 @@ priv fn run_load_pictures(mut p: Page) needs { std.sys.Fs } {
             }
         } else if node.tag == "canvas" {
             p.canvas_resized(n)
+        } else if node.tag == "video" {
+            let path = p.local_path(run_video_src(p.doc, n))
+            if path.is_empty() || !p.doc.has_attr(n, "data-start") {
+                p.tables.note("<video> without data-start or a src in the project")
+                continue
+            }
+            if !p.videos.contains(path) {
+                let v = read_video("${p.folder}/${path}")
+                p.doc.reads.insert(path.clone(), read_sum(p.folder, path, ":"))
+                if !v.bad.is_empty() { p.tables.note(v.bad) }
+                p.videos.insert(path.clone(), v)
+            }
+            if p.videos.get_view(path) is .Some(v) {
+                let size = PicSize { w: v.w, h: v.h }
+                p.picture_done(n, .Some(size))
+            }
         }
     }
+}
+/// The file of a <video>: its src, or the one of its first <source>.
+priv fn run_video_src(d: Doc, n: u32) -> str {
+    if d.attr(n, "src") is .Some(s) { return s }
+    let at = d.next_in(n, n)
+    while at != NONE {
+        if d.nodes[at.to_u64()].tag == "source" { return d.attr(at, "src") ?? "" }
+        at = d.next_in(at, n)
+    }
+    ""
 }
 
 /// The size of a picture file, read once.
@@ -787,15 +814,19 @@ priv fn run_clips(mut w: World, durations: Map<str, f64>) {
         else if tag == "img" { dur = 3.0 }
         else if !comp_id.is_empty() { dur = durations.lookup(comp_id) ?? -1.0 }
         if tag == "audio" || tag == "video" {
-            let src = d.attr(n, "src") ?? ""
+            let src = if tag == "video" { run_video_src(d, n) } else { d.attr(n, "src") ?? "" }
             media.push(Media {
                 node: n, id: d.attr(n, "id") ?? "", video: tag == "video", src: w.vm.host.local_path(src), start, duration: dur,
                 media_start: run_num(d.attr_view(n, "data-media-start"), 0.0), rate: run_num(d.attr_view(n, "data-playback-rate"), 1.0),
                 volume: run_num(d.attr_view(n, "data-volume"), 1.0), fade_in: run_num(d.attr_view(n, "data-fade-in"), 0.0),
-                fade_out: run_num(d.attr_view(n, "data-fade-out"), 0.0), muted: d.has_attr(n, "muted"),
+                fade_out: run_num(d.attr_view(n, "data-fade-out"), 0.0), muted: d.has_attr(n, "muted"), loops: d.has_attr(n, "loop"),
             })
-            if tag == "video" { w.vm.host.tables.note("<video> (its frames are not drawn)") }
-            continue
+            if tag == "audio" { continue }
+            // a video is a clip too, by default as long as the rest of its file
+            let k = media.len() - 1
+            if dur < 0.0 && !media[k].loops {
+                if w.vm.host.videos.get_view(media[k].src) is .Some(v) { dur = std.f64.max(0.0, v.length - media[k].media_start) / media[k].rate }
+            }
         }
         // the nearest timed ancestor
         let parent = NONE
@@ -843,6 +874,20 @@ priv fn World.visibility(mut w: World, t: f64) {
             w.vm.host.style_set(n, "visibility", if v.is_empty() { "visible" } else { v }, imp)
             w.vm.host.doc.remove_attr(n, "data-hf-clip-hidden")
         }
+    }
+}
+
+/// Picks the picture that every visible <video> shows at time t.
+priv fn World.show_videos(mut w: World, t: f64) {
+    w.vm.host.video_now.clear()
+    for m in w.media {
+        if !m.video || t < m.start - 1e-9 { continue }
+        if m.duration >= 0.0 && t >= m.start + m.duration - 1e-9 { continue }
+        let name: Option<str> = .None
+        if w.vm.host.videos.get_view(m.src) is .Some(v) {
+            if v.picture(t - m.start, m.media_start, m.rate, m.loops, w.fps) is .Some(k) { name = .Some(video_picture(v.id, k)) }
+        }
+        if name is .Some(x) { w.vm.host.video_now.insert(m.node, x) }
     }
 }
 
@@ -905,6 +950,7 @@ pub fn World.seek(mut w: World, t: f64) needs { std.sys.Fs } {
     w.vm.host.clock = w.base_clock + t * 1000.0
     w.vm.clock_ms = RUN_EPOCH + w.vm.host.clock
     w.visibility(t)
+    w.show_videos(t)
     let r = try w.vm.run("__bfSeek(${run_ms(t)}); __bfLoop.frame(${run_ms(w.vm.host.clock)});", "bloodyframes-seek")
     if r is .Err(e) { w.errors.push(e.message) }
     w.microtasks()

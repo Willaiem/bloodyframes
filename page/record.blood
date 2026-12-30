@@ -84,7 +84,7 @@ priv fn list(mut b: std.bytes.Bytes, name: str, v: Vec<str>) {
 }
 
 /// Records chunks until none is left, with a page of its own.
-priv fn work(k: u64, folder: str, out: str, jobs: Vec<Job>, next: std.sync.Atomic<u64>) -> Part needs { std.sys.Fs } {
+priv fn work(k: u64, folder: str, out: str, jobs: Vec<Job>, next: std.sync.Atomic<u64>) -> Part needs { std.sys.Fs, std.sys.Process } {
     let r = Part { at: [], seek: 0, paint: 0, ok: false, notes: [], errors: [], marks: [], reads: Map.new(), size: 0 }
     let w = page.open(folder) catch { page.OpenError { what } => {
         r.errors.push(what)
@@ -220,7 +220,7 @@ priv fn frames_of(s: page.Scene, fps: f64, n: u64) -> (u64, u64) {
 }
 
 /// Runs jobs on threads whose files start at number `base`.
-priv fn run_jobs(jobs: Vec<Job>, base: u64, threads: u64, folder: str, out: str) -> Vec<Part> needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn run_jobs(jobs: Vec<Job>, base: u64, threads: u64, folder: str, out: str) -> Vec<Part> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let next = std.sync.Atomic.new(0u64)
     let ids: Vec<u64> = []
     for k in 0..threads { ids.push(base + k) }
@@ -351,6 +351,23 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
                 if !said.contains("ERROR ${x}") { said.push("ERROR ${x}") }
             }
         }
+        // the pictures of the videos, next to the commands
+        let kept: Vec<str> = []
+        for m in w.media {
+            if !m.video { continue }
+            if w.vm.host.videos.get_view(m.src) is .Some(v) {
+                if !v.bad.is_empty() || kept.contains(v.id) { continue }
+                kept.push(v.id.clone())
+                if !page.write_pictures(v, "${folder}/${m.src}", out) {
+                    bad = true
+                    said.push("ERROR ffmpeg cannot read all pictures of ${m.src}")
+                }
+            }
+        }
+        // those of files that are gone
+        for e in std.sys.Fs.list("${out}/video") catch { _ => { [] } } {
+            if !kept.contains(e.name) { std.sys.Fs.remove_tree("${out}/video/${e.name}")? }
+        }
         let workers = base + threads
         let b = std.bytes.Bytes.new()
         b.push_str("{\"frames\":${n},\"workers\":${workers},\"first\":${f0},\"fps\":${w.fps},\"width\":${w.width},\"height\":${w.height},\"audio\":[")
@@ -377,6 +394,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
             if m.muted || m.volume <= 0.0 || m.src.is_empty() { continue }
             let late = std.f64.max(0.0, from - m.start)
             if m.duration >= 0.0 && late >= m.duration || m.start >= last { continue }
+            if m.video && !page.has_sound("${folder}/${m.src}") { continue }
             inputs.push("${folder}/${m.src}\n")
             mix.push("[${heard}:a]atrim=start=${m.media_start}")
             if m.duration >= 0.0 { mix.push(":duration=${m.duration * m.rate}") }

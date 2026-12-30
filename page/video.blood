@@ -1,0 +1,154 @@
+namespace page
+
+// <video> clips. ffprobe tells where every picture of a file is in time, the page draws the picture of each moment,
+// and record.exe writes the pictures of the files that were used into the recording, as JPEG files, for the player.
+
+pub struct VideoFile {
+    /// size on the page: turned upright, with square pixels
+    pub w: f64 = 0.0, pub h: f64 = 0.0
+    /// seconds from 0 to the end of the last picture
+    pub length: f64 = 0.0
+    /// hash of the file's content, the name of its folder of pictures
+    pub id: str = ""
+    /// start of every picture in seconds
+    pub at: Vec<f64> = []
+    /// ffmpeg filters that make the pictures
+    pub filter: str = ""
+    /// why it cannot be drawn, "" when it can
+    pub bad: str = ""
+}
+
+/// The name of picture `k` of a video in the table of pictures. "@" stands for the folder of the recording.
+pub fn video_picture(id: str, k: u64) -> str {
+    let n = "${k + 1}"
+    while n.len() < 6 { n = "0${n}" }
+    "@video/${id}/${n}.jpg"
+}
+
+pub fn read_video(file: str) -> VideoFile needs { std.sys.Fs, std.sys.Process } {
+    let v = VideoFile {}
+    let bytes = std.sys.Fs.read(file) catch { _ => {
+        v.bad = "a video file that is missing: ${file}"
+        return v
+    } }
+    let h = std.hash.Xxh64.new(0)
+    h.update(bytes)
+    v.id = "${h.finish()}"
+    let c = std.sys.command("ffprobe")
+    for a in ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name,width,height,sample_aspect_ratio,pix_fmt,color_space,color_transfer:stream_side_data=rotation:stream_tags=alpha_mode:packet=pts_time,duration_time,flags", "-of", "default=nokey=0:noprint_wrappers=1", file.clone()] { std.sys.arg(mut c, a) }
+    let r = std.sys.Process.run(c) catch { _ => {
+        v.bad = "ffprobe cannot read the video ${file}"
+        return v
+    } }
+    let text = std.text.from_utf8_slice(r.stdout) catch { _ => { "" } }
+    video_probe(mut v, text)
+    if v.bad.is_empty() && (v.at.is_empty() || v.w <= 0.0) { v.bad = "a video without pictures: ${file}" }
+    v
+}
+
+/// Reads what ffprobe printed, "name=value" lines.
+pub fn video_probe(mut v: VideoFile, text: str) {
+    let codec = ""
+    let space = ""
+    let sar: f64 = 1.0
+    let turned = false
+    let last: f64 = 0.0
+    for line0 in text.lines() {
+        let line = line0.trim()
+        let eq = line.find("=") catch { _ => { continue } }
+        let name = line[0..eq].clone()
+        let val = line[eq + 1..line.len()].clone()
+        let num = std.num.parse_f64(val) ?? -1e30
+        if name == "pts_time" {
+            // without a time it cannot be placed; the flags line then has nothing to take back
+            v.at.push(num)
+            last = 0.0
+        } else if name == "duration_time" {
+            if num > 0.0 { last = num }
+        } else if name == "flags" {
+            // D: decoded but not shown, before the start that the file asks for
+            if v.at.len() > 0 {
+                let t = v.at[v.at.len() - 1]
+                if val.contains("D") || t < -1e29 { let _ = v.at.pop() catch { _ => { 0.0 } } } else { v.length = std.f64.max(v.length, t + last) }
+            }
+        } else if name == "codec_name" { codec = val }
+        else if name == "width" { v.w = num }
+        else if name == "height" { v.h = num }
+        else if name == "rotation" { turned = std.f64.round(std.f64.abs(num)) % 180.0 == 90.0 }
+        else if name == "color_space" { space = val }
+        else if name == "color_transfer" {
+            if val == "smpte2084" || val == "arib-std-b67" { v.bad = "HDR video" }
+        } else if name == "pix_fmt" {
+            if val.starts_with("yuva") || val.contains("rgba") || val.contains("bgra") || val.starts_with("gbrap") || val.starts_with("argb") || val == "pal8" { v.bad = "video with transparency" }
+        } else if name == "TAG:alpha_mode" {
+            if val == "1" { v.bad = "video with transparency" }
+        } else if name == "sample_aspect_ratio" {
+            if (try val.find(":")) is .Ok(k) {
+                let a = std.num.parse_f64(val[0..k].clone()) ?? 0.0
+                let b = std.num.parse_f64(val[k + 1..val.len()].clone()) ?? 0.0
+                if a > 0.0 && b > 0.0 { sar = a / b }
+            }
+        }
+    }
+    v.at.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let f = ""
+    // Chrome's guess for a file that does not name its colours
+    if space.is_empty() || space == "unknown" {
+        let old = codec == "mpeg4" || codec == "mpeg2video" || codec == "mpeg1video" || codec == "theora" || codec == "vp8"
+        f.push("setparams=colorspace=${if v.h >= 720.0 && !old { "bt709" } else { "smpte170m" }},")
+    }
+    if sar != 1.0 {
+        f.push("scale=trunc(iw*sar/2)*2:ih,setsar=1,")
+        // ffmpeg turns the picture first, and the shape of its pixels with it
+        if turned { v.h = std.f64.floor(v.h / sar / 2.0) * 2.0 } else { v.w = std.f64.floor(v.w * sar / 2.0) * 2.0 }
+    }
+    if turned {
+        let w = v.w
+        v.w = v.h
+        v.h = w
+    }
+    // JPEG files have the colours of BT.601 in full range
+    f.push("scale=out_color_matrix=bt601:out_range=pc:flags=accurate_rnd+bicubic,format=yuvj420p")
+    v.filter = f
+}
+
+/// The picture shown `local` seconds after the start of a clip, as HyperFrames chooses it: the film's frames count from the
+/// start of the clip, and each shows the last picture that began by then. The last picture stays. None before the first.
+pub fn VideoFile.picture(v: VideoFile, local: f64, from: f64, rate: f64, loops: bool, fps: f64) -> Option<u64> {
+    let s = std.f64.max(0.0, local) * rate
+    let round = v.length - from
+    if loops && round > 0.0 && s >= round { s = s % round }
+    let t = from + std.f64.floor((s + 1e-5) * fps) / fps + 1e-5
+    // the first picture that begins later
+    let a: u64 = 0
+    let b = v.at.len()
+    while a < b {
+        let m = (a + b) / 2
+        if v.at[m] <= t { a = m + 1 } else { b = m }
+    }
+    if a == 0 { .None } else { .Some(a - 1) }
+}
+
+/// True when the file has a sound track.
+pub fn has_sound(file: str) -> bool needs { std.sys.Process } {
+    let c = std.sys.command("ffprobe")
+    for a in ["-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", file.clone()] { std.sys.arg(mut c, a) }
+    let r = std.sys.Process.run(c) catch { _ => { return false } }
+    !r.stdout.trim().is_empty()
+}
+
+/// Writes the pictures of a video into `<out>/video/<id>`, unless they are there.
+pub fn write_pictures(v: VideoFile, file: str, out: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let dir = "${out}/video/${v.id}"
+    if (std.sys.Fs.exists(dir) catch { _ => { false } }) { return true }
+    let part = "${dir}.part"
+    std.sys.Fs.remove_tree(part) catch { _ => { return false } }
+    std.sys.Fs.make_dir_all(part) catch { _ => { return false } }
+    let c = std.sys.command("ffmpeg")
+    for a in ["-v", "error", "-i", file.clone(), "-map", "0:v:0", "-fps_mode", "passthrough", "-vf", v.filter.clone(), "-qmin", "1", "-q:v", "1", "${part}/%06d.jpg"] { std.sys.arg(mut c, a) }
+    let _ = std.sys.Process.run(c) catch { _ => { return false } }
+    let n = (std.sys.Fs.list(part) catch { _ => { return false } }).len()
+    if n < v.at.len() { return false }
+    std.sys.Fs.rename(part, dir) catch { _ => { return false } }
+    true
+}

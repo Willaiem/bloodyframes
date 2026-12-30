@@ -1,0 +1,36 @@
+namespace page
+
+priv fn probe(head: str, n: u64, step: f64) -> VideoFile {
+    let t = ""
+    for i in 0..n { t.push("pts_time=${i.to_f64() * step}\nduration_time=${step}\nflags=K__\n") }
+    t.push(head)
+    let v = VideoFile {}
+    video_probe(mut v, t)
+    v
+}
+
+test "a film frame shows the last picture that began by then" {
+    let v = probe("codec_name=h264\nwidth=1280\nheight=720\ncolor_space=smpte170m\n", 48, 1.0 / 24.0)
+    assert v.w == 1280.0 && v.h == 720.0 && v.at.len() == 48 && v.bad == ""
+    // 24 pictures a second in a film of 30: the third film frame is at 0.0667 s, the second picture at 0.0417 s
+    assert v.picture(0.0, 0.0, 1.0, false, 30.0) == .Some(0)
+    assert v.picture(1.0 / 30.0, 0.0, 1.0, false, 30.0) == .Some(0)
+    assert v.picture(2.0 / 30.0, 0.0, 1.0, false, 30.0) == .Some(1)
+    assert v.picture(1.0, 0.0, 1.0, false, 30.0) == .Some(24)
+    // from the middle of the file, at half speed
+    assert v.picture(1.0, 0.5, 0.5, false, 30.0) == .Some(24)
+    // past the end the last picture stays, or the video starts again
+    assert v.picture(9.0, 0.0, 1.0, false, 30.0) == .Some(47)
+    assert v.picture(2.5, 0.0, 1.0, true, 30.0) == .Some(12)
+}
+
+test "pictures in any order, dropped ones and the size on the page" {
+    let v = VideoFile {}
+    video_probe(mut v, "pts_time=-0.04\nduration_time=0.04\nflags=KD_\npts_time=0.08\nduration_time=0.04\nflags=___\npts_time=0.04\nduration_time=0.04\nflags=___\ncodec_name=h264\nwidth=720\nheight=576\nsample_aspect_ratio=16:15\nrotation=-90\n")
+    assert v.at.len() == 2 && v.at[0] == 0.04 && v.at[1] == 0.08
+    assert v.picture(0.0, 0.0, 1.0, false, 25.0) == .None
+    assert v.w == 540.0 && v.h == 720.0
+    assert v.filter.starts_with("setparams=colorspace=smpte170m,scale=trunc(iw*sar/2)*2:ih,setsar=1,")
+    assert probe("width=1\nheight=1\npix_fmt=yuva420p\n", 1, 0.04).bad == "video with transparency"
+    assert video_picture("12", 6) == "@video/12/000007.jpg"
+}

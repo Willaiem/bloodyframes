@@ -49,7 +49,8 @@ impl Scene {
             hashed.push(t.paths.iter().map(|v| { let mut q = Hash::new(); q.floats(v); q.end() }).collect::<Vec<_>>());
             tapes.push(Tape { file, strings: number(&mut strings, &mut known[0], t.strings), images: number(&mut images, &mut known[1], t.images), fonts: number(&mut fonts, &mut known[2], t.fonts), paths: t.paths.iter().map(|v| path(v)).collect() });
         }
-        let files: Vec<String> = images.iter().map(|p| format!("{project}/{p}")).collect(); let font_files: Vec<String> = fonts.iter().map(|p| format!("{project}/{p}")).collect();
+        // pictures of videos are in the recording
+        let files: Vec<String> = images.iter().map(|p| if let Some(v) = p.strip_prefix('@') { format!("{dir}/{v}") } else { format!("{project}/{p}") }).collect(); let font_files: Vec<String> = fonts.iter().map(|p| format!("{project}/{p}")).collect();
         // A frame with the same commands as the one before it is drawn and encoded once. engine/repeat.blood puts the repeats back.
         let mut times = scene.index;
         if let Some(file) = repeats {
