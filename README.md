@@ -1,14 +1,14 @@
 # bloodyframes
 
-Renders the road films without recording Chrome. A Blood program computes what is on each frame, and fframes draws and encodes it on the local GPU (`h264_vulkan`).
+Turns a HyperFrames project into a video without Chrome, puppeteer or Node. The page engine is written from scratch in Blood: HTML, CSS, layout, fonts, JavaScript and canvas 2D. fframes draws and encodes the frames on the local GPU (`h264_vulkan`).
 
 ```
-bash render.sh <film folder> <output.mp4> [first s] [last s]
+bash render.sh <project folder> <output.mp4> [first s] [last s]
 bash render.sh path/to/czechia-motorways out/czechia.mp4
 SOUND=mix.m4a bash render.sh path/to/czechia-motorways out/czechia.mp4
 ```
 
-No preview server is needed. A whole film gets the sound from the film's `renders/dzwiek.m4a`, or from `SOUND`. A piece has no sound. The log is next to the output file.
+No preview server is needed. The sound of a whole film comes from `SOUND`, else from the project's `renders/dzwiek.m4a`, else from its `<audio>` elements, mixed by ffmpeg. The log is next to the output file.
 
 ## Setup
 
@@ -18,67 +18,87 @@ cd bloodyframes
 bash setup.sh
 ```
 
-Install these first: Git for Windows (the scripts run in Git Bash), Node.js, Rust, Blood 0.0.26, LLVM with clang, and Google Chrome. The graphics card needs Vulkan video encoding for H.264. It was tested on Windows 11 with an RTX 3080.
+Install these first: Git for Windows (the scripts run in Git Bash), Rust, Blood 0.0.26 and LLVM with clang. The graphics card needs Vulkan video encoding for H.264. It was tested on Windows 11 with an RTX 3080.
 
 `setup.sh` puts everything else in this folder, in fixed versions, and builds the programs:
 
 - fframes 1.5.0 from GitHub, with the small changes in `patches/fframes.patch`
 - FFmpeg 9.0 for Windows, an 86 MB download that is checked against its SHA-256
-- `puppeteer-core`, which controls Chrome
 
-This takes a few minutes and about 3 GB of disk space. Running it again skips what is already there.
+Running it again skips what is already there. If LLVM is in another place, set `LIBCLANG_PATH` to its `bin` folder.
 
-If LLVM or Chrome is in another place, set `LIBCLANG_PATH` to the LLVM `bin` folder or `CHROME` to `chrome.exe`.
+## Which projects work
 
-A film is a folder in the HyperFrames project format, with `index.html`, `compositions/` and `assets/`. No film is included here. The HyperFrames program is not needed for rendering.
+A project is a folder with `index.html`, `compositions/` and `assets/`. The road films in 60 fps with a canvas map and GSAP are the best tested. Only the Czech film was compared with Chrome.
+
+When a page uses something that the engine cannot draw, `render.sh` names it and stops. `ANYWAY=1` renders the film without it. Missing now:
+
+- gradients, `background: url()`, inset shadows, borders other than solid
+- `<video>`, `<svg>` and `<iframe>`
+- fonts of the system: text needs a font file in the project
+- list markers, `width: fit-content`, `text-wrap: pretty`
+- in JavaScript: BigInt, Proxy, modules, `eval`, Intl
+
+The player draws only 1920x1080, and `render.sh` stops at any other size. The frame rate comes from the project.
+
+## Is it the same as Chrome?
+
+Czech film, 979.9 s, 58,794 frames. SSIM of 1 means the same picture. The first four rows compare 40 frames spread over the film with screenshots from Chrome, taken with the text settings of HyperFrames' own renderer.
+
+| | average | lowest |
+|---|---|---|
+| our frames before compression, brightness only | 0.9965 | 0.9956 |
+| our frames before compression, with colour | 0.9940 | |
+| finished film, `Q=12`, 2.6 GB | 0.9903 | 0.9837 |
+| finished film, `Q=16`, 1.8 GB | 0.9876 | 0.9802 |
+| all frames at `Q=16`, against Chrome's drawing commands drawn by fframes | 0.9924 | 0.9711 |
+
+The last row was measured before boxes were rounded to whole pixels as Chrome does. Most of what is left is on the map labels: Chrome tints the edges of canvas text red and blue for LCD screens, this engine does not.
 
 ## Speed
 
-Czech film, 979 s at 60 fps, 1080p, RTX 3080, measured on 30 December 2026. The times are from an idle PC, processor and memory use were measured with a game running.
+The same film at 1080p, RTX 3080 and a 20-thread processor, 30 December 2026. Other programs were using 15% or more of the processor.
 
-| | before | now |
+| | with Chrome recording | now |
 |---|---|---|
-| preparing the frames | 331 s, 6 Chrome windows, 11.4 GB on disk | under 3 s, one Chrome window, only after a change in the film |
-| whole film, first render | 446 s | about 50 s, 66 s with a game running |
-| again after changing one title or one photo | 446 s | 9 s |
-| again after making one scene 2 s longer, which moves the last 10 minutes | 446 s | 12 s |
-| again with nothing changed, or only new sound | 446 s | 6 s |
-| processor | about 39% while recording | about 14% |
-| memory | about 5 GB while recording | about 2.5 GB |
+| running the page | 331 s, 6 Chrome windows, 11.4 GB on disk | 31 to 36 s |
+| whole film, first render | 446 s | 115 to 130 s |
+| again after changing one title | 446 s | 48 s |
+| again with nothing changed | 446 s | 40 s |
 
-The encoder in the graphics card sets the speed now. More contexts do not help, and three players at once were 23% faster for three times the memory.
+An earlier version of this repository rendered the Czech film in about 50 s and a changed title in 9 s, but it needed Chrome and Node, and worked only with a hand-made copy of that film's map code. It is in the git history, commit `a0bd7c5`.
 
 ## How it works
 
-1. `tools/bake.mjs` opens the film in Chrome once, reads the sizes of cards and texts, and writes `out/<film>/film.json` and `tables.json`. It skips this when the film has not changed.
-2. `engine/film.blood` and `engine/draw.blood` are the film's `map-engine.js` in Blood. They give the drawing commands of a frame in about 0.012 ms.
-3. `player/` is an fframes program that loads the engine as a DLL. It renders only pictures that differ from the one before, 20,258 of 58,742 in the Czech film.
-4. The player cuts the film into about 60 parts and names each one by a hash of everything drawn in it (`player/src/parts.rs`). It renders only the parts that are not in `out/cache`. `parts.exe` (`engine/parts.blood`) puts the new ones there.
-5. `repeat.exe` (`engine/repeat.blood`) joins the parts and adds the frames on which nothing moves, 11 bytes each, without encoding again.
-6. ffmpeg adds the sound without encoding the picture again.
+1. `out/record.exe` (`js/`, `font/`, `page/`) opens the project, goes through the film with 8 threads and writes the drawing commands of every frame. `docs/web-engine.md` describes the format.
+2. `player/`, an fframes program, reads the commands. It renders only pictures that differ from the one before, 20,218 of 58,794 in the Czech film.
+3. The player cuts the film into about 60 parts and names each one by a hash of everything drawn in it (`player/src/parts.rs`). It renders only the parts that are not in `out/cache`. `parts.exe` puts the new ones there.
+4. `repeat.exe` joins the parts and adds the frames on which nothing moves, 11 bytes each, without encoding again.
+5. ffmpeg adds the sound without encoding the picture again.
 
-## Rendering again after a change
+Texts, pictures, fonts, the player and the encoder settings are all in the hash, so a changed part is always rendered again. Above `CACHE_GB=6` the script deletes the parts that were not used for the longest time. It is safe to delete `out/cache` by hand. `FRESH=1` encodes everything again.
 
-This needs no option. Texts, photos, the font, the player and the encoder settings are all in the hash, so a changed part is always rendered again. The parts end at places chosen by what is drawn, so a scene that only moved in time is reused, if it moved by a whole number of frames.
+## Our own renderer
 
-- A change that is on screen all the time, such as a colour of the map, still means a whole render.
-- The cache takes about 0.85 GB for a film like the Czech one. Above `CACHE_GB=6` the script deletes the parts that were not used for the longest time. It is safe to delete `out/cache` by hand.
-- `FRESH=1` encodes everything again. The file will not be byte for byte the same, because the encoder makes slightly different choices with several contexts. Against a near-lossless render both versions had the same quality, within 0.01 dB on average.
+`draw/` is a second renderer, also from scratch in Blood. It draws the same commands on the processor, and only ffmpeg's encoder uses the GPU. `render.sh` uses fframes, because it is faster. Whole Czech film from the same recording at quality 16, with other programs using about half of the processor:
 
-## Which films work
+| | fframes | ours, 8 threads | ours, 16 threads |
+|---|---|---|---|
+| time | 81 s | 166 s | 158 s |
+| processor time | 275 s | 1,218 s | 1,546 s |
+| committed memory, with ffmpeg | 2.9 GB | 7.7 GB | 8.6 GB |
+| SSIM against Chrome's commands | 0.9924 | 0.9909 | |
+| SSIM against 40 Chrome screenshots | 0.9868 | 0.9868 | |
 
-Only films whose `map-engine.js` has the same logic as the Czech one. City names, dates, colours and timings may differ. `bake.mjs` compares the engine line by line with `engine/map-engine.template.js`. If the logic differs, it stops and prints the line, so a film is never drawn wrongly without a warning.
+```
+KEEP=1 bash render.sh <project> out/film.mp4        # keeps the recording in out/<project>-<number>/rec
+out/movie.exe <recording> <project> <first frame> <last frame> <output.mp4> [threads] [h264_vulkan|h264_nvenc|null] [quality]
+```
 
-The Slovak film stops at line 13. The Croatian, Greek, Romanian and Serbian engines also differ. To add one:
+## Working on it
 
-1. Port the differing lines to `engine/film.blood` or `engine/draw.blood`, and update the template.
-2. Run `bash build.sh`.
-3. Record the film the old way, with the Chrome recorder of the previous pipeline (`record.mjs`, not included here), and check it with `python tools/compare.py out/<film> <recording> 11`. It must print `different: none`.
-
-For a new film, copy the Czech `map-engine.js` and change only its values.
-
-## Other files
-
-- `env.sh` sets the paths, `setup.sh` gets the dependencies and `build.sh` builds everything. Run `build.sh` after a change in `engine/` or `player/`.
+- `bash build.sh` builds everything. `blood test js`, `blood test page`, `blood test font` and `blood test draw` run the tests. Some of the font and drawing tests read a film from `.ref/film/czechia-motorways`, which is not included.
+- `BF_HASHES=file` makes the player write a hash of every frame and stop. Use it to find out why a part was not reused.
+- `tools/dev/gold.mjs` asks Chrome for boxes, styles and text widths to compare with. It needs Node and `npm ci` in `tools/`.
 - `tools/measure.ps1` writes processor, memory and GPU use to a CSV file.
-- `render.sh` settings: `Q=22` quality, `C=4` contexts, `T=4` threads, `KEEP=1` keeps the temporary files. The renderer runs at below normal priority.
+- `render.sh` settings: `Q=12` quality, `C=4` contexts, `T=4` threads of the player, `P=8` threads of the page engine, `KEEP=1` keeps the working folder. Everything runs at below normal priority.
