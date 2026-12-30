@@ -1,0 +1,2643 @@
+namespace js
+
+// Bytecode generation from the resolved syntax tree.
+
+pub const CT_LOOP: u8 = 0
+pub const CT_SWITCH: u8 = 1
+pub const CT_BLOCK: u8 = 2
+pub const CT_TRY: u8 = 3
+pub const CT_FINALLY: u8 = 4
+pub const CT_ITER: u8 = 5
+
+pub struct Ctl {
+    pub kind: u8
+    pub labels: Vec<u32> = []
+    pub breaks: Vec<u64> = []
+    pub conts: Vec<u64> = []
+    pub env_depth: u32 = 0
+    pub fin: u32 = NONE
+    pub reg: u32 = NONE
+}
+
+pub struct Pending {
+    pub f: u32
+    pub fid: u32
+}
+
+pub struct Comp {
+    pub p: Parser
+    pub g: Program
+    pub r: Resolver
+    pub file: u32 = 0
+    pub queue: Vec<Pending> = []
+    pub num_k: Map<u64, u32> = Map.new()
+    pub atom_k: Map<u32, u32> = Map.new()
+    pub func_scopes: Vec<Vec<u32>> = []
+    // the function being compiled
+    pub f: u32 = 0
+    pub fid: u32 = 0
+    pub code: Vec<u32> = []
+    pub top: u32 = 0
+    pub maxreg: u32 = 0
+    pub scope: u32 = NONE
+    pub env_depth: u32 = 0
+    pub ctls: Vec<Ctl> = []
+    pub chain: Vec<u64> = []
+    pub lines: Vec<u32> = []
+    pub last_pos: u32 = NONE
+    pub strict: bool = false
+    pub pending_labels: Vec<u32> = []
+    pub is_program: bool = false
+    /// Functions being inlined at the moment (no recursion).
+    pub inlining: Vec<u32> = []
+    /// Consts of outer functions copied into registers when the function starts: binding -> register.
+    pub ccache: Map<u32, u32> = Map.new()
+}
+
+// ---------------------------------------------------------------- emission
+
+fn Comp.pc(c: Comp) -> u64 { c.code.len() }
+
+fn Comp.op(mut c: Comp, op: u32, a: u32) {
+    c.code.push(op | (a << 8))
+}
+
+fn Comp.w(mut c: Comp, x: u32) {
+    c.code.push(x)
+}
+
+fn Comp.op2(mut c: Comp, op: u32, a: u32, b: u32) {
+    c.op(op, a)
+    c.w(b)
+}
+
+fn Comp.op3(mut c: Comp, op: u32, a: u32, b: u32, x: u32) {
+    c.op(op, a)
+    c.w(b)
+    c.w(x)
+}
+
+/// Emits a jump with a target to patch; returns the position of the target word.
+fn Comp.jump(mut c: Comp, op: u32, a: u32) -> u64 {
+    c.op(op, a)
+    c.w(0)
+    c.pc() - 1
+}
+
+fn Comp.jump2(mut c: Comp, op: u32, a: u32, b: u32) -> u64 {
+    c.op(op, a)
+    c.w(b)
+    c.w(0)
+    c.pc() - 1
+}
+
+fn Comp.patch(mut c: Comp, at: u64) {
+    c.code[at] = c.pc().to_u32()
+}
+
+fn Comp.patch_to(mut c: Comp, at: u64, target: u64) {
+    c.code[at] = target.to_u32()
+}
+
+fn Comp.patch_all(mut c: Comp, list: [u64]) {
+    let here = c.pc().to_u32()
+    for at in list { c.code[at] = here }
+}
+
+fn Comp.mark(mut c: Comp, pos: u32) {
+    if pos == c.last_pos { return }
+    c.last_pos = pos
+    c.lines.push(c.pc().to_u32())
+    c.lines.push(pos)
+}
+
+fn Comp.alloc(mut c: Comp) -> u32 {
+    let r = c.top
+    c.top += 1
+    if c.top > c.maxreg { c.maxreg = c.top }
+    r
+}
+
+fn Comp.alloc_n(mut c: Comp, n: u32) -> u32 {
+    let r = c.top
+    c.top += n
+    if c.top > c.maxreg { c.maxreg = c.top }
+    r
+}
+
+fn Comp.kconst(mut c: Comp, v: Value) -> u32 {
+    c.g.consts.push(v)
+    (c.g.consts.len() - 1).to_u32()
+}
+
+fn Comp.knum(mut c: Comp, x: f64) -> u32 {
+    let b = x.to_bits()
+    if c.num_k.lookup(b) is .Some(k) { return k }
+    let k = c.kconst(Value.num(x))
+    c.num_k.insert(b, k)
+    k
+}
+
+fn Comp.katom(mut c: Comp, a: u32) -> u32 {
+    if c.atom_k.lookup(a) is .Some(k) { return k }
+    let si = c.p.h.atoms[a.to_u64()].str
+    let k = c.kconst(Value.str_ref(si))
+    c.atom_k.insert(a, k)
+    k
+}
+
+fn Comp.new_ic(mut c: Comp) -> u32 {
+    c.g.ics.push(IC {})
+    (c.g.ics.len() - 1).to_u32()
+}
+
+fn Comp.err(c: Comp, msg: str, pos: u32) -> SyntaxErr {
+    SyntaxErr { msg: msg.clone(), pos }
+}
+
+// ---------------------------------------------------------------- driver
+
+/// Compiles a parsed and resolved program. Returns the runtime index of the top-level function.
+pub fn Comp.compile_program(mut c: Comp, f: u32) -> u32 fails { SyntaxErr } {
+    let nf = c.p.funcs.len()
+    c.func_scopes = []
+    for i in 0..nf { c.func_scopes.push([]) }
+    for s in 0..c.r.scopes.len() {
+        let fi = c.r.scopes[s].func.to_u64()
+        c.func_scopes[fi].push(s.to_u32())
+    }
+    let fid = c.reserve_func(f)
+    c.queue.push(Pending { f, fid })
+    while (try c.queue.pop()).ok() is .Some(pd) {
+        c.compile_func(pd.f, pd.fid)?
+    }
+    fid
+}
+
+fn Comp.reserve_func(mut c: Comp, f: u32) -> u32 {
+    let fl = c.p.funcs[f.to_u64()].flags
+    let nm = c.p.funcs[f.to_u64()].name
+    let pos = c.p.funcs[f.to_u64()].pos
+    let end = c.p.funcs[f.to_u64()].end
+    c.g.funcs.push(Func { name: if nm == NONE { 0 } else { nm }, flags: fl, file: c.file, pos, end })
+    (c.g.funcs.len() - 1).to_u32()
+}
+
+/// Queues an inner function and returns its runtime index.
+fn Comp.inner_func(mut c: Comp, f: u32, name_hint: u32) -> u32 {
+    let fid = c.reserve_func(f)
+    if c.p.funcs[f.to_u64()].name == NONE && name_hint != NONE {
+        c.g.funcs[fid.to_u64()].name = name_hint
+    }
+    c.queue.push(Pending { f, fid })
+    fid
+}
+
+fn Comp.compile_func(mut c: Comp, f: u32, fid: u32) fails { SyntaxErr } {
+    let fnode_flags = c.p.funcs[f.to_u64()].flags
+    c.f = f
+    c.fid = fid
+    c.code = []
+    c.lines = []
+    c.last_pos = NONE
+    c.ctls = []
+    c.chain = []
+    c.env_depth = 0
+    c.strict = (fnode_flags & FN_STRICT) != 0
+    c.is_program = (fnode_flags & FN_PROGRAM) != 0
+    let nparams = c.p.funcs[f.to_u64()].nparams
+    let fscope = c.r.func_scope.lookup(f) ?? NONE
+    c.scope = fscope
+    // registers: this, parameters, the arguments array, then locals
+    c.top = 1 + nparams
+    let uses_args = false
+    let length: u32 = 0
+    let counting = true
+    for i in 0..nparams.to_u64() {
+        let x = c.p.lists[c.p.funcs[f.to_u64()].params.to_u64() + i]
+        let k = c.p.nodes[x.to_u64()].kind
+        if k == N_ASSIGN || k == N_SPREAD { counting = false }
+        if counting { length += 1 }
+        if k == N_SPREAD { uses_args = true }
+    }
+    for b in c.r.scopes[fscope.to_u64()].bindings {
+        if c.r.binds[b.to_u64()].kind == BK_ARGS { uses_args = true }
+    }
+    let argsreg: u32 = NONE
+    if uses_args {
+        argsreg = c.top
+        c.top += 1
+    }
+    // a program keeps its completion value in r1
+    if c.is_program && c.top < 2 { c.top = 2 }
+    c.maxreg = c.top
+    // locations of all bindings in this function
+    let scopes = c.func_scopes[f.to_u64()].clone()
+    for s in scopes {
+        c.assign_locations(s, f)
+    }
+    c.ccache = Map.new()
+    let cached: Vec<u32> = if c.is_program { [] } else { c.outer_consts(f) }
+    let cregs: Vec<u32> = []
+    for _ in cached { cregs.push(c.alloc()) }
+    c.mark(c.p.funcs[f.to_u64()].pos)
+    if !c.is_program {
+        c.enter_function_scope(fscope, argsreg)?
+        // outer consts read here: one load when the function starts
+        for i in 0..cached.len() {
+            let b = cached[i]
+            let d = c.env_hops(c.r.binds[b.to_u64()].scope)
+            c.op3(OP_GETENV, cregs[i], d, c.r.binds[b.to_u64()].slot)
+            c.ccache.insert(b, cregs[i])
+        }
+    } else {
+        c.enter_program()?
+    }
+    let body = c.p.funcs[f.to_u64()].body
+    let nbody = c.p.funcs[f.to_u64()].nbody
+    for i in 0..nbody.to_u64() {
+        let s = c.p.lists[body.to_u64() + i]
+        c.stmt(s)?
+    }
+    if c.is_program {
+        c.op(OP_RET, 1)
+    } else {
+        c.emit_return_undefined()
+    }
+    let start = c.g.code.len()
+    for w in c.code { c.g.code.push(w) }
+    let fi = fid.to_u64()
+    c.g.funcs[fi].code_start = start
+    c.g.funcs[fi].nregs = c.maxreg + 1
+    c.g.funcs[fi].nparams = nparams
+    c.g.funcs[fi].length = length
+    c.g.funcs[fi].argsreg = argsreg
+    c.g.funcs[fi].lines = std.mem.take(mut c.lines)
+    if uses_args { c.g.funcs[fi].flags = c.g.funcs[fi].flags | RF_ARGS }
+}
+
+fn Comp.emit_return_undefined(mut c: Comp) {
+    let fl = c.p.funcs[c.f.to_u64()].flags
+    if (fl & FN_DERIVED) != 0 {
+        // a derived constructor returns this
+        let t = c.alloc()
+        c.load_this(t, true) ?? ()
+        c.op(OP_RET, t)
+        return
+    }
+    c.op(OP_RETUNDEF, 0)
+}
+
+fn Comp.assign_locations(mut c: Comp, s: u32, f: u32) {
+    let sc = c.r.scopes[s.to_u64()].kind
+    if sc == SK_PROGRAM { return }
+    let fscope = c.r.func_scope.lookup(f) ?? NONE
+    let binds = c.r.scopes[s.to_u64()].bindings.clone()
+    for b in binds {
+        let bi = b.to_u64()
+        let kind = c.r.binds[bi].kind
+        if c.r.binds[bi].captured {
+            c.r.binds[bi].loc = LOC_ENV
+            c.r.binds[bi].slot = c.r.scopes[s.to_u64()].nslots
+            c.r.scopes[s.to_u64()].nslots += 1
+            c.r.scopes[s.to_u64()].has_env = true
+            if c.constlike(b) { c.r.binds[bi].shadow = c.alloc() }
+        } else {
+            c.r.binds[bi].loc = LOC_REG
+            let pi = if kind == BK_PARAM && s == fscope { c.simple_param_index(f, c.r.binds[bi].name) } else { NONE }
+            if kind == BK_THIS {
+                c.r.binds[bi].slot = 0
+            } else if pi != NONE {
+                c.r.binds[bi].slot = 1 + pi
+            } else {
+                c.r.binds[bi].slot = c.alloc()
+            }
+        }
+    }
+}
+
+/// Index of a parameter written as a plain name, or NONE. The last one wins for duplicates.
+fn Comp.simple_param_index(c: Comp, f: u32, name: u32) -> u32 {
+    let params = c.p.funcs[f.to_u64()].params
+    let np = c.p.funcs[f.to_u64()].nparams
+    let found: u32 = NONE
+    for i in 0..np.to_u64() {
+        let x = c.p.lists[params.to_u64() + i]
+        let n = c.p.nodes[x.to_u64()]
+        if n.kind == N_IDENT && n.a == name { found = i.to_u32() }
+    }
+    found
+}
+
+fn Comp.enter_program(mut c: Comp) fails { SyntaxErr } {
+    // r1 holds the completion value
+    let s = c.scope
+    if c.top < 2 {
+        c.top = 2
+        if c.maxreg < 2 { c.maxreg = 2 }
+    }
+    c.op(OP_UNDEF, 1)
+    // top-level declarations: functions are created first; vars exist as undefined
+    let binds = c.r.scopes[s.to_u64()].bindings.clone()
+    for b in binds {
+        let bd_kind = c.r.binds[b.to_u64()].kind
+        let bd_name = c.r.binds[b.to_u64()].name
+        let bd_fn = c.r.binds[b.to_u64()].func_node
+        let t = c.alloc()
+        if bd_kind == BK_VAR {
+            c.op3(OP_SETGLOBAL, t, bd_name, 3)
+            c.w(0)
+        } else if bd_kind == BK_FUNC && bd_fn != NONE {
+            let fa = c.p.nodes[bd_fn.to_u64()].a
+            let fid = c.inner_func(fa, NONE)
+            c.op2(OP_CLOSURE, t, fid)
+            c.op3(OP_SETGLOBAL, t, bd_name, 2)
+            c.w(0)
+        } else if bd_kind == BK_LET || bd_kind == BK_CONST || bd_kind == BK_CLASS {
+            c.op(OP_HOLE, t)
+            c.op3(OP_SETGLOBAL, t, bd_name, 4)
+            c.w(0)
+        }
+        c.top -= 1
+    }
+}
+
+fn Comp.enter_function_scope(mut c: Comp, s: u32, argsreg: u32) fails { SyntaxErr } {
+    let f = c.f
+    let flags = c.p.funcs[f.to_u64()].flags
+    if c.r.scopes[s.to_u64()].has_env {
+        c.op(OP_PUSHENV, c.r.scopes[s.to_u64()].nslots)
+        c.env_depth += 1
+    }
+    let binds = c.r.scopes[s.to_u64()].bindings.clone()
+    for b in binds {
+        let kind = c.r.binds[b.to_u64()].kind
+        let loc = c.r.binds[b.to_u64()].loc
+        let slot = c.r.binds[b.to_u64()].slot
+        let name = c.r.binds[b.to_u64()].name
+        if kind == BK_THIS {
+            if loc == LOC_ENV { c.store_binding_init(b, 0) }
+        } else if kind == BK_ARGS {
+            if loc == LOC_ENV { c.store_binding_init(b, argsreg) } else { c.op2(OP_MOV, slot, argsreg) }
+        } else if kind == BK_NEWTARGET {
+            let t = c.reg_for(b)
+            c.op(OP_NEWTARGET, t)
+            c.store_binding_init(b, t)
+        } else if kind == BK_HOME {
+            let t = c.reg_for(b)
+            c.op(OP_HOME, t)
+            c.store_binding_init(b, t)
+        } else if kind == BK_SELF {
+            let t = c.reg_for(b)
+            c.op(OP_CALLEE, t)
+            c.store_binding_init(b, t)
+        } else if kind == BK_PARAM && loc == LOC_ENV {
+            let pi = c.simple_param_index(f, name)
+            if pi != NONE { c.store_binding_init(b, 1 + pi) }
+        } else if kind == BK_LET || kind == BK_CONST || kind == BK_CLASS {
+            if c.r.binds[b.to_u64()].func_node == NONE { c.init_hole(b) }
+        }
+    }
+    // parameters with defaults or patterns, and the rest parameter
+    let fparams = c.p.funcs[f.to_u64()].params
+    let np = c.p.funcs[f.to_u64()].nparams
+    for i in 0..np.to_u64() {
+        let x = c.p.lists[fparams.to_u64() + i]
+        let n = c.p.nodes[x.to_u64()]
+        let preg = 1 + i.to_u32()
+        if n.kind == N_IDENT { continue }
+        if n.kind == N_SPREAD {
+            c.op2(OP_REST, preg, i.to_u32())
+            c.bind_pattern(n.a, preg, true)?
+            continue
+        }
+        c.bind_pattern(x, preg, true)?
+    }
+    // hoisted function declarations
+    for b in binds {
+        let kind = c.r.binds[b.to_u64()].kind
+        let fnn = c.r.binds[b.to_u64()].func_node
+        if kind == BK_FUNC && fnn != NONE {
+            let fa = c.p.nodes[fnn.to_u64()].a
+            let fid = c.inner_func(fa, NONE)
+            let t = c.reg_for(b)
+            c.op2(OP_CLOSURE, t, fid)
+            c.store_binding_init(b, t)
+        }
+    }
+    if (flags & FN_CTOR) != 0 && (flags & FN_DERIVED) == 0 {
+        c.op(OP_INITFIELDS, 0)
+    }
+}
+
+/// A register to compute a binding's value in: its own register, or a temporary for env bindings.
+fn Comp.reg_for(mut c: Comp, b: u32) -> u32 {
+    if c.r.binds[b.to_u64()].loc == LOC_REG { return c.r.binds[b.to_u64()].slot }
+    let t = c.top
+    if t + 1 > c.maxreg { c.maxreg = t + 1 }
+    t
+}
+
+fn Comp.init_hole(mut c: Comp, b: u32) {
+    let loc = c.r.binds[b.to_u64()].loc
+    if loc == LOC_ENV {
+        let t = c.reg_for(b)
+        c.op(OP_HOLE, t)
+        c.store_binding_init(b, t)
+    } else if loc == LOC_REG && c.r.binds[b.to_u64()].tdz {
+        c.op(OP_HOLE, c.r.binds[b.to_u64()].slot)
+    }
+}
+
+/// Env hops from the current scope to scope s.
+fn Comp.env_hops(c: Comp, s: u32) -> u32 {
+    let d: u32 = 0
+    let x = c.scope
+    while x != s && x != NONE {
+        if c.r.scopes[x.to_u64()].has_env { d += 1 }
+        x = c.r.scopes[x.to_u64()].parent
+    }
+    d
+}
+
+/// Stores register v into binding b as its initialization (no TDZ or const checks).
+fn Comp.store_binding_init(mut c: Comp, b: u32, v: u32) {
+    let loc = c.r.binds[b.to_u64()].loc
+    let slot = c.r.binds[b.to_u64()].slot
+    if loc == LOC_REG {
+        if slot != v { c.op2(OP_MOV, slot, v) }
+    } else if loc == LOC_ENV {
+        let d = c.env_hops(c.r.binds[b.to_u64()].scope)
+        c.op3(OP_SETENV, v, d, slot)
+        let sh = c.r.binds[b.to_u64()].shadow
+        if sh != NONE && sh != v { c.op2(OP_MOV, sh, v) }
+    } else {
+        let kind = c.r.binds[b.to_u64()].kind
+        c.op3(OP_SETGLOBAL, v, c.r.binds[b.to_u64()].name, if kind == BK_VAR || kind == BK_FUNC { 2 } else { 4 })
+        c.w(0)
+    }
+}
+
+// ---------------------------------------------------------------- scopes in statements
+
+/// Enters a block scope made by the resolver for node x, if any. Returns whether an env was pushed.
+fn Comp.enter_block(mut c: Comp, x: u32) -> bool fails { SyntaxErr } {
+    let s = c.r.node_scope.lookup(x) ?? NONE
+    if s == NONE { return false }
+    c.scope = s
+    let pushed = false
+    if c.r.scopes[s.to_u64()].has_env {
+        c.op(OP_PUSHENV, c.r.scopes[s.to_u64()].nslots)
+        c.env_depth += 1
+        pushed = true
+    }
+    let binds = c.r.scopes[s.to_u64()].bindings.clone()
+    for b in binds {
+        let kind = c.r.binds[b.to_u64()].kind
+        if kind == BK_LET || kind == BK_CONST || kind == BK_CLASS || kind == BK_INNERCLASS {
+            if c.r.binds[b.to_u64()].func_node == NONE { c.init_hole(b) }
+        }
+    }
+    // functions declared in the block
+    for b in binds {
+        let fnn = c.r.binds[b.to_u64()].func_node
+        if fnn != NONE {
+            let name = c.r.binds[b.to_u64()].name
+            let fa = c.p.nodes[fnn.to_u64()].a
+            let fid = c.inner_func(fa, NONE)
+            let t = c.alloc()
+            c.op2(OP_CLOSURE, t, fid)
+            c.store_binding_init(b, t)
+            if !c.strict {
+                // Annex B: the function-level var of the same name
+                let saved = c.scope
+                c.scope = c.r.scopes[s.to_u64()].parent
+                let vb = c.lookup_binding(name)
+                if vb != NONE && c.r.binds[vb.to_u64()].kind == BK_VAR {
+                    c.store_binding_init(vb, t)
+                } else if vb == NONE {
+                    c.op3(OP_SETGLOBAL, t, name, 2)
+                    c.w(0)
+                }
+                c.scope = saved
+            }
+            c.top -= 1
+        }
+    }
+    pushed
+}
+
+fn Comp.leave_block(mut c: Comp, x: u32, pushed: bool) {
+    let s = c.r.node_scope.lookup(x) ?? NONE
+    if s == NONE { return }
+    if pushed {
+        c.op(OP_POPENV, 0)
+        c.env_depth -= 1
+    }
+    c.scope = c.r.scopes[s.to_u64()].parent
+}
+
+/// The binding for a name as seen from the current scope (compile time lookup).
+fn Comp.lookup_binding(c: Comp, name: u32) -> u32 {
+    let s = c.scope
+    while s != NONE {
+        for b in c.r.scopes[s.to_u64()].bindings {
+            if c.r.binds[b.to_u64()].name == name { return b }
+        }
+        s = c.r.scopes[s.to_u64()].parent
+    }
+    NONE
+}
+
+// ---------------------------------------------------------------- statements
+
+fn Comp.stmts(mut c: Comp, list: u32, n: u32) fails { SyntaxErr } {
+    for i in 0..n.to_u64() {
+        c.stmt(c.p.lists[list.to_u64() + i])?
+    }
+}
+
+fn Comp.stmt(mut c: Comp, x: u32) fails { SyntaxErr } {
+    if x == NONE { return }
+    let n = c.p.nodes[x.to_u64()]
+    let k = n.kind
+    let mark = c.top
+    c.mark(n.pos)
+    if k == N_EXPR {
+        if c.is_program {
+            c.expr_to(n.a, 1)?
+        } else {
+            c.expr_effect(n.a)?
+        }
+    } else if k == N_VAR {
+        c.var_stmt(n)?
+    } else if k == N_RETURN {
+        c.return_stmt(n)?
+    } else if k == N_IF {
+        let fl = c.jump_false(n.a)?
+        c.top = mark
+        c.stmt(n.b)?
+        if n.c != NONE {
+            let j = c.jump(OP_JMP, 0)
+            c.patch_all(fl)
+            c.stmt(n.c)?
+            c.patch(j)
+        } else {
+            c.patch_all(fl)
+        }
+    } else if k == N_BLOCK {
+        let labels = std.mem.take(mut c.pending_labels)
+        let pushed = c.enter_block(x)?
+        c.ctls.push(Ctl { kind: CT_BLOCK, labels, env_depth: c.env_depth - (if pushed { 1 } else { 0 }) })
+        c.stmts(n.a, n.b)?
+        let ct = c.ctls.pop() ?? Ctl { kind: CT_BLOCK }
+        c.leave_block(x, pushed)
+        c.patch_all(ct.breaks)
+    } else if k == N_FOR {
+        c.for_stmt(x, n)?
+    } else if k == N_FOROF {
+        c.for_of(x, n)?
+    } else if k == N_FORIN {
+        c.for_in(x, n)?
+    } else if k == N_WHILE {
+        let labels = std.mem.take(mut c.pending_labels)
+        let top_pc = c.pc()
+        let fl = c.jump_false(n.a)?
+        c.top = mark
+        let body_pc = c.pc()
+        c.ctls.push(Ctl { kind: CT_LOOP, labels, env_depth: c.env_depth })
+        c.stmt(n.d)?
+        let ct = c.ctls.pop() ?? Ctl { kind: CT_LOOP }
+        for j in ct.conts { c.patch_to(j, top_pc) }
+        if c.inlinable(n.a, 0) {
+            // test again at the bottom instead of jumping back
+            let tj = c.jump_true(n.a)?
+            c.top = mark
+            for j in tj { c.patch_to(j, body_pc) }
+        } else {
+            let jb = c.jump(OP_JMP, 0)
+            c.patch_to(jb, top_pc)
+        }
+        c.patch_all(fl)
+        c.patch_all(ct.breaks)
+    } else if k == N_DOWHILE {
+        let labels = std.mem.take(mut c.pending_labels)
+        let top_pc = c.pc()
+        c.ctls.push(Ctl { kind: CT_LOOP, labels, env_depth: c.env_depth })
+        c.stmt(n.d)?
+        let ct = c.ctls.pop() ?? Ctl { kind: CT_LOOP }
+        c.patch_all(ct.conts)
+        let tl = c.jump_true(n.a)?
+        for j in tl { c.patch_to(j, top_pc) }
+        c.top = mark
+        c.patch_all(ct.breaks)
+    } else if k == N_BREAK || k == N_CONTINUE {
+        c.break_stmt(n)?
+    } else if k == N_THROW {
+        let r = c.expr_any(n.a)?
+        c.mark(n.pos)
+        c.op(OP_THROW, r)
+    } else if k == N_TRY {
+        c.try_stmt(n)?
+    } else if k == N_SWITCH {
+        c.switch_stmt(x, n)?
+    } else if k == N_LABEL {
+        let inner = c.p.nodes[n.b.to_u64()].kind
+        c.pending_labels.push(n.a)
+        if inner == N_FOR || inner == N_FOROF || inner == N_FORIN || inner == N_WHILE || inner == N_DOWHILE || inner == N_LABEL || inner == N_BLOCK {
+            c.stmt(n.b)?
+        } else {
+            let labels = std.mem.take(mut c.pending_labels)
+            c.ctls.push(Ctl { kind: CT_BLOCK, labels, env_depth: c.env_depth })
+            c.stmt(n.b)?
+            let ct = c.ctls.pop() ?? Ctl { kind: CT_BLOCK }
+            c.patch_all(ct.breaks)
+        }
+    } else if k == N_FUNC {
+        // declarations were hoisted
+        let fl = c.p.funcs[n.a.to_u64()].flags
+        if (fl & FN_DECL) == 0 {
+            c.expr_effect(x)?
+        }
+    } else if k == N_CLASS {
+        let t = c.alloc()
+        c.class_expr(x, t)?
+        let name = c.p.classes[n.a.to_u64()].name
+        let b = c.lookup_binding(name)
+        c.store_init_by_name(b, name, t)
+    } else if k == N_EMPTY {
+    } else {
+        c.expr_effect(x)?
+    }
+    c.top = mark
+}
+
+fn Comp.store_init_by_name(mut c: Comp, b: u32, name: u32, v: u32) {
+    if b == NONE {
+        c.op3(OP_SETGLOBAL, v, name, 4)
+        c.w(0)
+    } else {
+        c.store_binding_init(b, v)
+    }
+}
+
+fn Comp.var_stmt(mut c: Comp, n: Node) fails { SyntaxErr } {
+    for i in 0..n.b.to_u64() {
+        let d = c.p.nodes[c.p.lists[n.a.to_u64() + i].to_u64()]
+        let mark = c.top
+        c.mark(d.pos)
+        let target = c.p.nodes[d.a.to_u64()]
+        if d.b == NONE {
+            if n.op == VK_VAR { continue }
+            // let x;  initializes to undefined
+            let t = c.alloc()
+            c.op(OP_UNDEF, t)
+            c.bind_pattern(d.a, t, true)?
+        } else if target.kind == N_IDENT {
+            let b = target.c
+            let loc: u8 = if b == NONE { LOC_GLOBAL } else { c.r.binds[b.to_u64()].loc }
+            if loc == LOC_REG && !c.writes_early(d.b) {
+                c.expr_to_named(d.b, c.r.binds[b.to_u64()].slot, target.a)?
+            } else if loc == LOC_REG {
+                // the value may read the variable after a partial write: go through a temporary
+                let t = c.alloc()
+                c.expr_to_named(d.b, t, target.a)?
+                c.op2(OP_MOV, c.r.binds[b.to_u64()].slot, t)
+            } else {
+                let t = c.alloc()
+                c.expr_to_named(d.b, t, target.a)?
+                if n.op == VK_VAR {
+                    c.assign_ident(target, t, d.pos)?
+                } else {
+                    c.store_init_by_name(b, target.a, t)
+                }
+            }
+        } else {
+            let t = c.expr_any(d.b)?
+            c.bind_pattern(d.a, t, n.op != VK_VAR)?
+        }
+        c.top = mark
+    }
+}
+
+fn Comp.return_stmt(mut c: Comp, n: Node) fails { SyntaxErr } {
+    let fl = c.p.funcs[c.f.to_u64()].flags
+    let r: u32 = NONE
+    if n.a != NONE {
+        r = c.expr_any(n.a)?
+        if (fl & FN_DERIVED) != 0 {
+            // a derived constructor returning undefined returns this
+            let t = c.alloc()
+            c.op2(OP_MOV, t, r)
+            let j = c.jump(OP_JNOTUNDEF, t)
+            c.load_this(t, true)?
+            c.patch(j)
+            r = t
+        } else if !c.has_unwind_work() {
+            c.op(OP_RET, r)
+            return
+        } else {
+            let t = c.alloc()
+            c.op2(OP_MOV, t, r)
+            r = t
+        }
+    } else if (fl & FN_DERIVED) != 0 {
+        r = c.alloc()
+        c.load_this(r, true)?
+    }
+    c.unwind(0, true)?
+    if r == NONE { c.op(OP_RETUNDEF, 0) } else { c.op(OP_RET, r) }
+}
+
+fn Comp.has_unwind_work(c: Comp) -> bool {
+    for ct in c.ctls {
+        if ct.kind == CT_TRY || ct.kind == CT_FINALLY || ct.kind == CT_ITER { return true }
+    }
+    false
+}
+
+/// Leaves control contexts above index `to`: closes try handlers, runs finally blocks inline,
+/// closes iterators. Env pops are emitted only for breaks (a return needs none).
+fn Comp.unwind(mut c: Comp, to: u64, is_return: bool) fails { SyntaxErr } {
+    let saved_env = c.env_depth
+    let i = c.ctls.len()
+    while i > to {
+        i -= 1
+        let k = c.ctls[i].kind
+        let ed = c.ctls[i].env_depth
+        if !is_return {
+            while c.env_depth > ed {
+                c.op(OP_POPENV, 0)
+                c.env_depth -= 1
+            }
+        }
+        if k == CT_TRY {
+            c.op(OP_ENDTRY, 0)
+        } else if k == CT_FINALLY {
+            c.op(OP_ENDTRY, 0)
+            let fin = c.ctls[i].fin
+            let removed: Vec<Ctl> = []
+            while c.ctls.len() > i {
+                let x = c.ctls.pop() ?? Ctl { kind: CT_BLOCK }
+                removed.push(x)
+            }
+            let saved_scope = c.scope
+            let env_now = c.env_depth
+            c.env_depth = ed
+            c.stmt(fin)?
+            c.env_depth = env_now
+            c.scope = saved_scope
+            while (try removed.pop()).ok() is .Some(x) { c.ctls.push(x) }
+        } else if k == CT_ITER {
+            c.op(OP_ITERCLOSE, c.ctls[i].reg)
+        }
+    }
+    if is_return { c.env_depth = saved_env }
+}
+
+fn Comp.break_stmt(mut c: Comp, n: Node) fails { SyntaxErr } {
+    let is_break = n.kind == N_BREAK
+    let label = n.a
+    let i = c.ctls.len()
+    let target: u64 = std.u64.MAX
+    while i > 0 {
+        i -= 1
+        let kind = c.ctls[i].kind
+        if label == NONE {
+            if kind == CT_LOOP || (is_break && kind == CT_SWITCH) {
+                target = i
+                break
+            }
+        } else {
+            let has = false
+            for l in c.ctls[i].labels { if l == label { has = true } }
+            if has {
+                if !is_break && kind != CT_LOOP { fail c.err("Illegal continue statement: '${c.p.h.atom_text(label)}' does not denote an iteration statement", n.pos) }
+                target = i
+                break
+            }
+        }
+    }
+    if target == std.u64.MAX {
+        if label != NONE { fail c.err("Undefined label '${c.p.h.atom_text(label)}'", n.pos) }
+        if is_break { fail c.err("Illegal break statement", n.pos) }
+        fail c.err("Illegal continue statement: no surrounding iteration statement", n.pos)
+    }
+    let saved_env = c.env_depth
+    c.unwind(target + 1, false)?
+    // breaking out of a for-of closes its iterator (its CT_ITER sits just below the loop)
+    if is_break && target > 0 && c.ctls[target - 1].kind == CT_ITER {
+        c.op(OP_ITERCLOSE, c.ctls[target - 1].reg)
+    }
+    let ed = c.ctls[target].env_depth
+    while c.env_depth > ed {
+        c.op(OP_POPENV, 0)
+        c.env_depth -= 1
+    }
+    let j = c.jump(OP_JMP, 0)
+    if is_break { c.ctls[target].breaks.push(j) } else { c.ctls[target].conts.push(j) }
+    c.env_depth = saved_env
+}
+
+fn Comp.for_stmt(mut c: Comp, x: u32, n: Node) fails { SyntaxErr } {
+    let labels = std.mem.take(mut c.pending_labels)
+    let mark = c.top
+    let pushed = c.enter_block(x)?
+    if n.a != NONE {
+        let init = c.p.nodes[n.a.to_u64()]
+        if init.kind == N_VAR { c.var_stmt(init)? } else { c.stmt(n.a)? }
+    }
+    c.top = mark
+    // a simple condition is tested at the bottom too, saving the jump back
+    let rotate = n.b != NONE && c.inlinable(n.b, 0)
+    let top_pc = c.pc()
+    let fl: Vec<u64> = []
+    if n.b != NONE {
+        fl = c.jump_false(n.b)?
+        c.top = mark
+    }
+    let body_pc = c.pc()
+    c.ctls.push(Ctl { kind: CT_LOOP, labels, env_depth: c.env_depth })
+    c.stmt(n.d)?
+    let ct = c.ctls.pop() ?? Ctl { kind: CT_LOOP }
+    c.patch_all(ct.conts)
+    if pushed { c.op(OP_COPYENV, 0) }
+    if n.c != NONE {
+        c.expr_effect(n.c)?
+        c.top = mark
+    }
+    if rotate {
+        let tj = c.jump_true(n.b)?
+        c.top = mark
+        for j in tj { c.patch_to(j, body_pc) }
+    } else {
+        let jb = c.jump(OP_JMP, 0)
+        c.patch_to(jb, top_pc)
+    }
+    c.patch_all(fl)
+    c.patch_all(ct.breaks)
+    c.leave_block(x, pushed)
+}
+
+fn Comp.for_of(mut c: Comp, x: u32, n: Node) fails { SyntaxErr } {
+    let labels = std.mem.take(mut c.pending_labels)
+    let mark = c.top
+    let is_await = (n.flags & NF_AWAIT) != 0
+    let src = c.alloc()
+    c.expr_to(n.b, src)?
+    // it, next, done flag and (for-await) "sync iterator" flag
+    let it = c.alloc_n(if is_await { 4 } else { 3 })
+    c.op3(OP_ITERINIT, it, src, if is_await { 1 } else { 0 })
+    let val = c.alloc()
+    let top_pc = c.pc()
+    let done: u64 = 0
+    if is_await {
+        c.op2(OP_ANEXT, val, it)
+        c.op2(OP_AWAIT, val, val)
+        done = c.jump2(OP_ARESULT, it, val)
+        // values of a sync iterator are awaited
+        let j = c.jump(OP_JF, it + 3)
+        c.op2(OP_AWAIT, val, val)
+        c.patch(j)
+    } else {
+        done = c.jump2(OP_ITERNEXT, it, val)
+    }
+    let outer_env = c.env_depth
+    let pushed = c.enter_block(x)?
+    c.ctls.push(Ctl { kind: CT_ITER, env_depth: outer_env, reg: it })
+    let left = c.p.nodes[n.a.to_u64()]
+    if left.kind == N_VAR {
+        let d = c.p.nodes[c.p.lists[left.a.to_u64()].to_u64()]
+        c.bind_pattern(d.a, val, left.op != VK_VAR)?
+    } else {
+        c.assign_pattern(n.a, val)?
+    }
+    c.ctls.push(Ctl { kind: CT_LOOP, labels, env_depth: outer_env })
+    c.stmt(n.d)?
+    let ct = c.ctls.pop() ?? Ctl { kind: CT_LOOP }
+    c.ctls.pop() ?? Ctl { kind: CT_LOOP }
+    c.leave_block(x, pushed)
+    // a continue has already left the per-iteration scope
+    c.patch_all(ct.conts)
+    let jb = c.jump(OP_JMP, 0)
+    c.patch_to(jb, top_pc)
+    c.patch(done)
+    c.patch_all(ct.breaks)
+    c.top = mark
+}
+
+fn Comp.for_in(mut c: Comp, x: u32, n: Node) fails { SyntaxErr } {
+    let labels = std.mem.take(mut c.pending_labels)
+    let mark = c.top
+    let src = c.expr_any(n.b)?
+    let it = c.alloc_n(2)
+    c.op2(OP_FORININIT, it, src)
+    let val = c.alloc()
+    let top_pc = c.pc()
+    let done = c.jump2(OP_FORINNEXT, it, val)
+    let outer_env = c.env_depth
+    let pushed = c.enter_block(x)?
+    let left = c.p.nodes[n.a.to_u64()]
+    if left.kind == N_VAR {
+        let d = c.p.nodes[c.p.lists[left.a.to_u64()].to_u64()]
+        c.bind_pattern(d.a, val, left.op != VK_VAR)?
+    } else {
+        c.assign_pattern(n.a, val)?
+    }
+    c.ctls.push(Ctl { kind: CT_LOOP, labels, env_depth: outer_env })
+    c.stmt(n.d)?
+    let ct = c.ctls.pop() ?? Ctl { kind: CT_LOOP }
+    c.leave_block(x, pushed)
+    // a continue has already left the per-iteration scope
+    c.patch_all(ct.conts)
+    let jb = c.jump(OP_JMP, 0)
+    c.patch_to(jb, top_pc)
+    c.patch(done)
+    c.patch_all(ct.breaks)
+    c.top = mark
+}
+
+fn Comp.try_stmt(mut c: Comp, n: Node) fails { SyntaxErr } {
+    let has_fin = n.d != NONE
+    let has_catch = n.c != NONE
+    let jtry = c.jump(OP_TRY, 0)
+    let ctl_kind = if has_fin { CT_FINALLY } else { CT_TRY }
+    c.ctls.push(Ctl { kind: ctl_kind, env_depth: c.env_depth, fin: n.d })
+    c.stmt(n.a)?
+    c.ctls.pop() ?? Ctl { kind: CT_TRY }
+    c.op(OP_ENDTRY, 0)
+    if has_fin { c.stmt(n.d)? }
+    let jend = c.jump(OP_JMP, 0)
+    c.patch(jtry)
+    let ex = c.alloc()
+    c.op(OP_CATCH, ex)
+    if has_catch {
+        let jfin: u64 = 0
+        if has_fin {
+            jfin = c.jump(OP_TRY, 0)
+            c.ctls.push(Ctl { kind: CT_FINALLY, env_depth: c.env_depth, fin: n.d })
+        }
+        let pushed = c.enter_block(n.c)?
+        if n.b != NONE { c.bind_pattern(n.b, ex, true)? }
+        let body = c.p.nodes[n.c.to_u64()]
+        c.ctls.push(Ctl { kind: CT_BLOCK, env_depth: c.env_depth })
+        c.stmts(body.a, body.b)?
+        let ct = c.ctls.pop() ?? Ctl { kind: CT_BLOCK }
+        c.patch_all(ct.breaks)
+        c.leave_block(n.c, pushed)
+        if has_fin {
+            c.ctls.pop() ?? Ctl { kind: CT_TRY }
+            c.op(OP_ENDTRY, 0)
+            c.stmt(n.d)?
+            let j2 = c.jump(OP_JMP, 0)
+            c.patch(jfin)
+            let ex2 = c.alloc()
+            c.op(OP_CATCH, ex2)
+            c.stmt(n.d)?
+            c.op(OP_THROW, ex2)
+            c.patch(j2)
+        }
+    } else {
+        c.stmt(n.d)?
+        c.op(OP_THROW, ex)
+    }
+    c.patch(jend)
+}
+
+fn Comp.switch_stmt(mut c: Comp, x: u32, n: Node) fails { SyntaxErr } {
+    let labels = std.mem.take(mut c.pending_labels)
+    let mark = c.top
+    let d = c.alloc()
+    c.expr_to(n.a, d)?
+    let outer_env = c.env_depth
+    let pushed = c.enter_block(x)?
+    let jumps: Vec<u64> = []
+    let t = c.alloc()
+    let default_idx: u64 = std.u64.MAX
+    for i in 0..n.c.to_u64() {
+        let cs = c.p.nodes[c.p.lists[n.b.to_u64() + i].to_u64()]
+        if cs.a == NONE {
+            default_idx = i
+            jumps.push(0)
+            continue
+        }
+        let v = c.expr_any(cs.a)?
+        c.op3(OP_SEQ, t, d, v)
+        jumps.push(c.jump(OP_JT, t))
+        c.top = t + 1
+    }
+    let jdef = c.jump(OP_JMP, 0)
+    c.ctls.push(Ctl { kind: CT_SWITCH, labels, env_depth: outer_env })
+    for i in 0..n.c.to_u64() {
+        let cs = c.p.nodes[c.p.lists[n.b.to_u64() + i].to_u64()]
+        if i == default_idx { c.patch(jdef) } else { c.patch(jumps[i]) }
+        c.stmts(cs.b, cs.c)?
+    }
+    let ct = c.ctls.pop() ?? Ctl { kind: CT_SWITCH }
+    if default_idx == std.u64.MAX { c.patch(jdef) }
+    c.leave_block(x, pushed)
+    c.patch_all(ct.breaks)
+    c.top = mark
+}
+
+// ---------------------------------------------------------------- bindings and patterns
+
+/// Reads an identifier into register dst.
+fn Comp.load_ident(mut c: Comp, x: u32, dst: u32) fails { SyntaxErr } {
+    let n = c.p.nodes[x.to_u64()]
+    let b = n.c
+    if b == NONE || c.r.binds[b.to_u64()].loc == LOC_GLOBAL {
+        if n.a == AT_UNDEFINED && b == NONE {
+            c.op(OP_UNDEF, dst)
+            return
+        }
+        let ic = c.new_ic()
+        c.op3(OP_GETGLOBAL, dst, n.a, ic)
+        return
+    }
+    let loc = c.r.binds[b.to_u64()].loc
+    let slot = c.r.binds[b.to_u64()].slot
+    let tdz = c.r.binds[b.to_u64()].tdz
+    let kind = c.r.binds[b.to_u64()].kind
+    let bscope = c.r.binds[b.to_u64()].scope
+    if loc == LOC_REG {
+        if slot != dst { c.op2(OP_MOV, dst, slot) }
+        if tdz && (n.pos < c.r.binds[b.to_u64()].decl_pos || c.r.scopes[bscope.to_u64()].func != c.f || c.r.scopes[bscope.to_u64()].cases) { c.op2(OP_CHECKTDZ, dst, n.a) }
+        return
+    }
+    let cr = c.const_reg(b)
+    if cr != NONE {
+        if cr != dst { c.op2(OP_MOV, dst, cr) }
+        return
+    }
+    let d = c.env_hops(bscope)
+    // let/const never read before initialization (see Resolver.lookup) need no TDZ check
+    let checked = kind == BK_CLASS || kind == BK_INNERCLASS || ((kind == BK_LET || kind == BK_CONST) && tdz)
+    if checked {
+        c.op3(OP_GETENVC, dst, d, slot)
+        c.w(n.a)
+    } else {
+        c.op3(OP_GETENV, dst, d, slot)
+    }
+}
+
+/// The register of an identifier that lives in a register and needs no check, or NONE.
+fn Comp.ident_reg(c: Comp, x: u32) -> u32 {
+    let n = c.p.nodes[x.to_u64()]
+    if n.kind != N_IDENT || n.c == NONE { return NONE }
+    let b = n.c.to_u64()
+    if c.r.binds[b].loc == LOC_ENV { return c.const_reg(n.c) }
+    if c.r.binds[b].loc != LOC_REG || c.r.binds[b].tdz { return NONE }
+    c.r.binds[b].slot
+}
+
+/// A register holding the value of const binding b (its shadow, or a copy made when the
+/// function started), or NONE.
+fn Comp.const_reg(c: Comp, b: u32) -> u32 {
+    let bi = b.to_u64()
+    if c.r.binds[bi].loc != LOC_ENV || !c.constlike(b) { return NONE }
+    if c.r.scopes[c.r.binds[bi].scope.to_u64()].func == c.f { return c.r.binds[bi].shadow }
+    c.ccache.lookup(b) ?? NONE
+}
+
+/// Whether binding b never changes once initialized and is never read before: a const, or a
+/// let or simple parameter that is never assigned.
+fn Comp.constlike(c: Comp, b: u32) -> bool {
+    let bi = b.to_u64()
+    let k = c.r.binds[bi].kind
+    if c.r.binds[bi].tdz { return false }
+    if k == BK_CONST { return true }
+    if c.r.binds[bi].written { return false }
+    if k == BK_LET { return true }
+    if k != BK_PARAM { return false }
+    let f = c.r.scopes[c.r.binds[bi].scope.to_u64()].func.to_u64()
+    let ps = c.p.funcs[f].params.to_u64()
+    for i in 0..c.p.funcs[f].nparams.to_u64() {
+        if c.p.nodes[c.p.lists[ps + i].to_u64()].kind != N_IDENT { return false }
+    }
+    true
+}
+
+/// Consts of outer functions worth copying into registers when function f starts: the ones it
+/// reads (also through functions it may inline) inside a loop or more than once.
+fn Comp.outer_consts(c: Comp, f: u32) -> Vec<u32> {
+    let refs: Vec<u32> = []
+    c.collect_frefs(f, f, 0, mut refs)
+    let has_loop = f.to_u64() < c.r.loops.len() && c.r.loops[f.to_u64()]
+    let out: Vec<u32> = []
+    for i in 0..refs.len() {
+        let b = refs[i]
+        let bi = b.to_u64()
+        if c.r.binds[bi].loc != LOC_ENV || !c.constlike(b) || out.contains(b) { continue }
+        let n: u64 = 0
+        for x in refs { if x == b { n += 1 } }
+        if has_loop || n >= 2 { out.push(b) }
+    }
+    out
+}
+
+fn Comp.collect_frefs(c: Comp, f: u32, g: u32, depth: u32, mut out: Vec<u32>) {
+    if g.to_u64() >= c.r.frefs.len() { return }
+    for b in c.r.frefs[g.to_u64()] {
+        let bi = b.to_u64()
+        if c.r.scopes[c.r.binds[bi].scope.to_u64()].func != f { out.push(b) }
+        let fnode = c.r.binds[bi].init_fn
+        if fnode != NONE && depth < 3 {
+            let h = c.p.nodes[fnode.to_u64()].a
+            if h != g && h != f { c.collect_frefs(f, h, depth + 1, mut out) }
+        }
+    }
+}
+
+/// Assigns register v to identifier node n (an assignment, not an initialization).
+fn Comp.assign_ident(mut c: Comp, n: Node, v: u32, pos: u32) fails { SyntaxErr } {
+    let b = n.c
+    if b == NONE || c.r.binds[b.to_u64()].loc == LOC_GLOBAL {
+        if b != NONE && c.r.binds[b.to_u64()].kind == BK_CONST {
+            let t = c.top
+            if t + 1 > c.maxreg { c.maxreg = t + 1 }
+            let ic0 = c.new_ic()
+            c.op3(OP_GETGLOBAL, t, n.a, ic0)
+            c.op(OP_THROWERR, 1)
+            c.w(n.a)
+            return
+        }
+        let mode: u32 = if c.strict { 1 } else { 0 }
+        let ic = c.new_ic()
+        c.op3(OP_SETGLOBAL, v, n.a, mode)
+        c.w(ic)
+        return
+    }
+    let kind = c.r.binds[b.to_u64()].kind
+    let loc = c.r.binds[b.to_u64()].loc
+    let slot = c.r.binds[b.to_u64()].slot
+    let bscope = c.r.binds[b.to_u64()].scope
+    if kind == BK_CONST || kind == BK_INNERCLASS || kind == BK_SELF {
+        if kind == BK_SELF && !c.strict { return }
+        // reading first gives the TDZ error before the const one
+        let t = c.top
+        if t + 1 > c.maxreg { c.maxreg = t + 1 }
+        c.load_ident_node(n, t)?
+        c.op(OP_THROWERR, 1)
+        c.w(n.a)
+        return
+    }
+    if loc == LOC_REG {
+        if c.r.binds[b.to_u64()].tdz && (pos < c.r.binds[b.to_u64()].decl_pos || c.r.scopes[bscope.to_u64()].func != c.f) {
+            c.op2(OP_CHECKTDZ, slot, n.a)
+        }
+        if slot != v { c.op2(OP_MOV, slot, v) }
+        return
+    }
+    let d = c.env_hops(bscope)
+    if kind == BK_CLASS || (kind == BK_LET && c.r.binds[b.to_u64()].tdz) {
+        c.op3(OP_SETENVC, v, d, slot)
+        c.w(n.a)
+    } else {
+        c.op3(OP_SETENV, v, d, slot)
+    }
+}
+
+fn Comp.load_ident_node(mut c: Comp, n: Node, dst: u32) fails { SyntaxErr } {
+    let b = n.c
+    let loc = c.r.binds[b.to_u64()].loc
+    let slot = c.r.binds[b.to_u64()].slot
+    if loc == LOC_REG {
+        c.op2(OP_MOV, dst, slot)
+        if c.r.binds[b.to_u64()].tdz { c.op2(OP_CHECKTDZ, dst, n.a) }
+    } else {
+        let d = c.env_hops(c.r.binds[b.to_u64()].scope)
+        c.op3(OP_GETENVC, dst, d, slot)
+        c.w(n.a)
+    }
+}
+
+/// Binds a declaration pattern to the value in register v. `init`: let/const/catch/param
+/// initialization; otherwise a var assignment.
+fn Comp.bind_pattern(mut c: Comp, x: u32, v: u32, init: bool) fails { SyntaxErr } {
+    let n = c.p.nodes[x.to_u64()]
+    if n.kind == N_IDENT {
+        if n.c == NONE || !init {
+            c.assign_ident(n, v, n.pos)?
+            return
+        }
+        c.store_binding_init(n.c, v)
+        return
+    }
+    c.destructure(x, v, if init { 1 } else { 2 })?
+}
+
+/// Assignment to an expression target (destructuring assignment, for-in/of heads).
+fn Comp.assign_pattern(mut c: Comp, x: u32, v: u32) fails { SyntaxErr } {
+    let n = c.p.nodes[x.to_u64()]
+    if n.kind == N_IDENT {
+        c.assign_ident(n, v, n.pos)?
+        return
+    }
+    if n.kind == N_MEMBER {
+        let mark = c.top
+        if c.p.nodes[n.a.to_u64()].kind == N_SUPER { fail c.err("assignment to super properties is not supported", n.pos) }
+        let o = c.expr_any(n.a)?
+        if (n.flags & NF_PRIVATE) != 0 {
+            let k = c.alloc()
+            c.load_binding(n.c, k)
+            c.op3(OP_SETELEM, v, o, k)
+        } else {
+            let ic = c.new_ic()
+            c.op3(OP_SETPROP, v, o, n.b)
+            c.w(ic)
+        }
+        c.top = mark
+        return
+    }
+    if n.kind == N_INDEX {
+        let mark = c.top
+        let o = c.expr_any(n.a)?
+        let k = c.expr_any(n.b)?
+        c.op3(OP_SETELEM, v, o, k)
+        c.top = mark
+        return
+    }
+    c.destructure(x, v, 0)?
+}
+
+fn Comp.load_binding(mut c: Comp, b: u32, dst: u32) {
+    let loc = c.r.binds[b.to_u64()].loc
+    let slot = c.r.binds[b.to_u64()].slot
+    if loc == LOC_REG {
+        if slot != dst { c.op2(OP_MOV, dst, slot) }
+    } else {
+        let d = c.env_hops(c.r.binds[b.to_u64()].scope)
+        c.op3(OP_GETENV, dst, d, slot)
+    }
+}
+
+/// Destructures v into the pattern. mode 0: assignment, 1: initialization, 2: var.
+fn Comp.destructure(mut c: Comp, x: u32, v: u32, mode: u8) fails { SyntaxErr } {
+    let n = c.p.nodes[x.to_u64()]
+    let mark = c.top
+    if n.kind == N_ASSIGN {
+        // target = default
+        let tn0 = c.p.nodes[n.a.to_u64()]
+        let dk = c.p.nodes[n.b.to_u64()].kind
+        if false && mode == 1 && tn0.kind == N_IDENT && tn0.c != NONE && c.r.binds[tn0.c.to_u64()].loc == LOC_REG && (dk == N_NUM || dk == N_STR || dk == N_NULL || dk == N_TRUE || dk == N_FALSE) {
+            // a register binding with a literal default: fill it in place
+            let r = c.r.binds[tn0.c.to_u64()].slot
+            if r != v { c.op2(OP_MOV, r, v) }
+            let j = c.jump(OP_JNOTUNDEF, r)
+            c.expr_to(n.b, r)?
+            c.patch(j)
+            return
+        }
+        let t = c.alloc()
+        c.op2(OP_MOV, t, v)
+        let j = c.jump(OP_JNOTUNDEF, t)
+        let tn = c.p.nodes[n.a.to_u64()]
+        let hint = if tn.kind == N_IDENT { tn.a } else { NONE }
+        c.expr_to_named(n.b, t, hint)?
+        c.patch(j)
+        c.destructure_target(n.a, t, mode)?
+    } else if n.kind == N_ARRAY {
+        let it = c.alloc_n(3)
+        c.op3(OP_ITERINIT, it, v, 0)
+        let t = c.alloc()
+        let cnt = n.b.to_u64()
+        for i in 0..cnt {
+            let e = c.p.lists[n.a.to_u64() + i]
+            let en = c.p.nodes[e.to_u64()]
+            if en.kind == N_SPREAD {
+                c.op2(OP_ITERREST, it, t)
+                c.destructure_target(en.a, t, mode)?
+                continue
+            }
+            let dr = c.direct_reg(e, mode)
+            if dr != NONE && dr != v {
+                c.op2(OP_ITERVAL, it, dr)
+                continue
+            }
+            c.op2(OP_ITERVAL, it, t)
+            if en.kind == N_HOLE { continue }
+            c.destructure_target(e, t, mode)?
+        }
+        c.op(OP_ITERCLOSE, it)
+    } else if n.kind == N_OBJECT {
+        c.op(OP_TOOBJ, v)
+        let cnt = n.b.to_u64()
+        let has_rest = false
+        for i in 0..cnt {
+            let pn = c.p.nodes[c.p.lists[n.a.to_u64() + i].to_u64()]
+            if pn.op == PK_SPREAD { has_rest = true }
+        }
+        let keys: u32 = if has_rest { c.alloc_n(cnt.to_u32()) } else { 0 }
+        let t = c.alloc()
+        for i in 0..cnt {
+            let pn = c.p.nodes[c.p.lists[n.a.to_u64() + i].to_u64()]
+            if pn.op == PK_SPREAD {
+                c.op3(OP_COPYREST, t, v, keys)
+                c.w(i.to_u32())
+                c.destructure_target(pn.b, t, mode)?
+                continue
+            }
+            if (pn.flags & NF_COMPUTED) != 0 {
+                let kr = c.alloc()
+                c.expr_to(pn.a, kr)?
+                c.op2(OP_TOKEY, kr, kr)
+                if has_rest { c.op2(OP_MOV, keys + i.to_u32(), kr) }
+                c.op3(OP_GETELEM, t, v, kr)
+            } else {
+                let key = c.p.nodes[pn.a.to_u64()].a
+                if has_rest {
+                    c.op2(OP_LOADK, keys + i.to_u32(), c.katom(key))
+                }
+                let dr = if pn.op == PK_SHORT_INIT { NONE } else { c.direct_reg(pn.b, mode) }
+                if dr == v { dr = NONE }
+                let ic = c.new_ic()
+                c.op3(if key == AT_LENGTH { OP_GETLEN } else { OP_GETPROP }, if dr != NONE { dr } else { t }, v, key)
+                c.w(ic)
+                if dr != NONE { continue }
+            }
+            if pn.op == PK_SHORT_INIT {
+                let j = c.jump(OP_JNOTUNDEF, t)
+                let hint = c.p.nodes[pn.b.to_u64()].a
+                c.expr_to_named(pn.c, t, hint)?
+                c.patch(j)
+            }
+            c.destructure_target(pn.b, t, mode)?
+        }
+    } else {
+        c.destructure_target(x, v, mode)?
+    }
+    c.top = mark
+}
+
+/// When initializing (mode 1) a plain name that lives in a register: that register, else NONE.
+fn Comp.direct_reg(c: Comp, x: u32, mode: u8) -> u32 {
+    if mode != 1 { return NONE }
+    let n = c.p.nodes[x.to_u64()]
+    if n.kind != N_IDENT || n.c == NONE { return NONE }
+    if c.r.binds[n.c.to_u64()].loc != LOC_REG { return NONE }
+    c.r.binds[n.c.to_u64()].slot
+}
+
+fn Comp.destructure_target(mut c: Comp, x: u32, v: u32, mode: u8) fails { SyntaxErr } {
+    let n = c.p.nodes[x.to_u64()]
+    if n.kind == N_IDENT {
+        if mode == 1 && n.c != NONE {
+            c.store_binding_init(n.c, v)
+        } else {
+            c.assign_ident(n, v, n.pos)?
+        }
+        return
+    }
+    if n.kind == N_MEMBER || n.kind == N_INDEX {
+        c.assign_pattern(x, v)?
+        return
+    }
+    c.destructure(x, v, mode)?
+}
+
+// ---------------------------------------------------------------- expressions
+
+/// Evaluates for side effects only.
+fn Comp.expr_effect(mut c: Comp, x: u32) fails { SyntaxErr } {
+    let n = c.p.nodes[x.to_u64()]
+    let mark = c.top
+    if n.kind == N_UPDATE {
+        let r = c.ident_reg(n.a)
+        if r != NONE {
+            c.op2(if n.op == P_INC { OP_INC } else { OP_DEC }, r, r)
+            return
+        }
+    }
+    if n.kind == N_ASSIGN {
+        c.assign(x, NONE)?
+        c.top = mark
+        return
+    }
+    if n.kind == N_SEQ {
+        for i in 0..n.b.to_u64() {
+            c.expr_effect(c.p.lists[n.a.to_u64() + i])?
+        }
+        return
+    }
+    let t = c.alloc()
+    c.expr_to(x, t)?
+    c.top = mark
+}
+
+/// Evaluates into some register: a local's own register when possible.
+fn Comp.expr_any(mut c: Comp, x: u32) -> u32 fails { SyntaxErr } {
+    let r = c.ident_reg(x)
+    if r != NONE { return r }
+    let t = c.alloc()
+    c.expr_to(x, t)?
+    t
+}
+
+fn Comp.expr_to_named(mut c: Comp, x: u32, dst: u32, name: u32) fails { SyntaxErr } {
+    let n = c.p.nodes[x.to_u64()]
+    if n.kind == N_FUNC {
+        c.func_expr(x, dst, name, NONE)?
+        return
+    }
+    if n.kind == N_CLASS && name != NONE && c.p.classes[n.a.to_u64()].name == NONE {
+        c.p.classes[n.a.to_u64()].name = name
+        c.class_expr(x, dst)?
+        c.p.classes[n.a.to_u64()].name = NONE
+        return
+    }
+    c.expr_to(x, dst)?
+}
+
+fn Comp.load_this(mut c: Comp, dst: u32, check: bool) fails { SyntaxErr } {
+    let fl = c.p.funcs[c.f.to_u64()].flags
+    if c.is_program {
+        c.op2(OP_MOV, dst, 0)
+        return
+    }
+    let b = c.lookup_this_binding()
+    if b == NONE {
+        c.op2(OP_MOV, dst, 0)
+    } else {
+        c.load_binding(b, dst)
+    }
+    let foreign = b != NONE && c.r.scopes[c.r.binds[b.to_u64()].scope.to_u64()].func != c.f
+    if check && ((fl & FN_DERIVED) != 0 || foreign) {
+        c.op(OP_THISCHECK, dst)
+    }
+}
+
+fn Comp.lookup_this_binding(c: Comp) -> u32 {
+    let s = c.scope
+    while s != NONE {
+        for b in c.r.scopes[s.to_u64()].bindings {
+            if c.r.binds[b.to_u64()].kind == BK_THIS { return b }
+        }
+        let kind = c.r.scopes[s.to_u64()].kind
+        let func = c.r.scopes[s.to_u64()].func
+        if kind == SK_FUNC && (c.p.funcs[func.to_u64()].flags & FN_ARROW) == 0 { return NONE }
+        s = c.r.scopes[s.to_u64()].parent
+    }
+    NONE
+}
+
+/// Does compiling x into a register write it before all of x's operands are read?
+/// (Such values must not go straight into a variable's own register.)
+fn Comp.writes_early(c: Comp, x: u32) -> bool {
+    let n = c.p.nodes[x.to_u64()]
+    let k = n.kind
+    if k == N_LOGICAL || k == N_ARRAY || k == N_OBJECT || k == N_CLASS { return true }
+    if k == N_COND { return c.writes_early(n.b) || c.writes_early(n.c) }
+    if k == N_PAREN || k == N_CHAIN { return c.writes_early(n.a) }
+    if k == N_ASSIGN { return c.writes_early(n.b) }
+    if k == N_SEQ {
+        let cnt = n.b.to_u64()
+        if cnt == 0 { return false }
+        return c.writes_early(c.p.lists[n.a.to_u64() + cnt - 1])
+    }
+    false
+}
+
+pub fn Comp.expr_to(mut c: Comp, x: u32, dst: u32) fails { SyntaxErr } {
+    let n = c.p.nodes[x.to_u64()]
+    let k = n.kind
+    let mark = c.top
+    if k == N_NUM {
+        c.op2(OP_LOADK, dst, c.knum(n.num))
+    } else if k == N_STR {
+        c.op2(OP_LOADK, dst, c.katom(n.a))
+    } else if k == N_IDENT {
+        c.mark(n.pos)
+        c.load_ident(x, dst)?
+    } else if k == N_THIS {
+        if n.c == NONE {
+            c.op2(OP_MOV, dst, 0)
+        } else {
+            c.load_binding(n.c, dst)
+            let fl = c.p.funcs[c.f.to_u64()].flags
+            let own = c.r.scopes[c.r.binds[n.c.to_u64()].scope.to_u64()].func == c.f
+            if (fl & FN_DERIVED) != 0 || !own { c.op(OP_THISCHECK, dst) }
+        }
+    } else if k == N_NULL {
+        c.op(OP_NULL, dst)
+    } else if k == N_TRUE {
+        c.op(OP_TRUE, dst)
+    } else if k == N_FALSE {
+        c.op(OP_FALSE, dst)
+    } else if k == N_PAREN {
+        c.expr_to(n.a, dst)?
+    } else if k == N_TEMPLATE {
+        c.template(n, dst)?
+    } else if k == N_TAGGED {
+        c.tagged(n, dst)?
+    } else if k == N_REGEX {
+        c.mark(n.pos)
+        c.op3(OP_REGEX, dst, n.a, n.b)
+    } else if k == N_ARRAY {
+        c.array_lit(n, dst)?
+    } else if k == N_OBJECT {
+        c.object_lit(n, dst)?
+    } else if k == N_FUNC {
+        c.func_expr(x, dst, NONE, NONE)?
+    } else if k == N_CLASS {
+        c.class_expr(x, dst)?
+    } else if k == N_UNARY {
+        c.unary(n, dst)?
+    } else if k == N_UPDATE {
+        c.update(n, dst)?
+    } else if k == N_BINARY {
+        let kop = c.const_arith(n.op, n.b)
+        if kop != OP_NOP {
+            let a = c.expr_any(n.a)?
+            c.mark(n.pos)
+            c.op3(kop, dst, a, c.knum(c.p.nodes[c.strip_paren(n.b).to_u64()].num))
+            c.top = mark
+            return
+        }
+        let a = c.expr_any(n.a)?
+        let b = c.expr_any(n.b)?
+        c.mark(n.pos)
+        c.op3(binop_code(n.op), dst, a, b)
+    } else if k == N_LOGICAL {
+        c.expr_to(n.a, dst)?
+        let j = if n.op == P_AND { c.jump(OP_JF, dst) } else if n.op == P_OR { c.jump(OP_JT, dst) } else { c.jump(OP_JNOTNULLISH, dst) }
+        c.top = mark
+        c.expr_to(n.b, dst)?
+        c.patch(j)
+    } else if k == N_COND {
+        let fl = c.jump_false(n.a)?
+        c.top = mark
+        c.expr_to(n.b, dst)?
+        let j = c.jump(OP_JMP, 0)
+        c.patch_all(fl)
+        c.expr_to(n.c, dst)?
+        c.patch(j)
+    } else if k == N_ASSIGN {
+        c.assign(x, dst)?
+    } else if k == N_SEQ {
+        let cnt = n.b.to_u64()
+        for i in 0..cnt {
+            let e = c.p.lists[n.a.to_u64() + i]
+            if i + 1 == cnt { c.expr_to(e, dst)? } else { c.expr_effect(e)? }
+        }
+    } else if k == N_MEMBER {
+        c.member(n, dst)?
+    } else if k == N_INDEX {
+        let o = c.expr_any(n.a)?
+        if (n.flags & NF_OPTIONAL) != 0 { c.chain.push(c.jump(OP_JNULLISH, o)) }
+        // o[i + k] with i in a register: one instruction
+        let kn = c.p.nodes[c.strip_paren(n.b).to_u64()]
+        if kn.kind == N_BINARY && kn.op == P_PLUS && c.p.nodes[c.strip_paren(kn.b).to_u64()].kind == N_NUM {
+            let ir = c.ident_reg(kn.a)
+            if ir != NONE {
+                let kv = c.p.nodes[c.strip_paren(kn.b).to_u64()].num
+                c.mark(n.pos)
+                c.op3(OP_GETELEMK, dst, o, ir)
+                c.w(c.knum(kv))
+                c.top = mark
+                return
+            }
+        }
+        let key = c.expr_any(n.b)?
+        c.mark(n.pos)
+        c.op3(OP_GETELEM, dst, o, key)
+    } else if k == N_CHAIN {
+        let saved = std.mem.take(mut c.chain)
+        c.expr_to(n.a, dst)?
+        let exits = std.mem.replace(mut c.chain, saved)
+        if exits.len() > 0 {
+            let j = c.jump(OP_JMP, 0)
+            c.patch_all(exits)
+            c.op(OP_UNDEF, dst)
+            c.patch(j)
+        }
+    } else if k == N_CALL {
+        c.call(n, dst)?
+    } else if k == N_NEW {
+        c.new_expr(n, dst)?
+    } else if k == N_SPREAD {
+        fail c.err("Unexpected token '...'", n.pos)
+    } else if k == N_YIELD {
+        c.yield_expr(n, dst)?
+    } else if k == N_AWAIT {
+        let v = c.expr_any(n.a)?
+        c.mark(n.pos)
+        c.op2(OP_AWAIT, dst, v)
+    } else if k == N_NEWTARGET {
+        if n.c == NONE {
+            c.op(OP_UNDEF, dst)
+        } else {
+            c.load_binding(n.c, dst)
+        }
+    } else if k == N_SUPER {
+        fail c.err("'super' keyword unexpected here", n.pos)
+    } else if k == N_HOLE {
+        c.op(OP_UNDEF, dst)
+    } else {
+        fail c.err("unsupported expression", n.pos)
+    }
+    c.top = mark
+}
+
+fn Comp.strip_paren(c: Comp, x: u32) -> u32 {
+    let y = x
+    while c.p.nodes[y.to_u64()].kind == N_PAREN { y = c.p.nodes[y.to_u64()].a }
+    y
+}
+
+/// The constant-operand opcode for `a op k` with k a number literal, or OP_NOP.
+fn Comp.const_arith(c: Comp, op: u8, b: u32) -> u32 {
+    if c.p.nodes[c.strip_paren(b).to_u64()].kind != N_NUM { return OP_NOP }
+    if op == P_PLUS { return OP_ADDK }
+    if op == P_MINUS { return OP_SUBK }
+    if op == P_STAR { return OP_MULK }
+    if op == P_SLASH { return OP_DIVK }
+    OP_NOP
+}
+
+/// An expression that cannot assign to a register local (no assignment, update or call).
+fn Comp.no_writes(c: Comp, x: u32) -> bool {
+    let n = c.p.nodes[x.to_u64()]
+    let k = n.kind
+    if k == N_NUM || k == N_STR || k == N_IDENT || k == N_THIS || k == N_NULL || k == N_TRUE || k == N_FALSE { return true }
+    if k == N_PAREN { return c.no_writes(n.a) }
+    if k == N_MEMBER { return (n.flags & NF_PRIVATE) == 0 && c.p.nodes[n.a.to_u64()].kind != N_SUPER && c.no_writes(n.a) }
+    if k == N_INDEX { return c.p.nodes[n.a.to_u64()].kind != N_SUPER && c.no_writes(n.a) && c.no_writes(n.b) }
+    if k == N_BINARY { return c.no_writes(n.a) && c.no_writes(n.b) }
+    false
+}
+
+fn binop_code(op: u8) -> u32 {
+    if op == P_PLUS { return OP_ADD }
+    if op == P_MINUS { return OP_SUB }
+    if op == P_STAR { return OP_MUL }
+    if op == P_SLASH { return OP_DIV }
+    if op == P_PERCENT { return OP_MOD }
+    if op == P_STARSTAR { return OP_POW }
+    if op == P_AMP { return OP_BITAND }
+    if op == P_PIPE { return OP_BITOR }
+    if op == P_CARET { return OP_BITXOR }
+    if op == P_SHL { return OP_SHL }
+    if op == P_SAR { return OP_SAR }
+    if op == P_SHR { return OP_SHR }
+    if op == P_EQ { return OP_EQ }
+    if op == P_NE { return OP_NE }
+    if op == P_SEQ { return OP_SEQ }
+    if op == P_SNE { return OP_SNE }
+    if op == P_LT { return OP_LT }
+    if op == P_LE { return OP_LE }
+    if op == P_GT { return OP_GT }
+    if op == P_GE { return OP_GE }
+    if op == P_IN { return OP_IN }
+    if op == P_INSTANCEOF { return OP_INSTANCEOF }
+    OP_NOP
+}
+
+/// Jumps taken when the condition is false; falls through when true.
+fn Comp.jump_false(mut c: Comp, x: u32) -> Vec<u64> fails { SyntaxErr } {
+    let n = c.p.nodes[x.to_u64()]
+    if n.kind == N_PAREN { return c.jump_false(n.a)? }
+    if n.kind == N_UNARY && n.op == P_BANG { return c.jump_true(n.a)? }
+    if n.kind == N_LOGICAL && n.op == P_AND {
+        let l = c.jump_false(n.a)?
+        let r = c.jump_false(n.b)?
+        for j in r { l.push(j) }
+        return l
+    }
+    if n.kind == N_LOGICAL && n.op == P_OR {
+        let t = c.jump_true(n.a)?
+        let f = c.jump_false(n.b)?
+        c.patch_all(t)
+        return f
+    }
+    if n.kind == N_BINARY && (n.op == P_LT || n.op == P_LE || n.op == P_GT || n.op == P_GE) {
+        let mark = c.top
+        let a = c.expr_any(n.a)?
+        let b = c.expr_any(n.b)?
+        c.top = mark
+        c.mark(n.pos)
+        if n.op == P_LT { return [c.jump2(OP_JNLT, a, b)] }
+        if n.op == P_LE { return [c.jump2(OP_JNLE, a, b)] }
+        if n.op == P_GT { return [c.jump2(OP_JNLT, b, a)] }
+        return [c.jump2(OP_JNLE, b, a)]
+    }
+    let mark = c.top
+    let r = c.expr_any(x)?
+    c.top = mark
+    [c.jump(OP_JF, r)]
+}
+
+/// Jumps taken when the condition is true; falls through when false.
+fn Comp.jump_true(mut c: Comp, x: u32) -> Vec<u64> fails { SyntaxErr } {
+    let n = c.p.nodes[x.to_u64()]
+    if n.kind == N_PAREN { return c.jump_true(n.a)? }
+    if n.kind == N_UNARY && n.op == P_BANG { return c.jump_false(n.a)? }
+    if n.kind == N_LOGICAL && n.op == P_OR {
+        let l = c.jump_true(n.a)?
+        let r = c.jump_true(n.b)?
+        for j in r { l.push(j) }
+        return l
+    }
+    if n.kind == N_LOGICAL && n.op == P_AND {
+        let f = c.jump_false(n.a)?
+        let t = c.jump_true(n.b)?
+        c.patch_all(f)
+        return t
+    }
+    if n.kind == N_BINARY && (n.op == P_LT || n.op == P_LE || n.op == P_GT || n.op == P_GE) {
+        let mark = c.top
+        let a = c.expr_any(n.a)?
+        let b = c.expr_any(n.b)?
+        c.top = mark
+        c.mark(n.pos)
+        if n.op == P_LT { return [c.jump2(OP_JLT, a, b)] }
+        if n.op == P_LE { return [c.jump2(OP_JLE, a, b)] }
+        if n.op == P_GT { return [c.jump2(OP_JLT, b, a)] }
+        return [c.jump2(OP_JLE, b, a)]
+    }
+    let mark = c.top
+    let r = c.expr_any(x)?
+    c.top = mark
+    [c.jump(OP_JT, r)]
+}
+
+fn Comp.unary(mut c: Comp, n: Node, dst: u32) fails { SyntaxErr } {
+    let op = n.op
+    if op == 1 {
+        // typeof: an undeclared global gives "undefined"
+        let an = c.p.nodes[n.a.to_u64()]
+        if an.kind == N_IDENT && (an.c == NONE || c.r.binds[an.c.to_u64()].loc == LOC_GLOBAL) {
+            c.op2(OP_TYPEOFGLOBAL, dst, an.a)
+            c.op2(OP_TYPEOF, dst, dst)
+            return
+        }
+        let v = c.expr_any(n.a)?
+        c.op2(OP_TYPEOF, dst, v)
+        return
+    }
+    if op == 2 {
+        c.expr_effect(n.a)?
+        c.op(OP_UNDEF, dst)
+        return
+    }
+    if op == 3 {
+        let an = c.p.nodes[n.a.to_u64()]
+        let mode: u32 = if c.strict { 1 } else { 0 }
+        if an.kind == N_MEMBER {
+            let o = c.expr_any(an.a)?
+            c.mark(n.pos)
+            c.op3(OP_DELPROP, dst, o, an.b)
+            c.w(mode)
+        } else if an.kind == N_INDEX {
+            let o = c.expr_any(an.a)?
+            let k = c.expr_any(an.b)?
+            c.mark(n.pos)
+            c.op3(OP_DELELEM, dst, o, k)
+            c.w(mode)
+        } else if an.kind == N_IDENT {
+            if c.strict { fail c.err("Delete of an unqualified identifier in strict mode.", n.pos) }
+            c.op(OP_FALSE, dst)
+        } else {
+            c.expr_effect(n.a)?
+            c.op(OP_TRUE, dst)
+        }
+        return
+    }
+    let v = c.expr_any(n.a)?
+    c.mark(n.pos)
+    if op == P_BANG { c.op2(OP_NOT, dst, v) }
+    else if op == P_MINUS { c.op2(OP_NEG, dst, v) }
+    else if op == P_PLUS { c.op2(OP_TONUM, dst, v) }
+    else if op == P_TILDE { c.op2(OP_BITNOT, dst, v) }
+}
+
+fn Comp.update(mut c: Comp, n: Node, dst: u32) fails { SyntaxErr } {
+    let prefix = (n.flags & NF_PREFIX) != 0
+    let code = if n.op == P_INC { OP_INC } else { OP_DEC }
+    let t = n.a
+    let tn = c.p.nodes[t.to_u64()]
+    let mark = c.top
+    if tn.kind == N_IDENT {
+        let old = c.alloc()
+        c.load_ident(t, old)?
+        c.op2(OP_TONUM, old, old)
+        let nv = c.alloc()
+        c.op2(code, nv, old)
+        c.assign_ident(tn, nv, tn.pos)?
+        c.op2(OP_MOV, dst, if prefix { nv } else { old })
+    } else if tn.kind == N_MEMBER {
+        let o = c.expr_any(tn.a)?
+        let old = c.alloc()
+        let ic = c.new_ic()
+        c.mark(n.pos)
+        c.op3(OP_GETPROP, old, o, tn.b)
+        c.w(ic)
+        c.op2(OP_TONUM, old, old)
+        let nv = c.alloc()
+        c.op2(code, nv, old)
+        let ic2 = c.new_ic()
+        c.op3(OP_SETPROP, nv, o, tn.b)
+        c.w(ic2)
+        c.op2(OP_MOV, dst, if prefix { nv } else { old })
+    } else if tn.kind == N_INDEX {
+        let o = c.expr_any(tn.a)?
+        let k = c.alloc()
+        c.expr_to(tn.b, k)?
+        c.op2(OP_TOKEY, k, k)
+        let old = c.alloc()
+        c.mark(n.pos)
+        c.op3(OP_GETELEM, old, o, k)
+        c.op2(OP_TONUM, old, old)
+        let nv = c.alloc()
+        c.op2(code, nv, old)
+        c.op3(OP_SETELEM, nv, o, k)
+        c.op2(OP_MOV, dst, if prefix { nv } else { old })
+    } else {
+        fail c.err("Invalid left-hand side expression in postfix operation", n.pos)
+    }
+    c.top = mark
+}
+
+/// Assignment expression. dst NONE: value unused.
+fn Comp.assign(mut c: Comp, x: u32, dst: u32) fails { SyntaxErr } {
+    let n = c.p.nodes[x.to_u64()]
+    let tn = c.p.nodes[n.a.to_u64()]
+    let mark = c.top
+    let op = n.op
+    if op == P_ASSIGN {
+        if tn.kind == N_IDENT {
+            let b = tn.c
+            if b != NONE {
+                let bi = b.to_u64()
+                let kind = c.r.binds[bi].kind
+                if c.r.binds[bi].loc == LOC_REG && !c.r.binds[bi].tdz && kind != BK_CONST && kind != BK_INNERCLASS && kind != BK_SELF && !c.writes_early(n.b) {
+                    let r = c.r.binds[bi].slot
+                    c.expr_to_named(n.b, r, tn.a)?
+                    if dst != NONE && dst != r { c.op2(OP_MOV, dst, r) }
+                    return
+                }
+            }
+            let v = if dst != NONE { dst } else { c.alloc() }
+            c.expr_to_named(n.b, v, tn.a)?
+            c.mark(n.pos)
+            c.assign_ident(tn, v, n.pos)?
+            c.top = mark
+            return
+        }
+        if tn.kind == N_MEMBER {
+            if c.p.nodes[tn.a.to_u64()].kind == N_SUPER { fail c.err("assignment to super properties is not supported", n.pos) }
+            let o = c.expr_any(tn.a)?
+            let v = if dst != NONE { dst } else { c.alloc() }
+            c.expr_to(n.b, v)?
+            c.mark(n.pos)
+            if (tn.flags & NF_PRIVATE) != 0 {
+                let k = c.alloc()
+                c.load_binding(tn.c, k)
+                c.op3(OP_SETELEM, v, o, k)
+            } else {
+                let ic = c.new_ic()
+                c.op3(OP_SETPROP, v, o, tn.b)
+                c.w(ic)
+            }
+            c.top = mark
+            return
+        }
+        if tn.kind == N_INDEX {
+            let o = c.expr_any(tn.a)?
+            let k = c.expr_any(tn.b)?
+            let v = if dst != NONE { dst } else { c.alloc() }
+            c.expr_to(n.b, v)?
+            c.mark(n.pos)
+            c.op3(OP_SETELEM, v, o, k)
+            c.top = mark
+            return
+        }
+        // destructuring assignment
+        let v = if dst != NONE { dst } else { c.alloc() }
+        c.expr_to(n.b, v)?
+        c.assign_pattern(n.a, v)?
+        c.top = mark
+        return
+    }
+    // compound and logical assignment
+    let base = op - ASSIGN_OFFSET
+    let logical = base == P_AND || base == P_OR || base == P_NULLISH
+    if !logical && tn.kind == N_IDENT && tn.c != NONE {
+        // a register local updated in place
+        let bi = tn.c.to_u64()
+        let kind = c.r.binds[bi].kind
+        if c.r.binds[bi].loc == LOC_REG && !c.r.binds[bi].tdz && kind != BK_CONST && kind != BK_INNERCLASS && kind != BK_SELF && c.no_writes(n.b) {
+            let r = c.r.binds[bi].slot
+            let kop = c.const_arith(base, n.b)
+            if kop != OP_NOP {
+                c.mark(n.pos)
+                c.op3(kop, r, r, c.knum(c.p.nodes[c.strip_paren(n.b).to_u64()].num))
+            } else {
+                let rb = c.expr_any(n.b)?
+                c.mark(n.pos)
+                c.op3(binop_code(base), r, r, rb)
+            }
+            if dst != NONE && dst != r { c.op2(OP_MOV, dst, r) }
+            c.top = mark
+            return
+        }
+    }
+    let v = if dst != NONE { dst } else { c.alloc() }
+    let o: u32 = NONE
+    let k: u32 = NONE
+    if tn.kind == N_IDENT {
+        c.load_ident(n.a, v)?
+    } else if tn.kind == N_MEMBER {
+        o = c.expr_any(tn.a)?
+        let ic = c.new_ic()
+        c.mark(n.pos)
+        c.op3(OP_GETPROP, v, o, tn.b)
+        c.w(ic)
+    } else {
+        o = c.expr_any(tn.a)?
+        k = c.alloc()
+        c.expr_to(tn.b, k)?
+        c.op2(OP_TOKEY, k, k)
+        c.mark(n.pos)
+        c.op3(OP_GETELEM, v, o, k)
+    }
+    let skip: u64 = std.u64.MAX
+    if logical {
+        skip = if base == P_AND { c.jump(OP_JF, v) } else if base == P_OR { c.jump(OP_JT, v) } else { c.jump(OP_JNOTNULLISH, v) }
+        let hint = if tn.kind == N_IDENT { tn.a } else { NONE }
+        c.expr_to_named(n.b, v, hint)?
+    } else {
+        let r = c.expr_any(n.b)?
+        c.mark(n.pos)
+        c.op3(binop_code(base), v, v, r)
+    }
+    if tn.kind == N_IDENT {
+        c.assign_ident(tn, v, n.pos)?
+    } else if tn.kind == N_MEMBER {
+        let ic = c.new_ic()
+        c.op3(OP_SETPROP, v, o, tn.b)
+        c.w(ic)
+    } else {
+        c.op3(OP_SETELEM, v, o, k)
+    }
+    if skip != std.u64.MAX { c.patch(skip) }
+    c.top = mark
+}
+
+fn Comp.member(mut c: Comp, n: Node, dst: u32) fails { SyntaxErr } {
+    let on = c.p.nodes[n.a.to_u64()]
+    if on.kind == N_SUPER {
+        let home = c.alloc()
+        c.load_binding(on.c, home)
+        let key = c.alloc()
+        c.op2(OP_LOADK, key, c.katom(n.b))
+        let th = c.alloc()
+        c.load_this(th, true)?
+        c.mark(n.pos)
+        c.op3(OP_GETSUPER, dst, home, key)
+        c.w(th)
+        return
+    }
+    let o = c.expr_any(n.a)?
+    if (n.flags & NF_OPTIONAL) != 0 { c.chain.push(c.jump(OP_JNULLISH, o)) }
+    c.mark(n.pos)
+    if (n.flags & NF_PRIVATE) != 0 {
+        let k = c.alloc()
+        c.load_binding(n.c, k)
+        c.op3(OP_GETELEM, dst, o, k)
+        return
+    }
+    let ic = c.new_ic()
+    c.op3(if n.b == AT_LENGTH { OP_GETLEN } else { OP_GETPROP }, dst, o, n.b)
+    c.w(ic)
+}
+
+fn Comp.has_spread(c: Comp, list: u32, n: u32) -> bool {
+    for i in 0..n.to_u64() {
+        if c.p.nodes[c.p.lists[list.to_u64() + i].to_u64()].kind == N_SPREAD { return true }
+    }
+    false
+}
+
+/// Builds an array of the arguments into register arr.
+fn Comp.args_array(mut c: Comp, list: u32, n: u32, arr: u32) fails { SyntaxErr } {
+    c.op2(OP_NEWARR, arr, n)
+    if c.top <= arr { c.top = arr + 1 }
+    for i in 0..n.to_u64() {
+        let e = c.p.lists[list.to_u64() + i]
+        let en = c.p.nodes[e.to_u64()]
+        let mark = c.top
+        if en.kind == N_SPREAD {
+            let v = c.expr_any(en.a)?
+            c.op2(OP_ARRSPREAD, arr, v)
+        } else {
+            let v = c.expr_any(e)?
+            c.op2(OP_ARRPUSH, arr, v)
+        }
+        c.top = mark
+    }
+}
+
+fn Comp.call_args(mut c: Comp, list: u32, n: u32) fails { SyntaxErr } {
+    for i in 0..n.to_u64() {
+        let r = c.alloc()
+        c.expr_to(c.p.lists[list.to_u64() + i], r)?
+    }
+}
+
+fn Comp.call(mut c: Comp, n: Node, dst: u32) fails { SyntaxErr } {
+    let callee = c.p.nodes[n.a.to_u64()]
+    let spread = c.has_spread(n.b, n.c)
+    let argc = n.c
+    if callee.kind == N_SUPER {
+        let base = c.alloc_n(2)
+        c.op(OP_CALLEE, base)
+        c.load_binding(callee.b, base + 1)
+        if spread {
+            c.args_array(n.b, n.c, base + 2)?
+            c.mark(n.pos)
+            c.op2(OP_SUPERCALLSPREAD, dst, base)
+        } else {
+            c.top = base + 2
+            c.call_args(n.b, n.c)?
+            c.mark(n.pos)
+            c.op3(OP_SUPERCALL, dst, base, argc)
+        }
+        // bind this, then run field initializers
+        let tb = callee.d
+        if tb != NONE { c.store_binding_init(tb, dst) }
+        c.op2(OP_MOV, 0, dst)
+        c.op(OP_INITFIELDS, dst)
+        return
+    }
+    let base = c.alloc_n(2)
+    let optional_call = (n.flags & NF_OPTIONAL) != 0
+    let callee_is_super_member = callee.kind == N_MEMBER && c.p.nodes[callee.a.to_u64()].kind == N_SUPER
+    if callee.kind == N_MEMBER && !callee_is_super_member && (callee.flags & NF_PRIVATE) == 0 && !spread && !optional_call {
+        let mk = c.math_index(callee)
+        if mk != NONE && (argc == 1 || argc == 2) {
+            // Math.f(x) and Math.f(x, y) read their arguments where they are
+            let xr = c.expr_any(c.p.lists[n.b.to_u64()])?
+            let yr = if argc == 2 { c.expr_any(c.p.lists[n.b.to_u64() + 1])? } else { xr }
+            let ic = c.new_ic()
+            c.mark(n.pos)
+            c.op3(OP_MATH2, dst, xr, yr)
+            c.w(argc)
+            c.w(mk)
+            c.w(c.p.nodes[callee.a.to_u64()].a)
+            c.w(ic)
+            return
+        }
+        if mk != NONE {
+            // Math.f(args): one instruction while Math and f are the original ones
+            c.top = base + 2
+            c.call_args(n.b, n.c)?
+            let ic = c.new_ic()
+            c.mark(n.pos)
+            c.op3(OP_MATHCALL, dst, base, argc)
+            c.w(mk)
+            c.w(c.p.nodes[callee.a.to_u64()].a)
+            c.w(ic)
+            return
+        }
+        c.expr_to(callee.a, base + 1)?
+        if (callee.flags & NF_OPTIONAL) != 0 { c.chain.push(c.jump(OP_JNULLISH, base + 1)) }
+        c.top = base + 2
+        c.call_args(n.b, n.c)?
+        let ic = c.new_ic()
+        c.mark(n.pos)
+        c.op3(OP_CALLM, dst, base, argc)
+        c.w(callee.b)
+        c.w(ic)
+        return
+    }
+    if callee_is_super_member {
+        c.member(callee, base)?
+        c.load_this(base + 1, true)?
+    } else if callee.kind == N_MEMBER || callee.kind == N_INDEX {
+        c.expr_to(callee.a, base + 1)?
+        if (callee.flags & NF_OPTIONAL) != 0 { c.chain.push(c.jump(OP_JNULLISH, base + 1)) }
+        c.top = base + 2
+        c.mark(callee.pos)
+        if callee.kind == N_MEMBER && (callee.flags & NF_PRIVATE) != 0 {
+            let k = c.alloc()
+            c.load_binding(callee.c, k)
+            c.op3(OP_GETELEM, base, base + 1, k)
+        } else if callee.kind == N_MEMBER {
+            let ic = c.new_ic()
+            c.op3(OP_GETPROP, base, base + 1, callee.b)
+            c.w(ic)
+        } else {
+            let k = c.expr_any(callee.b)?
+            c.op3(OP_GETELEM, base, base + 1, k)
+        }
+    } else {
+        if callee.kind == N_PAREN {
+            // (a.b)() keeps this; (0, a.b)() does not
+            let pn = c.p.nodes[callee.a.to_u64()]
+            if pn.kind == N_MEMBER || pn.kind == N_INDEX {
+                let synth = Node { kind: N_CALL, flags: n.flags, a: callee.a, b: n.b, c: n.c, pos: n.pos }
+                c.top = base
+                c.call(synth, dst)?
+                return
+            }
+        }
+        if !optional_call && !spread && c.try_inline(n, dst)? {
+            c.top = base
+            return
+        }
+        c.expr_to(n.a, base)?
+        c.op(OP_UNDEF, base + 1)
+    }
+    if optional_call { c.chain.push(c.jump(OP_JNULLISH, base)) }
+    c.top = base + 2
+    if spread {
+        c.args_array(n.b, n.c, base + 2)?
+        c.mark(n.pos)
+        c.op2(OP_CALLSPREAD, dst, base)
+        return
+    }
+    c.call_args(n.b, n.c)?
+    c.mark(n.pos)
+    c.op3(OP_CALL, dst, base, argc)
+}
+
+fn Comp.new_expr(mut c: Comp, n: Node, dst: u32) fails { SyntaxErr } {
+    let base = c.alloc_n(2)
+    c.expr_to(n.a, base)?
+    c.top = base + 2
+    if c.has_spread(n.b, n.c) {
+        c.args_array(n.b, n.c, base + 2)?
+        c.mark(n.pos)
+        c.op2(OP_NEWSPREAD, dst, base)
+        return
+    }
+    c.call_args(n.b, n.c)?
+    c.mark(n.pos)
+    c.op3(OP_NEW, dst, base, n.c)
+}
+
+fn Comp.template(mut c: Comp, n: Node, dst: u32) fails { SyntaxErr } {
+    let cnt = n.b.to_u64()
+    if cnt == 1 {
+        c.op2(OP_LOADK, dst, c.katom(c.p.lists[n.a.to_u64()]))
+        return
+    }
+    let parts = c.alloc_n(cnt.to_u32())
+    let used: u32 = 0
+    for i in 0..cnt {
+        let x = c.p.lists[n.a.to_u64() + i]
+        if i % 2 == 0 {
+            if x == 0 { continue }
+            c.op2(OP_LOADK, parts + used, c.katom(x))
+        } else {
+            c.expr_to(x, parts + used)?
+            c.op2(OP_TOSTR, parts + used, parts + used)
+        }
+        used += 1
+    }
+    c.op3(OP_CONCAT, dst, parts, used)
+}
+
+fn Comp.tagged(mut c: Comp, n: Node, dst: u32) fails { SyntaxErr } {
+    let t = c.p.nodes[n.b.to_u64()]
+    let cnt = t.b.to_u64()
+    let site = TemplateSite {}
+    for i in 0..cnt {
+        if i % 2 == 0 {
+            site.cooked.push(c.p.lists[t.a.to_u64() + i])
+            site.raw.push(c.p.lists[t.c.to_u64() + i / 2])
+        }
+    }
+    c.g.templates.push(site)
+    let si = (c.g.templates.len() - 1).to_u32()
+    let tag = c.p.nodes[n.a.to_u64()]
+    let base = c.alloc_n(2)
+    if tag.kind == N_MEMBER && (tag.flags & NF_PRIVATE) == 0 && c.p.nodes[tag.a.to_u64()].kind != N_SUPER {
+        c.expr_to(tag.a, base + 1)?
+        let ic = c.new_ic()
+        c.op3(OP_GETPROP, base, base + 1, tag.b)
+        c.w(ic)
+    } else {
+        c.expr_to(n.a, base)?
+        c.op(OP_UNDEF, base + 1)
+    }
+    c.top = base + 2
+    let s = c.alloc()
+    c.op2(OP_TEMPLATE, s, si)
+    let argc: u32 = 1
+    for i in 0..cnt {
+        if i % 2 == 1 {
+            let r = c.alloc()
+            c.expr_to(c.p.lists[t.a.to_u64() + i], r)?
+            argc += 1
+        }
+    }
+    c.mark(n.pos)
+    c.op3(OP_CALL, dst, base, argc)
+}
+
+fn Comp.array_lit(mut c: Comp, n: Node, dst: u32) fails { SyntaxErr } {
+    let arr = c.alloc()
+    let cnt = n.b
+    c.op2(OP_NEWARR, arr, cnt)
+    for i in 0..cnt.to_u64() {
+        let e = c.p.lists[n.a.to_u64() + i]
+        let en = c.p.nodes[e.to_u64()]
+        let mark = c.top
+        if en.kind == N_HOLE {
+            c.op(OP_ARRHOLE, arr)
+        } else if en.kind == N_SPREAD {
+            let v = c.expr_any(en.a)?
+            c.mark(en.pos)
+            c.op2(OP_ARRSPREAD, arr, v)
+        } else {
+            let v = c.expr_any(e)?
+            c.op2(OP_ARRPUSH, arr, v)
+        }
+        c.top = mark
+    }
+    c.op2(OP_MOV, dst, arr)
+}
+
+fn Comp.object_lit(mut c: Comp, n: Node, dst: u32) fails { SyntaxErr } {
+    let o = c.alloc()
+    c.op(OP_NEWOBJ, o)
+    for i in 0..n.b.to_u64() {
+        let pi = c.p.lists[n.a.to_u64() + i]
+        let pn = c.p.nodes[pi.to_u64()]
+        let mark = c.top
+        if pn.op == PK_SPREAD {
+            let v = c.expr_any(pn.b)?
+            c.op2(OP_OBJSPREAD, o, v)
+            c.top = mark
+            continue
+        }
+        let computed = (pn.flags & NF_COMPUTED) != 0
+        let key_atom = if computed { NONE } else { c.p.nodes[pn.a.to_u64()].a }
+        let kr: u32 = NONE
+        if computed {
+            kr = c.alloc()
+            c.expr_to(pn.a, kr)?
+            c.op2(OP_TOKEY, kr, kr)
+        }
+        if pn.op == PK_PROTO {
+            let v = c.expr_any(pn.b)?
+            c.op2(OP_SETPROTO, o, v)
+        } else if pn.op == PK_GET || pn.op == PK_SET {
+            let f = c.alloc()
+            c.func_expr(pn.b, f, key_atom, o)?
+            if kr == NONE {
+                kr = c.alloc()
+                c.op2(OP_LOADK, kr, c.katom(key_atom))
+            }
+            c.op3(OP_DEFACCESSOR, f, o, kr)
+            c.w(if pn.op == PK_GET { 0 } else { 1 })
+            c.w(1)
+        } else {
+            let v = c.alloc()
+            if pn.op == PK_METHOD {
+                c.func_expr(pn.b, v, key_atom, o)?
+            } else {
+                c.expr_to_named(pn.b, v, key_atom)?
+            }
+            if computed {
+                c.op3(OP_DEFELEM, v, o, kr)
+                c.w(A_DATA.to_u32())
+            } else {
+                c.op3(OP_DEFPROP, v, o, key_atom)
+                c.w(A_DATA.to_u32())
+            }
+        }
+        c.top = mark
+    }
+    c.op2(OP_MOV, dst, o)
+}
+
+/// A function or arrow expression; home is the register of the home object for methods.
+fn Comp.func_expr(mut c: Comp, x: u32, dst: u32, name: u32, home: u32) fails { SyntaxErr } {
+    let fa = c.p.nodes[x.to_u64()].a
+    let fid = c.inner_func(fa, name)
+    c.op2(OP_CLOSURE, dst, fid)
+    if home != NONE { c.op2(OP_SETHOME, dst, home) }
+}
+
+fn Comp.class_expr(mut c: Comp, x: u32, dst: u32) fails { SyntaxErr } {
+    let n = c.p.nodes[x.to_u64()]
+    let ci = n.a.to_u64()
+    let cl_name = c.p.classes[ci].name
+    let heritage = c.p.classes[ci].heritage
+    let ctor_f = c.p.classes[ci].ctor
+    let members = c.p.classes[ci].members
+    let nmem = c.p.classes[ci].nmembers
+    let mark = c.top
+    let h = c.alloc()
+    if heritage != NONE { c.expr_to(heritage, h)? } else { c.op(OP_HOLE, h) }
+    let pushed = c.enter_block(x)?
+    // private names
+    let s = c.r.node_scope.lookup(x) ?? NONE
+    if s != NONE {
+        let binds = c.r.scopes[s.to_u64()].bindings.clone()
+        for b in binds {
+            if c.r.binds[b.to_u64()].kind == BK_PRIVATE {
+                let t = c.alloc()
+                c.op2(OP_NEWSYM, t, c.r.binds[b.to_u64()].name)
+                c.store_binding_init(b, t)
+            }
+        }
+    }
+    let ctor = c.alloc()
+    let has_fields = false
+    for i in 0..nmem.to_u64() {
+        let m = c.p.nodes[c.p.lists[members.to_u64() + i].to_u64()]
+        if m.op == MK_FIELD && (m.flags & NF_STATIC) == 0 { has_fields = true }
+    }
+    if ctor_f != NONE {
+        let fid = c.inner_func(ctor_f, cl_name)
+        c.g.funcs[fid.to_u64()].name = if cl_name == NONE { 0 } else { cl_name }
+        c.op2(OP_CLOSURE, ctor, fid)
+    } else {
+        let fid = c.default_ctor(heritage != NONE, cl_name)
+        c.op2(OP_CLOSURE, ctor, fid)
+    }
+    let proto = c.alloc()
+    c.op3(OP_CLASS, ctor, h, proto)
+    c.op2(OP_SETHOME, ctor, proto)
+    let fields = c.alloc()
+    if has_fields { c.op2(OP_NEWARR, fields, 0) }
+    let statics: Vec<u32> = []
+    for i in 0..nmem.to_u64() {
+        let mi = c.p.lists[members.to_u64() + i]
+        let m = c.p.nodes[mi.to_u64()]
+        let is_static = (m.flags & NF_STATIC) != 0
+        let target = if is_static { ctor } else { proto }
+        let mk = c.top
+        if m.op == MK_FIELD || m.op == MK_BLOCK {
+            if is_static {
+                statics.push(mi)
+                continue
+            }
+            // instance field: [key, initializer]
+            let k = c.member_key(m)?
+            c.op2(OP_ARRPUSH, fields, k)
+            let f = c.alloc()
+            if m.b != NONE {
+                c.func_expr(m.b, f, NONE, proto)?
+            } else {
+                c.op(OP_UNDEF, f)
+            }
+            c.op2(OP_ARRPUSH, fields, f)
+            c.top = mk
+            continue
+        }
+        let k = c.member_key(m)?
+        let name = if (m.flags & (NF_COMPUTED | NF_PRIVATE)) == 0 { c.p.nodes[m.a.to_u64()].a } else { NONE }
+        let f = c.alloc()
+        c.func_expr(m.b, f, name, target)?
+        if m.op == MK_METHOD {
+            c.op3(OP_DEFELEM, f, target, k)
+            c.w((A_W | A_C).to_u32())
+        } else {
+            c.op3(OP_DEFACCESSOR, f, target, k)
+            c.w(if m.op == MK_GET { 0 } else { 1 })
+            c.w(0)
+        }
+        c.top = mk
+    }
+    if has_fields { c.op2(OP_SETFIELDS, ctor, fields) }
+    if s != NONE && cl_name != NONE {
+        let b = c.lookup_binding(cl_name)
+        if b != NONE && c.r.binds[b.to_u64()].kind == BK_INNERCLASS { c.store_binding_init(b, ctor) }
+    }
+    // static fields and blocks, in order
+    for mi in statics {
+        let m = c.p.nodes[mi.to_u64()]
+        let mk = c.top
+        if m.op == MK_BLOCK {
+            let base = c.alloc_n(2)
+            c.func_expr(m.b, base, NONE, ctor)?
+            c.op2(OP_MOV, base + 1, ctor)
+            c.op3(OP_CALL, base, base, 0)
+        } else {
+            let k = c.member_key(m)?
+            let v = c.alloc()
+            if m.b != NONE {
+                let base = c.alloc_n(2)
+                c.func_expr(m.b, base, NONE, ctor)?
+                c.op2(OP_MOV, base + 1, ctor)
+                c.op3(OP_CALL, v, base, 0)
+            } else {
+                c.op(OP_UNDEF, v)
+            }
+            c.op3(OP_DEFINEFIELD, v, ctor, k)
+        }
+        c.top = mk
+    }
+    c.op2(OP_MOV, dst, ctor)
+    c.leave_block(x, pushed)
+    c.top = mark
+}
+
+/// Key of a class member as a value register.
+fn Comp.member_key(mut c: Comp, m: Node) -> u32 fails { SyntaxErr } {
+    let k = c.alloc()
+    if (m.flags & NF_COMPUTED) != 0 {
+        c.expr_to(m.a, k)?
+        c.op2(OP_TOKEY, k, k)
+    } else if (m.flags & NF_PRIVATE) != 0 {
+        let name = c.p.nodes[m.a.to_u64()].a
+        let b = c.lookup_binding(name)
+        c.load_binding(b, k)
+    } else {
+        c.op2(OP_LOADK, k, c.katom(c.p.nodes[m.a.to_u64()].a))
+    }
+    k
+}
+
+/// A synthesized constructor: `constructor() {}` or `constructor(...args) { super(...args) }`.
+fn Comp.default_ctor(mut c: Comp, derived: bool, name: u32) -> u32 {
+    let flags = FN_CTOR | FN_STRICT | (if derived { FN_DERIVED | RF_ARGS } else { 0 })
+    let code: Vec<u32> = []
+    let nregs: u32 = 2
+    let argsreg: u32 = NONE
+    if derived {
+        // r1 = arguments array, r2 = callee, r3 = new.target, r4 = args
+        argsreg = 1
+        code.push(OP_CALLEE | (2 << 8))
+        code.push(OP_NEWTARGET | (3 << 8))
+        code.push(OP_REST | (4 << 8))
+        code.push(0)
+        code.push(OP_SUPERCALLSPREAD | (0 << 8))
+        code.push(2)
+        code.push(OP_INITFIELDS | (0 << 8))
+        code.push(OP_RET | (0 << 8))
+        nregs = 6
+    } else {
+        code.push(OP_INITFIELDS | (0 << 8))
+        code.push(OP_RETUNDEF)
+    }
+    let start = c.g.code.len()
+    for w in code { c.g.code.push(w) }
+    c.g.funcs.push(Func { name: if name == NONE { 0 } else { name }, code_start: start, nregs, nparams: 0, length: 0, flags, argsreg, file: c.file })
+    (c.g.funcs.len() - 1).to_u32()
+}
+
+fn Comp.yield_expr(mut c: Comp, n: Node, dst: u32) fails { SyntaxErr } {
+    let v = c.alloc()
+    if n.a != NONE { c.expr_to(n.a, v)? } else { c.op(OP_UNDEF, v) }
+    c.mark(n.pos)
+    if (n.flags & NF_DELEGATE) != 0 {
+        c.op2(OP_YIELDSTAR, dst, v)
+    } else {
+        // an async generator awaits the value it yields
+        if (c.p.funcs[c.f.to_u64()].flags & FN_ASYNC) != 0 { c.op2(OP_AWAIT, v, v) }
+        c.op2(OP_YIELD, dst, v)
+    }
+    // generator.return() resumes here with a return request
+    let t = c.alloc()
+    c.op(OP_RESUMEMODE, t)
+    let j = c.jump(OP_JF, t)
+    c.unwind(0, true)?
+    c.op(OP_RET, dst)
+    c.patch(j)
+}
+
+// ---------------------------------------------------------------- inlining
+
+/// The expression an arrow function returns, when its body is just that, or NONE.
+fn Comp.arrow_result(c: Comp, f: u32) -> u32 {
+    let fd = c.p.funcs[f.to_u64()]
+    if (fd.flags & FN_ARROW) == 0 || (fd.flags & (FN_ASYNC | FN_GEN)) != 0 || fd.nbody != 1 { return NONE }
+    let st = c.p.nodes[c.p.lists[fd.body.to_u64()].to_u64()]
+    if st.kind != N_RETURN { return NONE }
+    st.a
+}
+
+/// Whether expression x can be compiled at a call site in place of the call: no this,
+/// arguments, functions, assignments or spreads.
+fn Comp.inlinable(c: Comp, x: u32, depth: u32) -> bool {
+    if depth > 40 { return false }
+    let n = c.p.nodes[x.to_u64()]
+    let k = n.kind
+    if k == N_NUM || k == N_STR || k == N_NULL || k == N_TRUE || k == N_FALSE { return true }
+    if k == N_IDENT { return n.a != AT_ARGUMENTS }
+    if k == N_PAREN { return c.inlinable(n.a, depth + 1) }
+    if k == N_UNARY { return n.op != 3 && c.inlinable(n.a, depth + 1) }  // 3: delete
+    if k == N_BINARY || k == N_LOGICAL { return c.inlinable(n.a, depth + 1) && c.inlinable(n.b, depth + 1) }
+    if k == N_COND { return c.inlinable(n.a, depth + 1) && c.inlinable(n.b, depth + 1) && c.inlinable(n.c, depth + 1) }
+    if k == N_MEMBER { return (n.flags & NF_PRIVATE) == 0 && c.p.nodes[n.a.to_u64()].kind != N_SUPER && c.inlinable(n.a, depth + 1) }
+    if k == N_INDEX { return c.p.nodes[n.a.to_u64()].kind != N_SUPER && c.inlinable(n.a, depth + 1) && c.inlinable(n.b, depth + 1) }
+    if k == N_CALL {
+        if (n.flags & NF_OPTIONAL) != 0 || c.has_spread(n.b, n.c) { return false }
+        let cal = c.p.nodes[n.a.to_u64()]
+        if cal.kind == N_SUPER { return false }
+        if !c.inlinable(n.a, depth + 1) { return false }
+        for i in 0..n.c.to_u64() {
+            if !c.inlinable(c.p.lists[n.b.to_u64() + i], depth + 1) { return false }
+        }
+        return true
+    }
+    false
+}
+
+/// Compiles a call of a const arrow function whose body is one expression by compiling that
+/// expression here, with the parameters in fresh registers. False when the call does not qualify.
+fn Comp.try_inline(mut c: Comp, n: Node, dst: u32) -> bool fails { SyntaxErr } {
+    if c.inlining.len() >= 3 { return false }
+    let callee = c.p.nodes[n.a.to_u64()]
+    if callee.kind != N_IDENT || callee.c == NONE { return false }
+    let bi = callee.c.to_u64()
+    if c.r.binds[bi].kind != BK_CONST || c.r.binds[bi].init_fn == NONE { return false }
+    let f = c.p.nodes[c.r.binds[bi].init_fn.to_u64()].a
+    if c.inlining.contains(f) { return false }
+    let e = c.arrow_result(f)
+    if e == NONE { return false }
+    let fs = c.r.func_scope.lookup(f) ?? NONE
+    if fs == NONE { return false }
+    let np = c.p.funcs[f.to_u64()].nparams.to_u64()
+    let params = c.p.funcs[f.to_u64()].params.to_u64()
+    if np > 8 { return false }
+    // plain parameters, or a parameter = literal
+    let pb: Vec<u32> = []
+    let defs: Vec<u32> = []
+    for i in 0..np {
+        let pn = c.p.nodes[c.p.lists[params + i].to_u64()]
+        let name_node = if pn.kind == N_IDENT { pn } else if pn.kind == N_ASSIGN { c.p.nodes[pn.a.to_u64()] } else { return false }
+        if name_node.kind != N_IDENT { return false }
+        if pn.kind == N_ASSIGN {
+            let dk = c.p.nodes[pn.b.to_u64()].kind
+            if dk != N_NUM && dk != N_STR && dk != N_NULL && dk != N_TRUE && dk != N_FALSE { return false }
+            defs.push(pn.b)
+        } else {
+            defs.push(NONE)
+        }
+        let b = c.r.find_in(fs, name_node.a)
+        if b == NONE || c.r.binds[b.to_u64()].captured || pb.contains(b) { return false }
+        pb.push(b)
+    }
+    if !c.inlinable(e, 0) { return false }
+    let mark = c.top
+    // reading the callee keeps its TDZ error
+    if c.r.binds[bi].tdz {
+        let t = c.alloc()
+        c.load_ident(n.a, t)?
+    }
+    let regs = c.alloc_n(np.to_u32())
+    for i in 0..n.c.to_u64() {
+        let arg = c.p.lists[n.b.to_u64() + i]
+        if i < np {
+            c.expr_to(arg, regs + i.to_u32())?
+        } else {
+            let t = c.alloc()
+            c.expr_to(arg, t)?
+        }
+    }
+    for i in 0..np {
+        let r = regs + i.to_u32()
+        if i >= n.c.to_u64() {
+            // a missing argument: the default, or undefined
+            if defs[i] != NONE { c.expr_to(defs[i], r)? } else { c.op(OP_UNDEF, r) }
+        } else if defs[i] != NONE {
+            let ak = c.p.nodes[c.p.lists[n.b.to_u64() + i].to_u64()].kind
+            if ak != N_NUM && ak != N_STR && ak != N_TRUE && ak != N_FALSE && ak != N_NULL {
+                let j = c.jump(OP_JNOTUNDEF, r)
+                c.expr_to(defs[i], r)?
+                c.patch(j)
+            }
+        }
+    }
+    // the parameters live in our registers while the body compiles
+    let saved: Vec<(u8, u32, bool)> = []
+    for i in 0..np {
+        let b = pb[i].to_u64()
+        saved.push((c.r.binds[b].loc, c.r.binds[b].slot, c.r.binds[b].tdz))
+        c.r.binds[b].loc = LOC_REG
+        c.r.binds[b].slot = regs + i.to_u32()
+        c.r.binds[b].tdz = false
+    }
+    c.inlining.push(f)
+    let res = try c.expr_to(e, dst)
+    let _ = try c.inlining.pop()
+    for i in 0..np {
+        let b = pb[i].to_u64()
+        c.r.binds[b].loc = saved[i].0
+        c.r.binds[b].slot = saved[i].1
+        c.r.binds[b].tdz = saved[i].2
+    }
+    res?
+    c.top = mark
+    true
+}
+
+/// For a member expression Math.f with Math the global: the index of f in MATH_NAMES, or NONE.
+fn Comp.math_index(mut c: Comp, callee: Node) -> u32 {
+    let o = c.p.nodes[callee.a.to_u64()]
+    if o.kind != N_IDENT || (callee.flags & NF_OPTIONAL) != 0 { return NONE }
+    if o.c != NONE && c.r.binds[o.c.to_u64()].loc != LOC_GLOBAL { return NONE }
+    if c.p.h.atom_text(o.a) != "Math" { return NONE }
+    let name = c.p.h.atom_text(callee.b)
+    for i in 0..35 {
+        if MATH_NAMES[i] == name { return i.to_u32() }
+    }
+    NONE
+}

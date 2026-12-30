@@ -1,0 +1,466 @@
+namespace js
+
+// Promises and the microtask queue (ECMA-262 27.2), for the built-in Promise constructor only:
+// subclass species are not consulted, `then` always makes a plain promise.
+
+// promise states (obj.a)
+pub const PS_PENDING: u64 = 0
+pub const PS_FULFILLED: u64 = 1
+pub const PS_REJECTED: u64 = 2
+// obj.c bits
+pub const PB_HANDLED: u64 = 1
+
+pub const JOB_REJECT: u8 = 3
+
+pub const B_PROMISE: u64 = 700
+pub const B_PR_THEN: u64 = 701
+pub const B_PR_CATCH: u64 = 702
+pub const B_PR_FINALLY: u64 = 703
+pub const B_PR_RESOLVE: u64 = 704
+pub const B_PR_REJECT: u64 = 705
+pub const B_PR_ALL: u64 = 706
+pub const B_PR_ALLSETTLED: u64 = 707
+pub const B_PR_RACE: u64 = 708
+pub const B_PR_ANY: u64 = 709
+pub const B_PR_RES_FN: u64 = 710
+pub const B_PR_REJ_FN: u64 = 711
+pub const B_PR_THEN_FINALLY: u64 = 712
+pub const B_PR_CATCH_FINALLY: u64 = 713
+pub const B_PR_VALUE_THUNK: u64 = 714
+pub const B_PR_THROWER: u64 = 715
+pub const B_PR_ALL_EL: u64 = 716
+pub const B_PR_SETTLED_FUL: u64 = 717
+pub const B_PR_SETTLED_REJ: u64 = 718
+pub const B_PR_ANY_REJ: u64 = 719
+pub const B_PR_WITH_RESOLVERS: u64 = 720
+pub const B_PR_SPECIES: u64 = 721
+
+pub fn Vm.init_promise_builtins<H>(mut vm: Vm<H>) {
+    let c = vm.def_ctor("Promise", 1, B_PROMISE, PR_PROMISE)
+    let p = Value { bits: vm.protos[PR_PROMISE].bits }
+    let th = vm.def_fn(p, "then", 2, B_PR_THEN)
+    vm.orig_promise_then = th
+    vm.def_fn(p, "catch", 1, B_PR_CATCH)
+    vm.def_fn(p, "finally", 1, B_PR_FINALLY)
+    vm.set_tag_name(p, "Promise")
+    vm.def_fn(c, "resolve", 1, B_PR_RESOLVE)
+    vm.def_fn(c, "reject", 1, B_PR_REJECT)
+    vm.def_fn(c, "all", 1, B_PR_ALL)
+    vm.def_fn(c, "allSettled", 1, B_PR_ALLSETTLED)
+    vm.def_fn(c, "race", 1, B_PR_RACE)
+    vm.def_fn(c, "any", 1, B_PR_ANY)
+    vm.def_fn(c, "withResolvers", 0, B_PR_WITH_RESOLVERS)
+    let sp = vm.bfn("get [Symbol.species]", 0, B_PR_SPECIES)
+    vm.define_accessor_atom(c, SYM_SPECIES, sp, Value.undefined(), A_C)
+    vm.promise_ctor = c
+}
+
+pub fn Vm.is_promise<H>(vm: Vm<H>, v: Value) -> bool {
+    v.is_object() && vm.heap.objs[v.index().to_u64()].kind == K_PROMISE
+}
+
+pub fn Vm.new_promise<H>(mut vm: Vm<H>) -> Value {
+    let p = Value { bits: vm.protos[PR_PROMISE].bits }
+    let o = vm.new_object_with_proto(p)
+    vm.heap.objs[o.index().to_u64()].kind = K_PROMISE
+    o
+}
+
+fn Vm.enqueue<H>(mut vm: Vm<H>, kind: u8, a: Value, b: Value, c: Value) {
+    vm.jobs.push(Job { kind, a, b, c })
+}
+
+/// Settles p as fulfilled and queues its reactions.
+pub fn Vm.fulfill_promise<H>(mut vm: Vm<H>, p: Value, v: Value) {
+    let pi = p.index().to_u64()
+    if vm.heap.objs[pi].a != PS_PENDING { return }
+    let rs = std.mem.take(mut vm.heap.objs[pi].elems)
+    vm.heap.objs[pi].a = PS_FULFILLED
+    vm.heap.objs[pi].b = v.bits
+    let n = rs.len() / 3
+    for i in 0..n { vm.enqueue(JOB_REACTION, rs[i * 3], rs[i * 3 + 2], v) }
+}
+
+pub fn Vm.reject_promise<H>(mut vm: Vm<H>, p: Value, e: Value) {
+    let pi = p.index().to_u64()
+    if vm.heap.objs[pi].a != PS_PENDING { return }
+    let rs = std.mem.take(mut vm.heap.objs[pi].elems)
+    vm.heap.objs[pi].a = PS_REJECTED
+    vm.heap.objs[pi].b = e.bits
+    if (vm.heap.objs[pi].c & PB_HANDLED) == 0 { vm.rejections.push(p) }
+    let n = rs.len() / 3
+    for i in 0..n { vm.enqueue(JOB_REJECT, rs[i * 3 + 1], rs[i * 3 + 2], e) }
+}
+
+/// The promise resolve function: adopts thenables through a job.
+pub fn Vm.resolve_promise<H>(mut vm: Vm<H>, p: Value, v: Value) {
+    if v.bits == p.bits {
+        let e = vm.make_error(PR_TYPE_ERROR, "Chaining cycle detected for promise #<Promise>")
+        vm.reject_promise(p, e)
+        return
+    }
+    if !v.is_object() {
+        vm.fulfill_promise(p, v)
+        return
+    }
+    let th = vm.get_prop(v, AT_THEN, v)
+    if vm.has_exc {
+        vm.has_exc = false
+        let e = Value { bits: vm.exc.bits }
+        vm.exc = Value.undefined()
+        vm.reject_promise(p, e)
+        return
+    }
+    if !th.is_object() || !vm.is_callable_obj(th.index()) {
+        vm.fulfill_promise(p, v)
+        return
+    }
+    vm.enqueue(JOB_THENABLE, p, v, th)
+}
+
+/// Adds a reaction to p. `derived` is the promise to settle with the handler's result,
+/// undefined for none, or a number: the coroutine to resume (await).
+pub fn Vm.perform_then<H>(mut vm: Vm<H>, p: Value, on_ful: Value, on_rej: Value, derived: Value) {
+    let pi = p.index().to_u64()
+    let st = vm.heap.objs[pi].a
+    let f = if on_ful.is_object() && vm.is_callable_obj(on_ful.index()) { on_ful } else { Value.undefined() }
+    let r = if on_rej.is_object() && vm.is_callable_obj(on_rej.index()) { on_rej } else { Value.undefined() }
+    if st == PS_PENDING {
+        vm.heap.objs[pi].elems.push(f)
+        vm.heap.objs[pi].elems.push(r)
+        vm.heap.objs[pi].elems.push(derived)
+    } else if st == PS_FULFILLED {
+        let v = Value { bits: vm.heap.objs[pi].b }
+        vm.enqueue(JOB_REACTION, f, derived, v)
+    } else {
+        let v = Value { bits: vm.heap.objs[pi].b }
+        vm.enqueue(JOB_REJECT, r, derived, v)
+    }
+    vm.heap.objs[pi].c = vm.heap.objs[pi].c | PB_HANDLED
+}
+
+/// PromiseResolve(%Promise%, v).
+pub fn Vm.promise_resolve<H>(mut vm: Vm<H>, v: Value) -> Value {
+    if vm.is_promise(v) {
+        let c = vm.get_prop(v, AT_CONSTRUCTOR, v)
+        if vm.has_exc { return Value.undefined() }
+        if c.bits == vm.promise_ctor.bits { return v }
+    }
+    let p = vm.new_promise()
+    vm.resolve_promise(p, v)
+    p
+}
+
+/// await v inside coroutine gi.
+pub fn Vm.await_value<H>(mut vm: Vm<H>, gi: u32, v: Value) {
+    let p = vm.promise_resolve(v)
+    if vm.has_exc {
+        // a throwing constructor getter: resume with the error
+        vm.has_exc = false
+        let e = Value { bits: vm.exc.bits }
+        vm.exc = Value.undefined()
+        let p2 = vm.new_promise()
+        vm.reject_promise(p2, e)
+        vm.perform_then(p2, Value.undefined(), Value.undefined(), Value.num(gi.to_f64()))
+        return
+    }
+    vm.perform_then(p, Value.undefined(), Value.undefined(), Value.num(gi.to_f64()))
+}
+
+/// A pair of resolving functions for p sharing one "already resolved" record.
+pub fn Vm.resolving_functions<H>(mut vm: Vm<H>, p: Value) -> (Value, Value) {
+    let rec = vm.new_object()
+    let res = vm.native_obj(B_PR_RES_FN, 0, 1)
+    let rej = vm.native_obj(B_PR_REJ_FN, 0, 1)
+    vm.heap.objs[res.index().to_u64()].elems = [p, rec]
+    vm.heap.objs[rej.index().to_u64()].elems = [p, rec]
+    (res, rej)
+}
+
+fn Vm.take_exc<H>(mut vm: Vm<H>) -> Value {
+    vm.has_exc = false
+    let e = Value { bits: vm.exc.bits }
+    vm.exc = Value.undefined()
+    e
+}
+
+fn Vm.run_job<H>(mut vm: Vm<H>, j: Job) {
+    if j.kind == JOB_CALLBACK {
+        let _ = vm.call_value(j.a, Value.undefined(), [])
+        return
+    }
+    if j.kind == JOB_THENABLE {
+        let fns = vm.resolving_functions(j.a)
+        let _ = vm.call_value(j.c, j.b, [fns.0, fns.1])
+        if vm.has_exc {
+            let e = vm.take_exc()
+            let rec = fns.0
+            let ri = vm.heap.objs[rec.index().to_u64()].elems[1].index().to_u64()
+            if vm.heap.objs[ri].a == 0 {
+                vm.heap.objs[ri].a = 1
+                vm.reject_promise(j.a, e)
+            }
+        }
+        return
+    }
+    let rejected = j.kind == JOB_REJECT
+    let derived = j.b
+    if derived.is_number() {
+        let gi = derived.as_num().to_u32()
+        let _ = vm.gen_resume(gi, j.c, if rejected { RM_THROW } else { RM_NEXT })
+        return
+    }
+    if j.a.is_undefined() {
+        if derived.is_undefined() { return }
+        if rejected { vm.reject_promise(derived, j.c) } else { vm.resolve_promise(derived, j.c) }
+        return
+    }
+    let r = vm.call_value(j.a, Value.undefined(), [j.c])
+    if vm.has_exc {
+        let e = vm.take_exc()
+        if !derived.is_undefined() { vm.reject_promise(derived, e) }
+        return
+    }
+    if !derived.is_undefined() { vm.resolve_promise(derived, r) }
+}
+
+/// Runs queued jobs until none are left. Leaves an exception set when a job threw outside
+/// a promise or a rejection stayed unhandled.
+pub fn Vm.drain_jobs<H>(mut vm: Vm<H>) {
+    if vm.draining { return }
+    vm.draining = true
+    loop {
+        while vm.job_head < vm.jobs.len() {
+            let j = vm.jobs[vm.job_head]
+            vm.job_head += 1
+            // the running job's values stay roots (a handler may collect)
+            vm.cur_job = j
+            vm.run_job(j)
+            vm.cur_job = Job { kind: 0, a: Value.undefined(), b: Value.undefined(), c: Value.undefined() }
+            if vm.has_exc {
+                vm.draining = false
+                return
+            }
+            if vm.gc_due() && vm.exec_depth == 0 { vm.collect() }
+        }
+        vm.jobs.clear()
+        vm.job_head = 0
+        // unhandled rejections, like Node's default mode
+        let rs = std.mem.take(mut vm.rejections)
+        for p in rs {
+            if (vm.heap.objs[p.index().to_u64()].c & PB_HANDLED) == 0 {
+                vm.has_exc = true
+                vm.exc = Value { bits: vm.heap.objs[p.index().to_u64()].b }
+                vm.draining = false
+                return
+            }
+        }
+        if vm.jobs.len() == 0 { break }
+    }
+    vm.draining = false
+}
+
+fn Vm.this_promise<H>(mut vm: Vm<H>, this: Value, what: str) -> bool {
+    if vm.is_promise(this) { return true }
+    let _ = vm.type_error("Method Promise.prototype.$what called on incompatible receiver ${vm.describe_short(this)}")
+    false
+}
+
+/// Invoke(p, "then", [a, b]).
+fn Vm.invoke_then<H>(mut vm: Vm<H>, p: Value, a: Value, b: Value) -> Value {
+    let th = vm.get_value_prop(p, AT_THEN)
+    if vm.has_exc { return Value.undefined() }
+    if !th.is_object() || !vm.is_callable_obj(th.index()) {
+        return vm.type_error("${vm.describe_short(th)} is not a function")
+    }
+    vm.call_value(th, p, [a, b])
+}
+
+fn Vm.closure_fn<H>(mut vm: Vm<H>, id: u64, length: u32, move data: Vec<Value>) -> Value {
+    let f = vm.native_obj(id, 0, length)
+    vm.heap.objs[f.index().to_u64()].elems = data
+    f
+}
+
+fn Vm.callee_data<H>(vm: Vm<H>, i: u64) -> Value {
+    vm.heap.objs[vm.callee.index().to_u64()].elems[i]
+}
+
+/// Shared driver of Promise.all, allSettled, race and any.
+fn Vm.combinator<H>(mut vm: Vm<H>, id: u64, iterable: Value) -> Value {
+    let cap = vm.new_promise()
+    let fns = vm.resolving_functions(cap)
+    let values = vm.new_array()
+    // record: a = remaining count, elems = [values, cap resolve, cap reject]
+    let rec = vm.new_object()
+    let ri = rec.index().to_u64()
+    vm.heap.objs[ri].elems = [values, fns.0, fns.1]
+    vm.heap.objs[ri].a = 1
+    let at = vm.sp
+    vm.sp += 3
+    vm.iter_init(at, iterable, false)
+    let index: u64 = 0
+    if !vm.has_exc {
+        loop {
+            let item = vm.iter_step(at)
+            if vm.has_exc || item.is_hole() { break }
+            let next = vm.promise_resolve(item)
+            if vm.has_exc { break }
+            if id == B_PR_RACE {
+                let _ = vm.invoke_then(next, fns.0, fns.1)
+                if vm.has_exc { break }
+                index += 1
+                continue
+            }
+            vm.heap.objs[values.index().to_u64()].elems.push(Value.undefined())
+            vm.heap.objs[ri].a += 1
+            let done = Value.of_bool(false)
+            let ix = Value.num(index.to_f64())
+            if id == B_PR_ALL {
+                let el = vm.closure_fn(B_PR_ALL_EL, 1, [rec, ix, done])
+                let _ = vm.invoke_then(next, el, fns.1)
+            } else if id == B_PR_ALLSETTLED {
+                let flag = vm.new_object()
+                let ok = vm.closure_fn(B_PR_SETTLED_FUL, 1, [rec, ix, flag])
+                let bad = vm.closure_fn(B_PR_SETTLED_REJ, 1, [rec, ix, flag])
+                let _ = vm.invoke_then(next, ok, bad)
+            } else {
+                let el = vm.closure_fn(B_PR_ANY_REJ, 1, [rec, ix, done])
+                let _ = vm.invoke_then(next, fns.0, el)
+            }
+            if vm.has_exc { break }
+            index += 1
+        }
+    }
+    vm.sp = at
+    if vm.has_exc {
+        let e = vm.take_exc()
+        let _ = vm.call_value(fns.1, Value.undefined(), [e])
+        return cap
+    }
+    if id != B_PR_RACE {
+        vm.heap.objs[ri].a -= 1
+        if vm.heap.objs[ri].a == 0 { vm.combinator_done(rec, id) }
+    }
+    cap
+}
+
+fn Vm.combinator_done<H>(mut vm: Vm<H>, rec: Value, id: u64) {
+    let ri = rec.index().to_u64()
+    let values = vm.heap.objs[ri].elems[0]
+    if id == B_PR_ANY || id == B_PR_ANY_REJ {
+        let e = vm.make_error(PR_AGGREGATE_ERROR, "All promises were rejected")
+        vm.define_own(e, AT_ERRORS, values, A_W | A_C)
+        let rej = vm.heap.objs[ri].elems[2]
+        let _ = vm.call_value(rej, Value.undefined(), [e])
+        return
+    }
+    let res = vm.heap.objs[ri].elems[1]
+    let _ = vm.call_value(res, Value.undefined(), [values])
+}
+
+pub fn Vm.bi_promise<H>(mut vm: Vm<H>, id: u64, this: Value, args: Args) -> Value {
+    let a0 = vm.arg(args, 0)
+    match id {
+        B_PROMISE => {
+            if vm.nt.is_undefined() { return vm.type_error("Promise constructor cannot be invoked without 'new'") }
+            if !a0.is_object() || !vm.is_callable_obj(a0.index()) {
+                return vm.type_error("Promise resolver ${vm.describe_short(a0)} is not a function")
+            }
+            let proto = vm.nt_proto(PR_PROMISE)
+            let p = vm.new_object_with_proto(proto)
+            vm.heap.objs[p.index().to_u64()].kind = K_PROMISE
+            let fns = vm.resolving_functions(p)
+            let _ = vm.call_value(a0, Value.undefined(), [fns.0, fns.1])
+            if vm.has_exc {
+                let e = vm.take_exc()
+                let _ = vm.call_value(fns.1, Value.undefined(), [e])
+            }
+            p
+        },
+        B_PR_RES_FN | B_PR_REJ_FN => {
+            let p = vm.callee_data(0)
+            let rec = vm.callee_data(1)
+            let ri = rec.index().to_u64()
+            if vm.heap.objs[ri].a != 0 { return Value.undefined() }
+            vm.heap.objs[ri].a = 1
+            if id == B_PR_RES_FN { vm.resolve_promise(p, a0) } else { vm.reject_promise(p, a0) }
+            Value.undefined()
+        },
+        B_PR_THEN => {
+            if !vm.this_promise(this, "then") { return Value.undefined() }
+            let d = vm.new_promise()
+            vm.perform_then(this, a0, vm.arg(args, 1), d)
+            d
+        },
+        B_PR_CATCH => vm.invoke_then(this, Value.undefined(), a0),
+        B_PR_FINALLY => {
+            if !this.is_object() { return vm.type_error("Method Promise.prototype.finally called on incompatible receiver ${vm.describe_short(this)}") }
+            if !a0.is_object() || !vm.is_callable_obj(a0.index()) { return vm.invoke_then(this, a0, a0) }
+            let tf = vm.closure_fn(B_PR_THEN_FINALLY, 1, [a0])
+            let cf = vm.closure_fn(B_PR_CATCH_FINALLY, 1, [a0])
+            vm.invoke_then(this, tf, cf)
+        },
+        B_PR_THEN_FINALLY | B_PR_CATCH_FINALLY => {
+            let f = vm.callee_data(0)
+            let r = vm.call_value(f, Value.undefined(), [])
+            if vm.has_exc { return Value.undefined() }
+            let p = vm.promise_resolve(r)
+            if vm.has_exc { return Value.undefined() }
+            let k = if id == B_PR_THEN_FINALLY { B_PR_VALUE_THUNK } else { B_PR_THROWER }
+            let thunk = vm.closure_fn(k, 0, [a0])
+            vm.invoke_then(p, thunk, Value.undefined())
+        },
+        B_PR_VALUE_THUNK => vm.callee_data(0),
+        B_PR_THROWER => {
+            let e = vm.callee_data(0)
+            vm.throw_value(e)
+        },
+        B_PR_RESOLVE => vm.promise_resolve(a0),
+        B_PR_REJECT => {
+            let p = vm.new_promise()
+            vm.reject_promise(p, a0)
+            p
+        },
+        B_PR_ALL | B_PR_ALLSETTLED | B_PR_RACE | B_PR_ANY => vm.combinator(id, a0),
+        B_PR_ALL_EL | B_PR_SETTLED_FUL | B_PR_SETTLED_REJ | B_PR_ANY_REJ => {
+            let ci = vm.callee.index().to_u64()
+            let rec = vm.callee_data(0)
+            let ix = vm.callee_data(1).as_num().to_u64()
+            if id == B_PR_SETTLED_FUL || id == B_PR_SETTLED_REJ {
+                let flag = vm.callee_data(2).index().to_u64()
+                if vm.heap.objs[flag].a != 0 { return Value.undefined() }
+                vm.heap.objs[flag].a = 1
+            } else {
+                if vm.heap.objs[ci].elems[2].as_bool() { return Value.undefined() }
+                vm.heap.objs[ci].elems[2] = Value.of_bool(true)
+            }
+            let ri = rec.index().to_u64()
+            let values = vm.heap.objs[ri].elems[0]
+            let v = a0
+            if id == B_PR_SETTLED_FUL || id == B_PR_SETTLED_REJ {
+                let o = vm.new_object()
+                let ful = id == B_PR_SETTLED_FUL
+                let st = vm.new_string(if ful { "fulfilled" } else { "rejected" })
+                vm.def_val(o, "status", st, A_DATA)
+                vm.def_val(o, if ful { "value" } else { "reason" }, a0, A_DATA)
+                v = o
+            }
+            vm.heap.objs[values.index().to_u64()].elems[ix] = v
+            vm.heap.objs[ri].a -= 1
+            if vm.heap.objs[ri].a == 0 { vm.combinator_done(rec, id) }
+            Value.undefined()
+        },
+        B_PR_WITH_RESOLVERS => {
+            let p = vm.new_promise()
+            let fns = vm.resolving_functions(p)
+            let o = vm.new_object()
+            vm.def_val(o, "promise", p, A_DATA)
+            vm.def_val(o, "resolve", fns.0, A_DATA)
+            vm.def_val(o, "reject", fns.1, A_DATA)
+            o
+        },
+        B_PR_SPECIES => this,
+        _ => vm.type_error("unknown builtin $id"),
+    }
+}

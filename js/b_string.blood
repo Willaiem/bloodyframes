@@ -1,0 +1,592 @@
+namespace js
+
+// String constructor, String.prototype and the string iterator.
+
+pub const B_STRING: u64 = 300
+pub const B_STR_FROMCHARCODE: u64 = 301
+pub const B_STR_FROMCODEPOINT: u64 = 302
+pub const B_STR_RAW: u64 = 303
+pub const B_SP: u64 = 310
+pub const SP_NAMES: [str; 35] = ["at", "charAt", "charCodeAt", "codePointAt", "concat", "endsWith", "includes", "indexOf", "lastIndexOf", "localeCompare", "match", "matchAll", "normalize", "padEnd", "padStart", "repeat", "replace", "replaceAll", "search", "slice", "split", "startsWith", "substring", "substr", "toLowerCase", "toUpperCase", "toLocaleLowerCase", "toLocaleUpperCase", "toString", "trim", "trimStart", "trimEnd", "valueOf", "isWellFormed", "toWellFormed"]
+pub const SP_LENGTHS: [u64; 35] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 2, 2, 1, 2, 2, 1, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+pub const B_SP_AT: u64 = 310
+pub const B_SP_CHARAT: u64 = 311
+pub const B_SP_CHARCODEAT: u64 = 312
+pub const B_SP_CODEPOINTAT: u64 = 313
+pub const B_SP_CONCAT: u64 = 314
+pub const B_SP_ENDSWITH: u64 = 315
+pub const B_SP_INCLUDES: u64 = 316
+pub const B_SP_INDEXOF: u64 = 317
+pub const B_SP_LASTINDEXOF: u64 = 318
+pub const B_SP_LOCALECOMPARE: u64 = 319
+pub const B_SP_MATCH: u64 = 320
+pub const B_SP_MATCHALL: u64 = 321
+pub const B_SP_NORMALIZE: u64 = 322
+pub const B_SP_PADEND: u64 = 323
+pub const B_SP_PADSTART: u64 = 324
+pub const B_SP_REPEAT: u64 = 325
+pub const B_SP_REPLACE: u64 = 326
+pub const B_SP_REPLACEALL: u64 = 327
+pub const B_SP_SEARCH: u64 = 328
+pub const B_SP_SLICE: u64 = 329
+pub const B_SP_SPLIT: u64 = 330
+pub const B_SP_STARTSWITH: u64 = 331
+pub const B_SP_SUBSTRING: u64 = 332
+pub const B_SP_SUBSTR: u64 = 333
+pub const B_SP_TOLOWER: u64 = 334
+pub const B_SP_TOUPPER: u64 = 335
+pub const B_SP_TOLOCALELOWER: u64 = 336
+pub const B_SP_TOLOCALEUPPER: u64 = 337
+pub const B_SP_TOSTRING: u64 = 338
+pub const B_SP_TRIM: u64 = 339
+pub const B_SP_TRIMSTART: u64 = 340
+pub const B_SP_TRIMEND: u64 = 341
+pub const B_SP_VALUEOF: u64 = 342
+pub const B_SP_ISWELLFORMED: u64 = 343
+pub const B_SP_TOWELLFORMED: u64 = 344
+pub const B_SP_ITERATOR: u64 = 345
+pub const B_STRITER_NEXT: u64 = 390
+
+pub fn Vm.init_string_builtins<H>(mut vm: Vm<H>) {
+    let c = vm.def_ctor("String", 1, B_STRING, PR_STRING)
+    vm.def_fn(c, "fromCharCode", 1, B_STR_FROMCHARCODE)
+    vm.def_fn(c, "fromCodePoint", 1, B_STR_FROMCODEPOINT)
+    vm.def_fn(c, "raw", 1, B_STR_RAW)
+    let sp = Value { bits: vm.protos[PR_STRING].bits }
+    for i in 0..35 {
+        let f = vm.def_fn(sp, SP_NAMES[i], SP_LENGTHS[i], B_SP + i)
+        if B_SP + i == B_SP_TRIMSTART { vm.def_val(sp, "trimLeft", f, A_W | A_C) }
+        if B_SP + i == B_SP_TRIMEND { vm.def_val(sp, "trimRight", f, A_W | A_C) }
+    }
+    vm.def_sym_fn(sp, SYM_ITERATOR, "[Symbol.iterator]", 0, B_SP_ITERATOR)
+    let si = Value { bits: vm.protos[PR_STRING_ITER].bits }
+    vm.def_fn(si, "next", 0, B_STRITER_NEXT)
+    vm.set_tag_name(si, "String Iterator")
+}
+
+/// `this` as a string for String.prototype methods.
+fn Vm.this_str<H>(mut vm: Vm<H>, this: Value, name: str) -> Value {
+    if this.is_string() { return this }
+    if this.is_nullish() {
+        let _ = vm.type_error("String.prototype.$name called on null or undefined")
+        return Value.undefined()
+    }
+    vm.to_string_val(this)
+}
+
+fn Vm.this_string_value<H>(mut vm: Vm<H>, this: Value, name: str) -> Value {
+    if this.is_string() { return this }
+    if this.is_object() {
+        let oi = this.index().to_u64()
+        let p = Value { bits: vm.heap.objs[oi].a }
+        if vm.heap.objs[oi].kind == K_BOXED && p.is_string() { return p }
+    }
+    let _ = vm.type_error("String.prototype.$name requires that 'this' be a String")
+    Value.undefined()
+}
+
+fn Vm.arg_jstr<H>(mut vm: Vm<H>, args: Args, i: u64) -> Value {
+    let v = vm.arg(args, i)
+    if v.is_string() { return v }
+    vm.to_string_val(v)
+}
+
+/// Is v a RegExp (by Symbol.match or kind)?
+pub fn Vm.is_regexp<H>(mut vm: Vm<H>, v: Value) -> bool {
+    if !v.is_object() { return false }
+    let m = vm.get_prop(v, SYM_MATCH, v)
+    if vm.has_exc { return false }
+    if !m.is_undefined() { return vm.truthy(m) }
+    vm.heap.objs[v.index().to_u64()].kind == K_REGEXP
+}
+
+pub fn Vm.substring<H>(mut vm: Vm<H>, s: Value, a: u64, b: u64) -> Value {
+    if a == 0 && b == vm.str_len(s) { return s }
+    if b == a + 1 {
+        let c = vm.heap.strs[s.index().to_u64()].units[a]
+        return vm.unit_str(c)
+    }
+    let u: Vec<u16> = Vec.with_capacity(b - a)
+    for i in a..b { u.push(vm.heap.strs[s.index().to_u64()].units[i]) }
+    vm.str_val(move u)
+}
+
+/// GetSubstitution (22.1.3.19.1): expands $ patterns of a replacement string.
+pub fn Vm.substitution<H>(mut vm: Vm<H>, mut out: Vec<u16>, matched: [u16], s: [u16], pos: u64, caps: [Value], groups: Value, repl: [u16]) {
+    let m = caps.len()
+    let n = repl.len()
+    let i: u64 = 0
+    let tail = pos + matched.len()
+    while i < n {
+        let c = repl[i]
+        if c != '$' || i + 1 >= n {
+            out.push(c)
+            i += 1
+            continue
+        }
+        let d = repl[i + 1]
+        if d == '$' {
+            out.push('$')
+            i += 2
+        } else if d == '&' {
+            for x in matched { out.push(x) }
+            i += 2
+        } else if d == '`' {
+            for k in 0..pos { out.push(s[k]) }
+            i += 2
+        } else if d == '\'' {
+            if tail < s.len() { for k in tail..s.len() { out.push(s[k]) } }
+            i += 2
+        } else if d >= '0' && d <= '9' {
+            let one = (d - '0').to_u64()
+            let two_ok = i + 2 < n && repl[i + 2] >= '0' && repl[i + 2] <= '9'
+            let two = if two_ok { one * 10 + (repl[i + 2] - '0').to_u64() } else { 0 }
+            if two_ok && two >= 1 && two <= m {
+                let v = caps[two - 1]
+                if !v.is_undefined() { for x in vm.units_of(v).view_of() { out.push(x) } }
+                i += 3
+            } else if one >= 1 && one <= m {
+                let v = caps[one - 1]
+                if !v.is_undefined() { for x in vm.units_of(v).view_of() { out.push(x) } }
+                i += 2
+            } else {
+                out.push('$')
+                i += 1
+            }
+        } else if d == '<' {
+            if groups.is_undefined() {
+                out.push('$')
+                i += 1
+                continue
+            }
+            let j = i + 2
+            while j < n && repl[j] != '>' { j += 1 }
+            if j >= n {
+                out.push('$')
+                i += 1
+                continue
+            }
+            let name: Vec<u16> = []
+            for k in (i + 2)..j { name.push(repl[k]) }
+            let nv = vm.str_val(move name)
+            let key = vm.to_key(nv)
+            let v = vm.get_prop(groups, key, groups)
+            if vm.has_exc { return }
+            if !v.is_undefined() {
+                let sv = vm.to_string_val(v)
+                if vm.has_exc { return }
+                for x in vm.units_of(sv).view_of() { out.push(x) }
+            }
+            i = j + 1
+        } else {
+            out.push('$')
+            i += 1
+        }
+    }
+}
+
+/// Calls pattern[sym](args) when the pattern carries that method; hole when it does not.
+fn Vm.delegate_sym<H>(mut vm: Vm<H>, pat: Value, sym: u32, this_s: Value, extra: Value, two: bool) -> Value {
+    if pat.is_nullish() { return Value.hole() }
+    let m = vm.get_value_prop(pat, sym)
+    if vm.has_exc { return Value.undefined() }
+    if m.is_nullish() { return Value.hole() }
+    if two { vm.call_value(m, pat, [this_s, extra]) } else { vm.call_value(m, pat, [this_s]) }
+}
+
+fn Vm.string_replace<H>(mut vm: Vm<H>, sv: Value, pat: Value, repl: Value, all: bool) -> Value {
+    let ps = vm.to_string_val(pat)
+    if vm.has_exc { return Value.undefined() }
+    let functional = repl.is_object() && vm.is_callable_obj(repl.index())
+    let rs = if functional { Value.str_ref(0) } else { vm.to_string_val(repl) }
+    if vm.has_exc { return Value.undefined() }
+    let s = vm.units_of(sv).to_owned()
+    let p = vm.units_of(ps).to_owned()
+    let r = vm.units_of(rs).to_owned()
+    let positions: Vec<u64> = []
+    let from: u64 = 0
+    loop {
+        let at = u16_index_of(s.view_of(), p.view_of(), from)
+        if at < 0 { break }
+        positions.push(at.to_u64())
+        if !all { break }
+        from = at.to_u64() + (if p.len() == 0 { 1 } else { p.len() })
+        if from > s.len() { break }
+    }
+    if positions.len() == 0 { return sv }
+    let out: Vec<u16> = []
+    let end: u64 = 0
+    for pos in positions {
+        for k in end..pos { out.push(s[k]) }
+        if functional {
+            let v = vm.call_value(repl, Value.undefined(), [ps, Value.num(pos.to_f64()), sv])
+            if vm.has_exc { return Value.undefined() }
+            if !vm.push_str_of(mut out, v) { return Value.undefined() }
+        } else {
+            vm.substitution(mut out, p.view_of(), s.view_of(), pos, [], Value.undefined(), r.view_of())
+        }
+        end = pos + p.len()
+    }
+    for k in end..s.len() { out.push(s[k]) }
+    vm.str_val(move out)
+}
+
+fn Vm.string_split<H>(mut vm: Vm<H>, sv: Value, sep: Value, limit: Value) -> Value {
+    let lim: u64 = if limit.is_undefined() { 4294967295 } else { vm.to_uint32(limit).to_u64() }
+    let sepv = vm.to_string_val(sep)
+    if vm.has_exc { return Value.undefined() }
+    let items: Vec<Value> = []
+    if lim == 0 { return vm.array_of(move items) }
+    if sep.is_undefined() {
+        items.push(sv)
+        return vm.array_of(move items)
+    }
+    let n = vm.str_len(sv)
+    let p = vm.units_of(sepv).to_owned()
+    if n == 0 {
+        if p.len() > 0 { items.push(sv) }
+        return vm.array_of(move items)
+    }
+    if p.len() == 0 {
+        for i in 0..n {
+            if items.len() >= lim { break }
+            items.push(vm.substring(sv, i, i + 1))
+        }
+        return vm.array_of(move items)
+    }
+    let s = vm.units_of(sv).to_owned()
+    let start: u64 = 0
+    loop {
+        let at = u16_index_of(s.view_of(), p.view_of(), start)
+        if at < 0 { break }
+        items.push(vm.substring(sv, start, at.to_u64()))
+        if items.len() >= lim { return vm.array_of(move items) }
+        start = at.to_u64() + p.len()
+    }
+    items.push(vm.substring(sv, start, n))
+    vm.array_of(move items)
+}
+
+fn Vm.pad<H>(mut vm: Vm<H>, sv: Value, max: Value, fill: Value, at_start: bool) -> Value {
+    let len = vm.to_length(max)
+    if vm.has_exc { return Value.undefined() }
+    let n = vm.str_len(sv)
+    if len <= n { return sv }
+    let f: Vec<u16> = if fill.is_undefined() { [' '] } else {
+        let fs = vm.to_string_val(fill)
+        if vm.has_exc { return Value.undefined() }
+        let u: Vec<u16> = vm.units_of(fs).to_owned()
+        u
+    }
+    if f.len() == 0 { return sv }
+    if len > (1 << 29) { return vm.range_error("Invalid string length") }
+    let padn = len - n
+    let out: Vec<u16> = Vec.with_capacity(len)
+    if !at_start { for c in vm.units_of(sv).view_of() { out.push(c) } }
+    for i in 0..padn { out.push(f[i % f.len()]) }
+    if at_start { for c in vm.units_of(sv).view_of() { out.push(c) } }
+    vm.str_val(move out)
+}
+
+/// A rough stand-in for ICU collation: letters compare case-blind first, then lower before upper.
+fn locale_cmp(a: [u16], b: [u16]) -> f64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let x = uni_lower_cp(a[i].to_u32())
+        let y = uni_lower_cp(b[i].to_u32())
+        if x != y { return if x < y { -1.0 } else { 1.0 } }
+    }
+    if a.len() != b.len() { return if a.len() < b.len() { -1.0 } else { 1.0 } }
+    for i in 0..n {
+        if a[i] != b[i] {
+            // lowercase first
+            return if a[i] > b[i] { -1.0 } else { 1.0 }
+        }
+    }
+    0.0
+}
+
+pub fn Vm.bi_string<H>(mut vm: Vm<H>, id: u64, this: Value, args: Args) -> Value {
+    let a0 = vm.arg(args, 0)
+    let a1 = vm.arg(args, 1)
+    match id {
+        B_STRING => {
+            let s = if args.count == 0 { Value.str_ref(0) } else if a0.is_symbol() && vm.nt.is_undefined() {
+                vm.new_string("Symbol(${vm.heap.atom_text(a0.index())})")
+            } else { vm.to_string_val(a0) }
+            if vm.has_exc || vm.nt.is_undefined() { return s }
+            let proto = vm.nt_proto(PR_STRING)
+            let o = vm.new_object_with_proto(proto)
+            vm.heap.objs[o.index().to_u64()].kind = K_BOXED
+            vm.heap.objs[o.index().to_u64()].a = s.bits
+            return o
+        },
+        B_STR_FROMCHARCODE => {
+            if args.count == 1 && a0.is_number() {
+                return vm.unit_str(num_to_uint16(a0.as_num()))
+            }
+            let u: Vec<u16> = []
+            for i in 0..args.count {
+                let x = vm.arg_f64(args, i)
+                if vm.has_exc { return Value.undefined() }
+                u.push(num_to_uint16(x))
+            }
+            return vm.str_val(move u)
+        },
+        B_STR_FROMCODEPOINT => {
+            let u: Vec<u16> = []
+            for i in 0..args.count {
+                let v = vm.arg(args, i)
+                let x = vm.to_number(v)
+                if vm.has_exc { return Value.undefined() }
+                if x != std.f64.trunc(x) || x < 0.0 || x > 1114111.0 { return vm.range_error("Invalid code point ${vm.to_str(v)}") }
+                push_cp(mut u, x.to_u32())
+            }
+            return vm.str_val(move u)
+        },
+        B_STR_RAW => {
+            let cooked = vm.to_object(a0)
+            if vm.has_exc { return Value.undefined() }
+            let raw0 = vm.get_prop(cooked, AT_RAW, cooked)
+            let raw = vm.to_object(raw0)
+            if vm.has_exc { return Value.undefined() }
+            let n = vm.len_of(raw)
+            let out: Vec<u16> = []
+            for i in 0..n {
+                let seg = vm.get_i(raw, i)
+                if vm.has_exc || !vm.push_str_of(mut out, seg) { return Value.undefined() }
+                if i + 1 < n && i + 1 < args.count {
+                    let sub = vm.arg(args, i + 1)
+                    if !vm.push_str_of(mut out, sub) { return Value.undefined() }
+                }
+            }
+            return vm.str_val(move out)
+        },
+        B_STRITER_NEXT => {
+            if !this.is_object() || vm.heap.objs[this.index().to_u64()].kind != K_ITER {
+                return vm.type_error("next method called on incompatible receiver ${vm.describe_short(this)}")
+            }
+            let oi = this.index().to_u64()
+            if vm.heap.objs[oi].elems.len() == 0 { return vm.iter_result(Value.undefined(), true) }
+            let s = vm.heap.objs[oi].elems[0]
+            let i = vm.heap.objs[oi].b
+            let n = vm.str_len(s)
+            if i >= n {
+                vm.heap.objs[oi].elems = []
+                return vm.iter_result(Value.undefined(), true)
+            }
+            let c = vm.heap.strs[s.index().to_u64()].units[i]
+            let w: u64 = if c >= 0xD800 && c < 0xDC00 && i + 1 < n {
+                let d = vm.heap.strs[s.index().to_u64()].units[i + 1]
+                if d >= 0xDC00 && d < 0xE000 { 2 } else { 1 }
+            } else { 1 }
+            vm.heap.objs[oi].b = i + w
+            let r = vm.substring(s, i, i + w)
+            return vm.iter_result(r, false)
+        },
+        _ => {},
+    }
+    if id == B_SP_TOSTRING || id == B_SP_VALUEOF { return vm.this_string_value(this, if id == B_SP_TOSTRING { "toString" } else { "valueOf" }) }
+    let name = if id >= B_SP && id < B_SP + 35 { SP_NAMES[id - B_SP] } else { "[Symbol.iterator]" }
+    // methods that hand off to a RegExp argument
+    if id == B_SP_MATCH || id == B_SP_MATCHALL || id == B_SP_SEARCH || id == B_SP_REPLACE || id == B_SP_REPLACEALL || id == B_SP_SPLIT {
+        if this.is_nullish() { return vm.type_error("String.prototype.$name called on null or undefined") }
+        let sym = if id == B_SP_MATCH { SYM_MATCH } else if id == B_SP_MATCHALL { SYM_MATCH_ALL } else if id == B_SP_SEARCH { SYM_SEARCH } else if id == B_SP_SPLIT { SYM_SPLIT } else { SYM_REPLACE }
+        if !a0.is_nullish() {
+            if id == B_SP_MATCHALL || id == B_SP_REPLACEALL {
+                if vm.is_regexp(a0) {
+                    let fl = vm.get_prop(a0, vm.heap.intern_str("flags"), a0)
+                    if vm.has_exc { return Value.undefined() }
+                    let fs = vm.to_str(fl)
+                    if !fs.contains("g") { return vm.type_error("$name must be called with a global RegExp") }
+                }
+            }
+            let m = vm.get_value_prop(a0, sym)
+            if vm.has_exc { return Value.undefined() }
+            if !m.is_nullish() {
+                let two = id == B_SP_REPLACE || id == B_SP_REPLACEALL || id == B_SP_SPLIT
+                if two { return vm.call_value(m, a0, [this, a1]) }
+                return vm.call_value(m, a0, [this])
+            }
+        }
+        let sv = vm.to_string_val(this)
+        if vm.has_exc { return Value.undefined() }
+        if id == B_SP_REPLACE || id == B_SP_REPLACEALL { return vm.string_replace(sv, a0, a1, id == B_SP_REPLACEALL) }
+        if id == B_SP_SPLIT { return vm.string_split(sv, a0, a1) }
+        // match, matchAll, search with a non-RegExp: make one
+        let flags = if id == B_SP_MATCHALL { vm.new_string("g") } else { Value.undefined() }
+        let rx = vm.regexp_create(a0, flags)
+        if vm.has_exc { return Value.undefined() }
+        let m = vm.get_prop(rx, sym, rx)
+        if vm.has_exc { return Value.undefined() }
+        return vm.call_value(m, rx, [sv])
+    }
+    let sv = vm.this_str(this, name)
+    if vm.has_exc { return Value.undefined() }
+    let si = sv.index().to_u64()
+    let n = vm.heap.strs[si].units.len()
+    match id {
+        B_SP_CHARAT | B_SP_CHARCODEAT | B_SP_CODEPOINTAT | B_SP_AT => {
+            let x = if a0.is_number() { std.f64.trunc(a0.as_num()) } else { vm.to_integer(a0) }
+            if x != x { x = 0.0 }
+            if id == B_SP_AT && x < 0.0 { x = x + n.to_f64() }
+            if x < 0.0 || x >= n.to_f64() {
+                return if id == B_SP_CHARAT { Value.str_ref(0) } else if id == B_SP_CHARCODEAT { Value.num(std.f64.NAN) } else { Value.undefined() }
+            }
+            let i = x.to_u64()
+            let c = vm.heap.strs[si].units[i]
+            if id == B_SP_CHARAT || id == B_SP_AT { return vm.unit_str(c) }
+            if id == B_SP_CHARCODEAT { return Value.num(c.to_f64()) }
+            let cp = u16_code_point_at(vm.heap.strs[si].units.view_of(), i)
+            Value.num(cp.0.to_f64())
+        },
+        B_SP_CONCAT => {
+            let r = sv
+            for i in 0..args.count {
+                let v = vm.arg_jstr(args, i)
+                if vm.has_exc { return Value.undefined() }
+                r = vm.concat(r, v)
+            }
+            r
+        },
+        B_SP_STARTSWITH | B_SP_ENDSWITH | B_SP_INCLUDES => {
+            if vm.is_regexp(a0) { return vm.type_error("First argument to String.prototype.$name must not be a regular expression") }
+            let p = vm.arg_jstr(args, 0)
+            if vm.has_exc { return Value.undefined() }
+            let pu = vm.units_of(p).to_owned()
+            let s = vm.units_of(sv).to_owned()
+            if id == B_SP_ENDSWITH {
+                let end = if a1.is_undefined() { n } else { vm.rel_clamp(a1, n) }
+                if pu.len() > end { return Value.of_bool(false) }
+                let st = end - pu.len()
+                for k in 0..pu.len() { if s[st + k] != pu[k] { return Value.of_bool(false) } }
+                return Value.of_bool(true)
+            }
+            let start = if a1.is_undefined() { 0 } else { vm.rel_clamp(a1, n) }
+            if id == B_SP_INCLUDES { return Value.of_bool(u16_index_of(s.view_of(), pu.view_of(), start) >= 0) }
+            if start + pu.len() > n { return Value.of_bool(false) }
+            for k in 0..pu.len() { if s[start + k] != pu[k] { return Value.of_bool(false) } }
+            Value.of_bool(true)
+        },
+        B_SP_INDEXOF => {
+            let p = vm.arg_jstr(args, 0)
+            if vm.has_exc { return Value.undefined() }
+            let start = vm.rel_clamp(a1, n)
+            Value.num(u16_index_of(vm.units_of(sv).view_of(), vm.units_of(p).view_of(), start).to_f64())
+        },
+        B_SP_LASTINDEXOF => {
+            let p = vm.arg_jstr(args, 0)
+            if vm.has_exc { return Value.undefined() }
+            let x = vm.to_number(a1)
+            let from = if x != x { n } else { vm.rel_clamp(a1, n) }
+            Value.num(u16_last_index_of(vm.units_of(sv).view_of(), vm.units_of(p).view_of(), from).to_f64())
+        },
+        B_SP_LOCALECOMPARE => {
+            let p = vm.arg_jstr(args, 0)
+            if vm.has_exc { return Value.undefined() }
+            Value.num(locale_cmp(vm.units_of(sv).view_of(), vm.units_of(p).view_of()))
+        },
+        B_SP_NORMALIZE => {
+            let f = if a0.is_undefined() { "NFC" } else {
+                let fs = vm.to_string_val(a0)
+                if vm.has_exc { return Value.undefined() }
+                vm.to_str(fs)
+            }
+            let form = if f == "NFC" { NormForm.Nfc } else if f == "NFD" { NormForm.Nfd } else if f == "NFKC" { NormForm.Nfkc } else if f == "NFKD" { NormForm.Nfkd } else {
+                return vm.range_error("The normalization form should be one of NFC, NFD, NFKC, NFKD.")
+            }
+            let u = uni_normalize(vm.units_of(sv).view_of(), form)
+            vm.str_val(move u)
+        },
+        B_SP_PADEND | B_SP_PADSTART => vm.pad(sv, a0, a1, id == B_SP_PADSTART),
+        B_SP_REPEAT => {
+            let c = vm.to_integer(a0)
+            if vm.has_exc { return Value.undefined() }
+            if c < 0.0 || std.f64.is_infinite(c) { return vm.range_error("Invalid count value: ${vm.to_str(a0)}") }
+            if n == 0 || c == 0.0 { return Value.str_ref(0) }
+            if c * n.to_f64() > 536870888.0 { return vm.range_error("Invalid string length") }
+            let k = c.to_u64()
+            let out: Vec<u16> = Vec.with_capacity(k * n)
+            for i in 0..k { for x in vm.heap.strs[si].units.view_of() { out.push(x) } }
+            vm.str_val(move out)
+        },
+        B_SP_SLICE => {
+            let s = vm.rel_index(a0, n, 0)
+            let e = if a1.is_undefined() { n } else { vm.rel_index(a1, n, n) }
+            if vm.has_exc { return Value.undefined() }
+            if s >= e { return Value.str_ref(0) }
+            vm.substring(sv, s, e)
+        },
+        B_SP_SUBSTRING => {
+            let s = vm.rel_clamp(a0, n)
+            let e = if a1.is_undefined() { n } else { vm.rel_clamp(a1, n) }
+            if vm.has_exc { return Value.undefined() }
+            let lo = if s < e { s } else { e }
+            let hi = if s < e { e } else { s }
+            if lo == hi { return Value.str_ref(0) }
+            vm.substring(sv, lo, hi)
+        },
+        B_SP_SUBSTR => {
+            let s = vm.rel_index(a0, n, 0)
+            let len = if a1.is_undefined() { (n - s).to_f64() } else { vm.to_integer(a1) }
+            if vm.has_exc { return Value.undefined() }
+            let e = if len <= 0.0 { s } else if s.to_f64() + len > n.to_f64() { n } else { s + len.to_u64() }
+            if s >= e { return Value.str_ref(0) }
+            vm.substring(sv, s, e)
+        },
+        B_SP_TOLOWER | B_SP_TOLOCALELOWER => {
+            let u = uni_to_lower(vm.units_of(sv).view_of())
+            vm.str_val(move u)
+        },
+        B_SP_TOUPPER | B_SP_TOLOCALEUPPER => {
+            let u = uni_to_upper(vm.units_of(sv).view_of())
+            vm.str_val(move u)
+        },
+        B_SP_TRIM | B_SP_TRIMSTART | B_SP_TRIMEND => {
+            let b = u16_trim_bounds(vm.units_of(sv).view_of(), id != B_SP_TRIMEND, id != B_SP_TRIMSTART)
+            if b.0 >= b.1 { return Value.str_ref(0) }
+            vm.substring(sv, b.0, b.1)
+        },
+        B_SP_ISWELLFORMED | B_SP_TOWELLFORMED => {
+            let s = vm.units_of(sv).to_owned()
+            let out: Vec<u16> = []
+            let ok = true
+            let i: u64 = 0
+            while i < n {
+                let c = s[i]
+                if c >= 0xD800 && c < 0xDC00 && i + 1 < n && s[i + 1] >= 0xDC00 && s[i + 1] < 0xE000 {
+                    out.push(c)
+                    out.push(s[i + 1])
+                    i += 2
+                    continue
+                }
+                if c >= 0xD800 && c < 0xE000 {
+                    ok = false
+                    out.push(0xFFFD)
+                } else {
+                    out.push(c)
+                }
+                i += 1
+            }
+            if id == B_SP_ISWELLFORMED { return Value.of_bool(ok) }
+            if ok { sv } else { vm.str_val(move out) }
+        },
+        B_SP_ITERATOR => {
+            let proto = Value { bits: vm.protos[PR_STRING_ITER].bits }
+            let o = vm.new_object_with_proto(proto)
+            let oi = o.index().to_u64()
+            vm.heap.objs[oi].kind = K_ITER
+            vm.heap.objs[oi].elems = [sv]
+            o
+        },
+        _ => vm.type_error("unknown builtin $id"),
+    }
+}
+
+/// ToIntegerOrInfinity clamped into [0, n].
+pub fn Vm.rel_clamp<H>(mut vm: Vm<H>, v: Value, n: u64) -> u64 {
+    let x = if v.is_number() { std.f64.trunc(v.as_num()) } else { vm.to_integer(v) }
+    if x != x || x <= 0.0 { return 0 }
+    if x >= n.to_f64() { return n }
+    x.to_u64()
+}

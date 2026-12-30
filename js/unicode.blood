@@ -1,0 +1,654 @@
+namespace js
+
+// Text helpers for JS strings, which are UTF-16 code units (Vec<u16> / [u16]).
+//
+// Conversion: utf8_to_utf16 (invalid UTF-8 becomes U+FFFD), utf16_to_utf8 (lone surrogates
+// become U+FFFD), plus push forms. Case: uni_to_upper, uni_to_lower (all Unicode simple and
+// special mappings as V8 without locale, final sigma, ß to SS). Classes: uni_is_space (JS
+// WhiteSpace and LineTerminator), uni_is_line_end, uni_is_id_start, uni_is_id_part,
+// uni_property_find and uni_property_has (regex \p{..}). uni_normalize: NFC and NFD for Latin
+// letters with combining marks. Search: u16_index_of, u16_last_index_of, u16_trim_bounds,
+// u16_eq, u16_cmp. Tables are in unicode_tables.blood.
+
+/// Normalization form for uni_normalize.
+@derive(Copy, Eq)
+pub enum NormForm {
+    Nfc
+    Nfd
+    Nfkc
+    Nfkd
+}
+
+// ---------------------------------------------------------------- UTF-8 and UTF-16
+
+/// Appends UTF-8 text as UTF-16 units. Invalid bytes become U+FFFD.
+pub fn utf8_push_utf16(mut out: Vec<u16>, s: [u8]) {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b0 = s[i].to_u32()
+        if b0 < 0x80 {
+            out.push(b0.to_u16())
+            i += 1
+            continue
+        }
+        let need: u64 = 0
+        let c: u32 = 0
+        let min: u32 = 0
+        if b0 >= 0xC2 && b0 <= 0xDF {
+            need = 1
+            c = b0 & 0x1F
+            min = 0x80
+        } else if b0 >= 0xE0 && b0 <= 0xEF {
+            need = 2
+            c = b0 & 0x0F
+            min = 0x800
+        } else if b0 >= 0xF0 && b0 <= 0xF4 {
+            need = 3
+            c = b0 & 0x07
+            min = 0x10000
+        } else {
+            out.push(0xFFFD)
+            i += 1
+            continue
+        }
+        let k: u64 = 1
+        let ok = true
+        while k <= need {
+            if i + k >= n || (s[i + k] & 0xC0) != 0x80 {
+                ok = false
+                break
+            }
+            c = (c << 6) | (s[i + k] & 0x3F).to_u32()
+            // reject overlong and out of range as soon as the second byte is known
+            if k == 1 {
+                let b1 = s[i + 1].to_u32()
+                if (b0 == 0xE0 && b1 < 0xA0) || (b0 == 0xED && b1 > 0x9F) || (b0 == 0xF0 && b1 < 0x90) || (b0 == 0xF4 && b1 > 0x8F) {
+                    ok = false
+                    break
+                }
+            }
+            k += 1
+        }
+        if !ok || c < min {
+            out.push(0xFFFD)
+            i += k
+            continue
+        }
+        u16_push_code_point(mut out, c)
+        i += need + 1
+    }
+}
+
+/// UTF-8 to UTF-16. Invalid bytes become U+FFFD.
+pub fn utf8_to_utf16(s: [u8]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(s.len())
+    utf8_push_utf16(mut out, s)
+    out
+}
+
+/// Appends UTF-16 units as UTF-8. Lone surrogates become U+FFFD.
+pub fn utf16_push_utf8(mut out: std.bytes.Bytes, s: [u16]) {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let c = s[i].to_u32()
+        if c < 0x80 {
+            out.push_byte(c.to_u8())
+            i += 1
+            continue
+        }
+        let cp = c
+        if c >= 0xD800 && c <= 0xDFFF {
+            if c <= 0xDBFF && i + 1 < n && s[i + 1] >= 0xDC00 && s[i + 1] <= 0xDFFF {
+                cp = 0x10000 + ((c - 0xD800) << 10) + (s[i + 1].to_u32() - 0xDC00)
+                i += 1
+            } else {
+                cp = 0xFFFD
+            }
+        }
+        if cp < 0x800 {
+            out.push_byte((0xC0 | (cp >> 6)).to_u8())
+            out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+        } else if cp < 0x10000 {
+            out.push_byte((0xE0 | (cp >> 12)).to_u8())
+            out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+            out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+        } else {
+            out.push_byte((0xF0 | (cp >> 18)).to_u8())
+            out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+            out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+            out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+        }
+        i += 1
+    }
+}
+
+/// UTF-16 to UTF-8. Lone surrogates become U+FFFD.
+pub fn utf16_to_utf8(s: [u16]) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    utf16_push_utf8(mut b, s)
+    b.to_str() ?? ""
+}
+
+/// The code point at `i` (joins a surrogate pair) and its length in units (1 or 2).
+pub fn u16_code_point_at(s: [u16], i: u64) -> (u32, u64) {
+    let c = s[i].to_u32()
+    if c >= 0xD800 && c <= 0xDBFF && i + 1 < s.len() {
+        let d = s[i + 1].to_u32()
+        if d >= 0xDC00 && d <= 0xDFFF {
+            return (0x10000 + ((c - 0xD800) << 10) + (d - 0xDC00), 2)
+        }
+    }
+    (c, 1)
+}
+
+/// Appends code point `c` as 1 or 2 units.
+pub fn u16_push_code_point(mut out: Vec<u16>, c: u32) {
+    if c < 0x10000 {
+        out.push(c.to_u16())
+    } else {
+        let v = c - 0x10000
+        out.push((0xD800 + (v >> 10)).to_u16())
+        out.push((0xDC00 + (v & 0x3FF)).to_u16())
+    }
+}
+
+/// UTF-16 units of UTF-8 text.
+pub fn u16_of(s: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 0x80 {
+            let v: Vec<u16> = []
+            utf8_push_utf16(mut v, std.bytes.of_str(s))
+            return v
+        }
+        out.push(b.to_u16())
+    }
+    out
+}
+
+// ---------------------------------------------------------------- properties
+
+/// Whether `c` is in property number `table` (from uni_property_find).
+pub fn uni_property_has(table: u64, c: u32) -> bool {
+    let off = UNI_PROP_INDEX[2 * table].to_u64()
+    let n = UNI_PROP_INDEX[2 * table + 1].to_u64()
+    if n == 0 || c < UNI_RANGES[off] || c > UNI_RANGES[off + 2 * n - 1] {
+        return false
+    }
+    let lo: u64 = 0
+    let hi: u64 = n
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if UNI_RANGES[off + 2 * mid] <= c {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    c <= UNI_RANGES[off + 2 * lo + 1]
+}
+
+/// Number of ranges of property `table` and the range at `i` (for building regex classes).
+pub fn uni_property_ranges(table: u64) -> u64 {
+    UNI_PROP_INDEX[2 * table + 1].to_u64()
+}
+
+pub fn uni_property_range(table: u64, i: u64) -> (u32, u32) {
+    let off = UNI_PROP_INDEX[2 * table].to_u64()
+    (UNI_RANGES[off + 2 * i], UNI_RANGES[off + 2 * i + 1])
+}
+
+/// Finds a property by its \p{...} text ("L", "Letter", "Script=Latin", "sc=Greek",
+/// "General_Category=Lu"). -1 when not supported.
+pub fn uni_property_find(name: [u16]) -> i64 {
+    for k in 0..UNI_PROP_NAMES.len() {
+        let s = UNI_PROP_NAMES[k]
+        if s.len() == name.len() {
+            let same = true
+            for i in 0..s.len() {
+                if s.byte(i).to_u16() != name[i] {
+                    same = false
+                    break
+                }
+            }
+            if same {
+                return UNI_PROP_OF_NAME[k].to_i64()
+            }
+        }
+    }
+    -1
+}
+
+/// JS WhiteSpace or LineTerminator, as String.prototype.trim and \s use.
+pub fn uni_is_space(c: u32) -> bool {
+    if c < 0x80 {
+        return c == 0x20 || (c >= 0x09 && c <= 0x0D)
+    }
+    c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF
+}
+
+/// LineTerminator: LF, CR, U+2028, U+2029.
+pub fn uni_is_line_end(c: u32) -> bool {
+    c == 0x0A || c == 0x0D || c == 0x2028 || c == 0x2029
+}
+
+/// ID_Start or $ or _.
+pub fn uni_is_id_start(c: u32) -> bool {
+    if c < 0x80 {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '$' || c == '_'
+    }
+    uni_property_has(UNI_P_ID_START, c)
+}
+
+/// ID_Continue or $ or ZWNJ or ZWJ.
+pub fn uni_is_id_part(c: u32) -> bool {
+    if c < 0x80 {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '$' || c == '_'
+    }
+    c == 0x200C || c == 0x200D || uni_property_has(UNI_P_ID_CONTINUE, c)
+}
+
+// ---------------------------------------------------------------- case
+
+priv fn case_run_map(tab: [u32], c: u32) -> u32 {
+    let n = tab.len() / 4
+    if n == 0 || c < tab[0] {
+        return c
+    }
+    let lo: u64 = 0
+    let hi: u64 = n
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if tab[4 * mid] <= c {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let first = tab[4 * lo]
+    let count = tab[4 * lo + 1]
+    let step = tab[4 * lo + 2]
+    let off = c - first
+    if off < count * step && off % step == 0 {
+        return std.u32.wrapping_add(c, tab[4 * lo + 3])
+    }
+    c
+}
+
+/// Simple one to one uppercase of a code point.
+pub fn uni_upper_cp(c: u32) -> u32 {
+    if c < 0x80 {
+        return if c >= 'a' && c <= 'z' { c - 32 } else { c }
+    }
+    case_run_map(UNI_UPPER, c)
+}
+
+/// Simple one to one lowercase of a code point.
+pub fn uni_lower_cp(c: u32) -> u32 {
+    if c < 0x80 {
+        return if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+    }
+    case_run_map(UNI_LOWER, c)
+}
+
+/// Case folding key of a code point for regex with i and u: two code points match when their
+/// keys are equal.
+pub fn uni_fold_cp(c: u32) -> u32 {
+    if c < 0x80 {
+        return if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+    }
+    if c == 0x130 || c == 0x131 {
+        return c
+    }
+    uni_lower_cp(uni_upper_cp(c))
+}
+
+priv fn multi_find(tab: [u32], c: u32) -> i64 {
+    let n = tab.len() / 4
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let v = tab[4 * mid]
+        if v == c {
+            return mid.to_i64()
+        }
+        if v < c {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    -1
+}
+
+/// String.prototype.toUpperCase.
+pub fn uni_to_upper(s: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let u = s[i]
+        if u < 0x80 {
+            out.push(if u >= 'a' && u <= 'z' { u - 32 } else { u })
+            i += 1
+            continue
+        }
+        let r = u16_code_point_at(s, i)
+        let c = r.0
+        i += r.1
+        let m = multi_find(UNI_UPPER_MULTI, c)
+        if m >= 0 {
+            let b = 4 * m.to_u64()
+            for k in 1..4 {
+                let v = UNI_UPPER_MULTI[b + k]
+                if v != 0 {
+                    out.push(v.to_u16())
+                }
+            }
+        } else {
+            u16_push_code_point(mut out, case_run_map(UNI_UPPER, c))
+        }
+    }
+    out
+}
+
+priv fn cp_before(s: [u16], i: u64) -> (u32, u64) {
+    let c = s[i - 1].to_u32()
+    if c >= 0xDC00 && c <= 0xDFFF && i >= 2 {
+        let h = s[i - 2].to_u32()
+        if h >= 0xD800 && h <= 0xDBFF {
+            return (0x10000 + ((h - 0xD800) << 10) + (c - 0xDC00), 2)
+        }
+    }
+    (c, 1)
+}
+
+/// Final_Sigma: a cased letter before (skipping case-ignorable) and none after.
+priv fn final_sigma(s: [u16], at: u64) -> bool {
+    let i = at
+    let before = false
+    while i > 0 {
+        let r = cp_before(s, i)
+        i -= r.1
+        if uni_property_has(UNI_P_CASE_IGNORABLE, r.0) {
+            continue
+        }
+        before = uni_property_has(UNI_P_CASED, r.0)
+        break
+    }
+    if !before {
+        return false
+    }
+    let j = at + 1
+    while j < s.len() {
+        let r = u16_code_point_at(s, j)
+        j += r.1
+        if uni_property_has(UNI_P_CASE_IGNORABLE, r.0) {
+            continue
+        }
+        return !uni_property_has(UNI_P_CASED, r.0)
+    }
+    true
+}
+
+/// String.prototype.toLowerCase (final sigma included).
+pub fn uni_to_lower(s: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let u = s[i]
+        if u < 0x80 {
+            out.push(if u >= 'A' && u <= 'Z' { u + 32 } else { u })
+            i += 1
+            continue
+        }
+        if u == 0x3A3 {
+            out.push(if final_sigma(s, i) { 0x3C2 } else { 0x3C3 })
+            i += 1
+            continue
+        }
+        let r = u16_code_point_at(s, i)
+        let c = r.0
+        i += r.1
+        let m = multi_find(UNI_LOWER_MULTI, c)
+        if m >= 0 {
+            let b = 4 * m.to_u64()
+            for k in 1..4 {
+                let v = UNI_LOWER_MULTI[b + k]
+                if v != 0 {
+                    out.push(v.to_u16())
+                }
+            }
+        } else {
+            u16_push_code_point(mut out, case_run_map(UNI_LOWER, c))
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- normalize
+
+priv fn ccc_of(c: u32) -> u8 {
+    if c >= 0x300 && c <= 0x36F { UNI_CCC[(c - 0x300).to_u64()] } else { 0 }
+}
+
+priv fn decomp_find(c: u32) -> i64 {
+    let n = UNI_DECOMP.len() / 5
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let v = UNI_DECOMP[5 * mid]
+        if v == c {
+            return mid.to_i64()
+        }
+        if v < c {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    -1
+}
+
+priv fn compose_pair(a: u32, b: u32) -> u32 {
+    let n = UNI_COMP.len() / 3
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let x = UNI_COMP[3 * mid]
+        let y = UNI_COMP[3 * mid + 1]
+        if x == a && y == b {
+            return UNI_COMP[3 * mid + 2]
+        }
+        if x < a || (x == a && y < b) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    0
+}
+
+/// String.prototype.normalize. Composition and decomposition cover Latin letters with
+/// combining marks (U+00C0 to U+024F, U+1E00 to U+1EFF); NFKC and NFKD behave as NFC and NFD.
+pub fn uni_normalize(s: [u16], form: NormForm) -> Vec<u16> {
+    // decompose to code points
+    let cps: Vec<u32> = Vec.with_capacity(s.len())
+    let i: u64 = 0
+    let quick = true
+    while i < s.len() {
+        let r = u16_code_point_at(s, i)
+        i += r.1
+        let c = r.0
+        if c >= 0xC0 {
+            quick = false
+        }
+        let d = if c >= 0xC0 { decomp_find(c) } else { -1 }
+        if d >= 0 {
+            let b = 5 * d.to_u64()
+            for k in 1..5 {
+                let v = UNI_DECOMP[b + k]
+                if v != 0 {
+                    cps.push(v)
+                }
+            }
+        } else {
+            cps.push(c)
+        }
+    }
+    if quick {
+        let out: Vec<u16> = Vec.with_capacity(s.len())
+        for u in s {
+            out.push(u)
+        }
+        return out
+    }
+    // canonical order: stable sort of runs of nonzero ccc
+    let n = cps.len()
+    let k: u64 = 1
+    while k < n {
+        let c = ccc_of(cps[k])
+        if c != 0 {
+            let j = k
+            while j > 0 && ccc_of(cps[j - 1]) > c {
+                cps.swap(j - 1, j)
+                j -= 1
+            }
+        }
+        k += 1
+    }
+    let out: Vec<u16> = Vec.with_capacity(s.len())
+    if form == NormForm.Nfd || form == NormForm.Nfkd {
+        for c in cps {
+            u16_push_code_point(mut out, c)
+        }
+        return out
+    }
+    // compose
+    let res: Vec<u32> = []
+    let starter: i64 = -1
+    let last_cc: i64 = -1
+    for c in cps {
+        let cc = ccc_of(c).to_i64()
+        if starter >= 0 && (last_cc == -1 || (last_cc != 0 && last_cc < cc)) {
+            let su = starter.to_u64()
+            let p = compose_pair(res[su], c)
+            if p != 0 {
+                res[su] = p
+                continue
+            }
+        }
+        if cc == 0 {
+            starter = res.len().to_i64()
+            last_cc = -1
+        } else {
+            last_cc = cc
+        }
+        res.push(c)
+    }
+    for c in res {
+        u16_push_code_point(mut out, c)
+    }
+    out
+}
+
+// ---------------------------------------------------------------- search
+
+/// First index of `needle` in `hay` at or after `from`, or -1. Empty needle gives min(from, len).
+pub fn u16_index_of(hay: [u16], needle: [u16], from: u64) -> i64 {
+    let n = hay.len()
+    let m = needle.len()
+    if m == 0 {
+        return std.num.min(from, n).to_i64()
+    }
+    if m > n || from > n - m {
+        return -1
+    }
+    let first = needle[0]
+    let last = n - m
+    let i = from
+    while i <= last {
+        if hay[i] == first {
+            let k: u64 = 1
+            while k < m && hay[i + k] == needle[k] {
+                k += 1
+            }
+            if k == m {
+                return i.to_i64()
+            }
+        }
+        i += 1
+    }
+    -1
+}
+
+/// Last index of `needle` in `hay` at or before `from`, or -1.
+pub fn u16_last_index_of(hay: [u16], needle: [u16], from: u64) -> i64 {
+    let n = hay.len()
+    let m = needle.len()
+    if m > n {
+        return -1
+    }
+    let start = std.num.min(from, n - m)
+    let i = start + 1
+    while i > 0 {
+        let p = i - 1
+        let k: u64 = 0
+        while k < m && hay[p + k] == needle[k] {
+            k += 1
+        }
+        if k == m {
+            return p.to_i64()
+        }
+        i -= 1
+    }
+    -1
+}
+
+/// Bounds [start, end) of `s` after trimming JS white space at the start and/or end.
+pub fn u16_trim_bounds(s: [u16], start: bool, end: bool) -> (u64, u64) {
+    let a: u64 = 0
+    let b = s.len()
+    if start {
+        while a < b && uni_is_space(s[a].to_u32()) {
+            a += 1
+        }
+    }
+    if end {
+        while b > a && uni_is_space(s[b - 1].to_u32()) {
+            b -= 1
+        }
+    }
+    (a, b)
+}
+
+/// Code unit equality.
+pub fn u16_eq(a: [u16], b: [u16]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Code unit order, as the < operator on strings: -1, 0 or 1.
+pub fn u16_cmp(a: [u16], b: [u16]) -> i64 {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a[i] != b[i] {
+            return if a[i] < b[i] { -1 } else { 1 }
+        }
+    }
+    if a.len() == b.len() { 0 } else if a.len() < b.len() { -1 } else { 1 }
+}

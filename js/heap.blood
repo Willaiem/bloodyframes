@@ -1,0 +1,520 @@
+namespace js
+
+// The heap: strings, atoms (interned property keys and symbols), objects and shapes.
+// Objects and strings live in arenas addressed by u32 and are freed by the mark-sweep
+// collector in gc.blood.
+
+pub const A_W: u8 = 1
+pub const A_E: u8 = 2
+pub const A_C: u8 = 4
+pub const A_ACC: u8 = 8
+pub const A_DATA: u8 = 7
+
+// object kinds
+pub const K_FREE: u8 = 0
+pub const K_ORD: u8 = 1
+pub const K_ARRAY: u8 = 2
+pub const K_CLOSURE: u8 = 3
+pub const K_NATIVE: u8 = 4
+pub const K_BOUND: u8 = 5
+pub const K_ENV: u8 = 6
+pub const K_ERROR: u8 = 7
+pub const K_BOXED: u8 = 8
+pub const K_DATE: u8 = 9
+pub const K_MAP: u8 = 10
+pub const K_SET: u8 = 11
+pub const K_PROMISE: u8 = 14
+pub const K_GEN: u8 = 15
+pub const K_ARGS: u8 = 16
+pub const K_REGEXP: u8 = 17
+pub const K_ITER: u8 = 18
+pub const K_ACCESSOR: u8 = 19
+pub const K_TYPED: u8 = 20
+pub const K_BUFFER: u8 = 21
+pub const K_FORIN: u8 = 22
+
+// object flags
+pub const F_NOEXT: u8 = 1
+pub const F_PROTO: u8 = 2
+pub const F_FROZEN: u8 = 4
+pub const F_CTOR: u8 = 8
+pub const F_SEALED: u8 = 16
+
+pub struct JStr {
+    pub units: Vec<u16>
+    pub atom: u32 = NONE
+}
+
+pub struct AtomInfo {
+    pub str: u32
+    pub sym: bool = false
+    /// The array index this key spells, or -1.
+    pub idx: i64 = -1
+}
+
+pub struct Obj {
+    pub shape: u32 = 0
+    pub kind: u8 = 0
+    pub flags: u8 = 0
+    pub tag: u64 = 0
+    pub a: u64 = 0
+    pub b: u64 = 0
+    pub c: u64 = 0
+    pub slots: Vec<Value> = []
+    pub elems: Vec<Value> = []
+}
+
+pub struct Shape {
+    pub proto: Value
+    pub keys: Vec<u32> = []
+    pub attrs: Vec<u8> = []
+    pub index: Map<u32, u32> = Map.new()
+    pub trans: Map<u64, u32> = Map.new()
+    pub dict: bool = false
+}
+
+/// Entries of a Map or Set. Deleted entries keep a hole so that iterators stay valid.
+pub struct MapData {
+    pub keys: Vec<Value> = []
+    pub vals: Vec<Value> = []
+    pub index: Map<u64, u64> = Map.new()
+    pub size: u64 = 0
+}
+
+pub struct Heap {
+    pub objs: Vec<Obj> = []
+    pub obj_free: Vec<u32> = []
+    pub obj_mark: Vec<u8> = []
+    pub strs: Vec<JStr> = []
+    pub str_free: Vec<u32> = []
+    pub str_mark: Vec<u8> = []
+    pub atoms: Vec<AtomInfo> = []
+    pub atab: Vec<u32> = []
+    pub shapes: Vec<Shape> = []
+    pub shape_free: Vec<u32> = []
+    pub proto_root: Map<u64, u32> = Map.new()
+    pub maps: Vec<MapData> = []
+    pub map_free: Vec<u32> = []
+    /// Bumped when a prototype object changes shape; guards cached prototype lookups.
+    pub epoch: u32 = 1
+    pub allocs: u64 = 0
+    /// Tags of swept objects, for the host.
+    pub freed_tags: Vec<u64> = []
+}
+
+pub fn Heap.create() -> Heap {
+    let h = Heap {}
+    h.atab = Vec.filled(1024, NONE)
+    // string 0 is "", atom 0 is ""
+    let e: Vec<u16> = []
+    h.new_str(move e)
+    let none: Vec<u16> = []
+    h.intern(none)
+    h.intern_well_known()
+    h
+}
+
+// ---------------------------------------------------------------- strings
+
+pub fn Heap.new_str(mut h: Heap, move units: Vec<u16>) -> u32 {
+    h.allocs += 1
+    if (try h.str_free.pop()).ok() is .Some(i) {
+        h.strs[i.to_u64()] = JStr { units }
+        h.str_mark[i.to_u64()] = 0
+        return i
+    }
+    h.strs.push(JStr { units })
+    h.str_mark.push(0)
+    (h.strs.len() - 1).to_u32()
+}
+
+pub fn Heap.new_str_units(mut h: Heap, units: [u16]) -> u32 {
+    let v: Vec<u16> = Vec.with_capacity(units.len())
+    for u in units { v.push(u) }
+    h.new_str(move v)
+}
+
+pub fn Heap.new_str_utf8(mut h: Heap, s: str) -> u32 {
+    h.new_str(utf8_units(s))
+}
+
+/// UTF-8 text to UTF-16 units.
+pub fn utf8_units(s: str) -> Vec<u16> {
+    let b: [u8] = s
+    let out: Vec<u16> = Vec.with_capacity(b.len())
+    utf8_push_units(mut out, b)
+    out
+}
+
+pub fn utf8_push_units(mut out: Vec<u16>, b: [u8]) {
+    let n = b.len()
+    let i: u64 = 0
+    while i < n {
+        let c = b[i]
+        if c < 0x80 {
+            out.push(c.to_u16())
+            i += 1
+            continue
+        }
+        let cp: u32 = 0xFFFD
+        let k: u64 = 1
+        if c >= 0xF0 && i + 3 < n {
+            cp = ((c.to_u32() & 7) << 18) | ((b[i + 1].to_u32() & 63) << 12) | ((b[i + 2].to_u32() & 63) << 6) | (b[i + 3].to_u32() & 63)
+            k = 4
+        } else if c >= 0xE0 && c < 0xF0 && i + 2 < n {
+            cp = ((c.to_u32() & 15) << 12) | ((b[i + 1].to_u32() & 63) << 6) | (b[i + 2].to_u32() & 63)
+            k = 3
+        } else if c >= 0xC0 && c < 0xE0 && i + 1 < n {
+            cp = ((c.to_u32() & 31) << 6) | (b[i + 1].to_u32() & 63)
+            k = 2
+        }
+        push_cp(mut out, cp)
+        i += k
+    }
+}
+
+pub fn push_cp(mut out: Vec<u16>, cp: u32) {
+    if cp >= 0x10000 {
+        let c = cp - 0x10000
+        out.push((0xD800 + (c >> 10)).to_u16())
+        out.push((0xDC00 + (c & 0x3FF)).to_u16())
+    } else {
+        out.push(cp.to_u16())
+    }
+}
+
+pub fn push_ascii(mut out: Vec<u16>, s: str) {
+    let b: [u8] = s
+    for c in b { out.push(c.to_u16()) }
+}
+
+/// UTF-16 units to UTF-8 text; lone surrogates become U+FFFD.
+pub fn units_utf8(u: [u16]) -> str {
+    let out = std.bytes.Bytes.with_capacity(u.len())
+    push_units_utf8(mut out, u)
+    out.to_str() ?? ""
+}
+
+pub fn push_units_utf8(mut out: std.bytes.Bytes, u: [u16]) {
+    let i: u64 = 0
+    while i < u.len() {
+        let c = u[i].to_u32()
+        i += 1
+        if c < 0x80 {
+            out.push_byte(c.to_u8())
+            continue
+        }
+        let cp = c
+        if c >= 0xD800 && c < 0xDC00 {
+            if i < u.len() && u[i] >= 0xDC00 && u[i] < 0xE000 {
+                cp = 0x10000 + ((c - 0xD800) << 10) + (u[i].to_u32() - 0xDC00)
+                i += 1
+            } else {
+                cp = 0xFFFD
+            }
+        } else if c >= 0xDC00 && c < 0xE000 {
+            cp = 0xFFFD
+        }
+        if cp < 0x800 {
+            out.push_byte((0xC0 | (cp >> 6)).to_u8())
+            out.push_byte((0x80 | (cp & 63)).to_u8())
+        } else if cp < 0x10000 {
+            out.push_byte((0xE0 | (cp >> 12)).to_u8())
+            out.push_byte((0x80 | ((cp >> 6) & 63)).to_u8())
+            out.push_byte((0x80 | (cp & 63)).to_u8())
+        } else {
+            out.push_byte((0xF0 | (cp >> 18)).to_u8())
+            out.push_byte((0x80 | ((cp >> 12) & 63)).to_u8())
+            out.push_byte((0x80 | ((cp >> 6) & 63)).to_u8())
+            out.push_byte((0x80 | (cp & 63)).to_u8())
+        }
+    }
+}
+
+pub fn Heap.str_text(h: Heap, i: u32) -> str {
+    units_utf8(h.strs[i.to_u64()].units)
+}
+
+// ---------------------------------------------------------------- atoms
+
+fn hash_units(u: [u16]) -> u64 {
+    let x: u64 = 0xcbf29ce484222325
+    for c in u {
+        x = (x ^ c.to_u64()).wrapping_mul(0x100000001b3)
+    }
+    x ^ (x >> 29)
+}
+
+pub fn units_eq(a: [u16], b: [u16]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// The array index (0 to 2^32-2) that the text spells canonically, or -1.
+pub fn index_of_text(u: [u16]) -> i64 {
+    let n = u.len()
+    if n == 0 || n > 10 { return -1 }
+    if u[0] == '0' && n > 1 { return -1 }
+    let v: u64 = 0
+    for c in u {
+        if c < '0' || c > '9' { return -1 }
+        v = v * 10 + (c - '0').to_u64()
+    }
+    if v >= 4294967295 { return -1 }
+    v.to_i64()
+}
+
+/// Atom for these units, made on first use.
+pub fn Heap.intern(mut h: Heap, u: [u16]) -> u32 {
+    let mask = h.atab.len() - 1
+    let i = hash_units(u) & mask
+    loop {
+        let a = h.atab[i]
+        if a == NONE { break }
+        let si = h.atoms[a.to_u64()].str
+        if units_eq(h.strs[si.to_u64()].units, u) { return a }
+        i = (i + 1) & mask
+    }
+    let s = h.new_str_units(u)
+    let id = h.atoms.len().to_u32()
+    h.atoms.push(AtomInfo { str: s, idx: index_of_text(u) })
+    h.strs[s.to_u64()].atom = id
+    h.atab[i] = id
+    if h.atoms.len() * 2 > h.atab.len() { h.grow_atab() }
+    id
+}
+
+fn Heap.grow_atab(mut h: Heap) {
+    let n = h.atab.len() * 2
+    h.atab = Vec.filled(n, NONE)
+    let mask = n - 1
+    for id in 0..h.atoms.len() {
+        if h.atoms[id].sym { continue }
+        let si = h.atoms[id].str
+        let i = hash_units(h.strs[si.to_u64()].units) & mask
+        while h.atab[i] != NONE { i = (i + 1) & mask }
+        h.atab[i] = id.to_u32()
+    }
+}
+
+pub fn Heap.intern_str(mut h: Heap, s: str) -> u32 {
+    let u = utf8_units(s)
+    h.intern(u)
+}
+
+/// Atom of a string value, cached in the string.
+pub fn Heap.atom_of_str(mut h: Heap, si: u32) -> u32 {
+    let a = h.strs[si.to_u64()].atom
+    if a != NONE { return a }
+    let u = std.mem.take(mut h.strs[si.to_u64()].units)
+    let id = h.intern(u)
+    h.strs[si.to_u64()].units = u
+    h.strs[si.to_u64()].atom = id
+    id
+}
+
+pub fn Heap.new_symbol(mut h: Heap, desc: u32) -> u32 {
+    let id = h.atoms.len().to_u32()
+    h.atoms.push(AtomInfo { str: desc, sym: true })
+    id
+}
+
+pub fn Heap.atom_units(h: Heap, a: u32) -> view Vec<u16> {
+    let si = h.atoms[a.to_u64()].str
+    if si == NONE { return h.strs[0].units }
+    h.strs[si.to_u64()].units
+}
+
+pub fn Heap.atom_text(h: Heap, a: u32) -> str {
+    units_utf8(h.atom_units(a).view_of())
+}
+
+// ---------------------------------------------------------------- shapes
+
+pub fn Heap.root_shape(mut h: Heap, proto: Value) -> u32 {
+    // a prototype's index stays in ICs: freeing it must invalidate them (see gc)
+    h.mark_proto(proto)
+    if h.proto_root.lookup(proto.bits) is .Some(s) { return s }
+    let s = h.add_shape(Shape { proto })
+    h.proto_root.insert(proto.bits, s)
+    s
+}
+
+fn Heap.add_shape(mut h: Heap, move s: Shape) -> u32 {
+    if (try h.shape_free.pop()).ok() is .Some(i) {
+        h.shapes[i.to_u64()] = s
+        return i
+    }
+    h.shapes.push(s)
+    (h.shapes.len() - 1).to_u32()
+}
+
+/// Slot of `key` in the shape, or NONE.
+pub fn Heap.shape_find(h: Heap, s: u32, key: u32) -> u32 {
+    let sh = h.shapes[s.to_u64()]
+    let n = sh.keys.len()
+    if n <= 8 {
+        for i in 0..n {
+            if sh.keys[i] == key { return i.to_u32() }
+        }
+        return NONE
+    }
+    sh.index.lookup(key) ?? NONE
+}
+
+/// The shape after adding `key` with `attrs` to shape `s`. Dictionary shapes change in place.
+pub fn Heap.shape_add(mut h: Heap, s: u32, key: u32, attrs: u8) -> u32 {
+    let si = s.to_u64()
+    if h.shapes[si].dict {
+        let n = h.shapes[si].keys.len().to_u32()
+        h.shapes[si].keys.push(key)
+        h.shapes[si].attrs.push(attrs)
+        h.shapes[si].index.insert(key, n)
+        return s
+    }
+    let tk = (key.to_u64() << 8) | attrs.to_u64()
+    if h.shapes[si].trans.lookup(tk) is .Some(c) { return c }
+    let keys = h.shapes[si].keys.clone()
+    let at = h.shapes[si].attrs.clone()
+    let n = keys.len()
+    keys.push(key)
+    at.push(attrs)
+    let big = n + 1 > 64
+    let ns = Shape { proto: h.shapes[si].proto, keys, attrs: at, dict: big }
+    if n + 1 > 8 {
+        for i in 0..(n + 1) {
+            ns.index.insert(ns.keys[i], i.to_u32())
+        }
+    }
+    let c = h.add_shape(move ns)
+    if !big {
+        h.shapes[si].trans.insert(tk, c)
+    }
+    c
+}
+
+/// A private copy of the shape for one object (dictionary mode).
+pub fn Heap.shape_dict_copy(mut h: Heap, s: u32) -> u32 {
+    let si = s.to_u64()
+    let ns = Shape { proto: h.shapes[si].proto, keys: h.shapes[si].keys.clone(), attrs: h.shapes[si].attrs.clone(), dict: true }
+    for i in 0..ns.keys.len() {
+        ns.index.insert(ns.keys[i], i.to_u32())
+    }
+    h.add_shape(move ns)
+}
+
+/// Makes the object's shape private so it may change in place.
+pub fn Heap.make_dict(mut h: Heap, o: u32) {
+    let s = h.objs[o.to_u64()].shape
+    if h.shapes[s.to_u64()].dict { return }
+    let ns = h.shape_dict_copy(s)
+    h.objs[o.to_u64()].shape = ns
+    h.touch(o)
+}
+
+/// Records a shape change of a prototype object.
+pub fn Heap.touch(mut h: Heap, o: u32) {
+    if (h.objs[o.to_u64()].flags & F_PROTO) != 0 { h.epoch += 1 }
+}
+
+// ---------------------------------------------------------------- objects
+
+pub fn Heap.alloc(mut h: Heap, kind: u8, shape: u32) -> u32 {
+    h.allocs += 1
+    if (try h.obj_free.pop()).ok() is .Some(i) {
+        let k = i.to_u64()
+        h.objs[k].shape = shape
+        h.objs[k].kind = kind
+        h.objs[k].flags = 0
+        h.objs[k].tag = 0
+        h.objs[k].a = 0
+        h.objs[k].b = 0
+        h.objs[k].c = 0
+        h.obj_mark[k] = 0
+        return i
+    }
+    h.objs.push(Obj { shape, kind })
+    h.obj_mark.push(0)
+    (h.objs.len() - 1).to_u32()
+}
+
+pub fn Heap.proto_of(h: Heap, o: u32) -> Value {
+    h.shapes[h.objs[o.to_u64()].shape.to_u64()].proto
+}
+
+pub fn Heap.mark_proto(mut h: Heap, p: Value) {
+    if p.is_object() {
+        let pi = p.index().to_u64()
+        h.objs[pi].flags = h.objs[pi].flags | F_PROTO
+    }
+}
+
+pub fn Heap.set_proto(mut h: Heap, o: u32, p: Value) {
+    let s = h.objs[o.to_u64()].shape
+    h.mark_proto(p)
+    if h.shapes[s.to_u64()].dict {
+        h.shapes[s.to_u64()].proto = p
+    } else if h.shapes[s.to_u64()].keys.len() == 0 {
+        h.objs[o.to_u64()].shape = h.root_shape(p)
+    } else {
+        let ns = h.shape_dict_copy(s)
+        h.shapes[ns.to_u64()].proto = p
+        h.objs[o.to_u64()].shape = ns
+    }
+    h.epoch += 1
+}
+
+/// Adds a new own property; the key must not be present.
+pub fn Heap.add_prop(mut h: Heap, o: u32, key: u32, v: Value, attrs: u8) {
+    let oi = o.to_u64()
+    let s = h.objs[oi].shape
+    let ns = h.shape_add(s, key, attrs)
+    h.objs[oi].shape = ns
+    h.objs[oi].slots.push(v)
+    h.touch(o)
+}
+
+/// Removes an own property at `slot`.
+pub fn Heap.remove_prop(mut h: Heap, o: u32, slot: u32) {
+    h.make_dict(o)
+    let oi = o.to_u64()
+    let s = h.objs[oi].shape.to_u64()
+    let si = slot.to_u64()
+    let n = h.shapes[s].keys.len()
+    let i = si
+    while i + 1 < n {
+        h.shapes[s].keys[i] = h.shapes[s].keys[i + 1]
+        h.shapes[s].attrs[i] = h.shapes[s].attrs[i + 1]
+        h.objs[oi].slots[i] = h.objs[oi].slots[i + 1]
+        i += 1
+    }
+    h.shapes[s].keys.truncate(n - 1)
+    h.shapes[s].attrs.truncate(n - 1)
+    h.objs[oi].slots.truncate(n - 1)
+    h.shapes[s].index = Map.new()
+    for j in 0..(n - 1) {
+        h.shapes[s].index.insert(h.shapes[s].keys[j], j.to_u32())
+    }
+    h.epoch += 1
+}
+
+pub fn Heap.set_attrs(mut h: Heap, o: u32, slot: u32, attrs: u8) {
+    let s = h.objs[o.to_u64()].shape.to_u64()
+    if h.shapes[s].attrs[slot.to_u64()] == attrs { return }
+    h.make_dict(o)
+    let s2 = h.objs[o.to_u64()].shape.to_u64()
+    h.shapes[s2].attrs[slot.to_u64()] = attrs
+    h.epoch += 1
+}
+
+pub fn Heap.new_map_data(mut h: Heap) -> u32 {
+    if (try h.map_free.pop()).ok() is .Some(i) {
+        h.maps[i.to_u64()] = MapData {}
+        return i
+    }
+    h.maps.push(MapData {})
+    (h.maps.len() - 1).to_u32()
+}

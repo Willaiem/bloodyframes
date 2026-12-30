@@ -1,0 +1,172 @@
+namespace js
+
+// Iteration protocol for for-of, spread and destructuring, and for-in key lists.
+// An iteration uses three stack slots: iterator (or the array), next method (or the
+// index as a number for the array fast path), done flag.
+
+/// Whether iterating this array may skip the iterator protocol.
+pub fn Vm.array_iter_pristine<H>(mut vm: Vm<H>, v: Value) -> bool {
+    let m = vm.get_prop(v, SYM_ITERATOR, v)
+    if vm.has_exc { return false }
+    if m.bits != vm.orig_array_values.bits { return false }
+    let ip = Value { bits: vm.protos[PR_ARRAY_ITER].bits }
+    let n = vm.get_own_data(ip, AT_NEXT)
+    n.bits == vm.orig_array_iter_next.bits
+}
+
+pub fn Vm.iter_init<H>(mut vm: Vm<H>, at: u64, src: Value, is_async: bool) {
+    vm.stack[at + 2] = Value { bits: V_FALSE }
+    if !is_async && src.is_object() {
+        let k = vm.heap.objs[src.index().to_u64()].kind
+        if (k == K_ARRAY || k == K_ARGS) && vm.array_iter_pristine(src) {
+            vm.stack[at] = src
+            vm.stack[at + 1] = Value.num(0.0)
+            return
+        }
+    }
+    if src.is_nullish() || src.is_hole() {
+        let _ = vm.type_error("${vm.to_str(src)} is not iterable")
+        return
+    }
+    let m = Value.undefined()
+    if is_async {
+        m = vm.get_value_prop(src, SYM_ASYNC_ITERATOR)
+        if vm.has_exc { return }
+    }
+    if is_async { vm.stack[at + 3] = Value.of_bool(m.is_nullish()) }
+    if m.is_nullish() {
+        m = vm.get_value_prop(src, SYM_ITERATOR)
+        if vm.has_exc { return }
+    }
+    if !m.is_object() || !vm.is_callable_obj(m.index()) {
+        let _ = vm.type_error("${vm.iterable_text(src)} is not iterable")
+        return
+    }
+    let it = vm.call_value(m, src, [])
+    if vm.has_exc { return }
+    if !it.is_object() {
+        let _ = vm.type_error("Result of the Symbol.iterator method is not an object")
+        return
+    }
+    let nx = vm.get_prop(it, AT_NEXT, it)
+    if vm.has_exc { return }
+    vm.stack[at] = it
+    vm.stack[at + 1] = nx
+}
+
+/// Text for "x is not iterable" messages.
+pub fn Vm.iterable_text<H>(mut vm: Vm<H>, v: Value) -> str {
+    if v.is_object() {
+        if vm.is_callable_obj(v.index()) { return "function" }
+        return "object"
+    }
+    if v.is_string() { return "\"${vm.to_str(v)}\"" }
+    vm.to_str(v)
+}
+
+/// The next value, or hole when done.
+pub fn Vm.iter_step<H>(mut vm: Vm<H>, at: u64) -> Value {
+    if vm.stack[at + 2].bits == V_TRUE { return Value.hole() }
+    let nx = vm.stack[at + 1]
+    if nx.is_number() {
+        let arr = vm.stack[at].index().to_u64()
+        let i = nx.as_num().to_u64()
+        if i < vm.heap.objs[arr].elems.len() {
+            let e = vm.heap.objs[arr].elems[i]
+            vm.stack[at + 1] = Value.num((i + 1).to_f64())
+            return if e.is_hole() { Value.undefined() } else { e }
+        }
+        vm.stack[at + 2] = Value { bits: V_TRUE }
+        return Value.hole()
+    }
+    let it = vm.stack[at]
+    let r = vm.call_value(nx, it, [])
+    if vm.has_exc {
+        vm.stack[at + 2] = Value { bits: V_TRUE }
+        return Value.hole()
+    }
+    if !r.is_object() {
+        vm.stack[at + 2] = Value { bits: V_TRUE }
+        let _ = vm.type_error("Iterator result ${vm.to_str(r)} is not an object")
+        return Value.hole()
+    }
+    let d = vm.get_prop(r, AT_DONE, r)
+    if vm.has_exc { return Value.hole() }
+    if vm.truthy(d) {
+        vm.stack[at + 2] = Value { bits: V_TRUE }
+        return Value.hole()
+    }
+    let v = vm.get_prop(r, AT_VALUE, r)
+    if vm.has_exc { return Value.hole() }
+    if v.is_hole() { Value.undefined() } else { v }
+}
+
+/// Calls iterator.return() when the iteration did not finish.
+pub fn Vm.iter_close<H>(mut vm: Vm<H>, at: u64) {
+    if vm.stack[at + 2].bits == V_TRUE { return }
+    vm.stack[at + 2] = Value { bits: V_TRUE }
+    let nx = vm.stack[at + 1]
+    if nx.is_number() { return }
+    let it = vm.stack[at]
+    let pending = vm.has_exc
+    let exc = Value { bits: vm.exc.bits }
+    vm.has_exc = false
+    let m = vm.get_prop(it, AT_RETURN, it)
+    if !vm.has_exc && m.is_object() && vm.is_callable_obj(m.index()) {
+        vm.call_value(m, it, [])
+    }
+    if pending {
+        vm.has_exc = true
+        vm.exc = exc
+    }
+}
+
+/// An iterator result object { value, done }.
+pub fn Vm.iter_result<H>(mut vm: Vm<H>, v: Value, done: bool) -> Value {
+    let s = vm.iter_result_shape
+    let o = vm.heap.alloc(K_ORD, s)
+    let oi = o.to_u64()
+    vm.heap.objs[oi].slots.clear()
+    vm.heap.objs[oi].slots.push(v)
+    vm.heap.objs[oi].slots.push(Value.of_bool(done))
+    Value.obj_ref(o)
+}
+
+// ---------------------------------------------------------------- for-in
+
+pub fn Vm.forin_init<H>(mut vm: Vm<H>, src: Value) -> Value {
+    let it = vm.heap.alloc(K_FORIN, 0)
+    let iv = Value.obj_ref(it)
+    if src.is_nullish() || src.is_hole() { return iv }
+    let o = vm.to_object(src)
+    if vm.has_exc { return iv }
+    vm.heap.objs[it.to_u64()].a = o.bits
+    let seen: Set<u32> = Set.new()
+    let cur = o
+    let keys: Vec<Value> = []
+    while cur.is_object() {
+        let ks = vm.own_keys(cur, false, false)
+        for k in ks {
+            if seen.contains(k) { continue }
+            seen.insert(k)
+            if vm.own_enumerable(cur.index(), k) { keys.push(vm.atom_str(k)) }
+        }
+        cur = vm.heap.proto_of(cur.index())
+    }
+    vm.heap.objs[it.to_u64()].elems = keys
+    iv
+}
+
+/// Next key that is still present, or hole.
+pub fn Vm.forin_next<H>(mut vm: Vm<H>, at: u64) -> Value {
+    let it = vm.stack[at].index().to_u64()
+    let o = Value { bits: vm.heap.objs[it].a }
+    loop {
+        let i = vm.stack[at + 1].as_num().to_u64()
+        if i >= vm.heap.objs[it].elems.len() { return Value.hole() }
+        vm.stack[at + 1] = Value.num((i + 1).to_f64())
+        let k = vm.heap.objs[it].elems[i]
+        let a = vm.heap.atom_of_str(k.index())
+        if o.is_object() && vm.has_property(o, a) { return k }
+    }
+}

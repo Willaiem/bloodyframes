@@ -1,0 +1,147 @@
+namespace js
+
+// Number constructor and Number.prototype.
+
+pub const B_NUMBER: u64 = 400
+pub const B_NUM_ISFINITE: u64 = 401
+pub const B_NUM_ISINTEGER: u64 = 402
+pub const B_NUM_ISNAN: u64 = 403
+pub const B_NUM_ISSAFE: u64 = 404
+pub const B_NP_TOEXP: u64 = 410
+pub const B_NP_TOFIXED: u64 = 411
+pub const B_NP_TOLOCALE: u64 = 412
+pub const B_NP_TOPRECISION: u64 = 413
+pub const B_NP_TOSTRING: u64 = 414
+pub const B_NP_VALUEOF: u64 = 415
+
+pub fn Vm.init_number_builtins<H>(mut vm: Vm<H>) {
+    let c = vm.def_ctor("Number", 1, B_NUMBER, PR_NUMBER)
+    vm.def_fn(c, "isFinite", 1, B_NUM_ISFINITE)
+    vm.def_fn(c, "isInteger", 1, B_NUM_ISINTEGER)
+    vm.def_fn(c, "isNaN", 1, B_NUM_ISNAN)
+    vm.def_fn(c, "isSafeInteger", 1, B_NUM_ISSAFE)
+    let pf = Value { bits: vm.saved_parse_float.bits }
+    let pi = Value { bits: vm.saved_parse_int.bits }
+    vm.def_val(c, "parseFloat", pf, A_W | A_C)
+    vm.def_val(c, "parseInt", pi, A_W | A_C)
+    let names = ["EPSILON", "MAX_SAFE_INTEGER", "MAX_VALUE", "MIN_SAFE_INTEGER", "MIN_VALUE", "NaN", "NEGATIVE_INFINITY", "POSITIVE_INFINITY"]
+    let vals: [f64; 8] = [2.220446049250313e-16, 9007199254740991.0, 1.7976931348623157e308, -9007199254740991.0, 5e-324, std.f64.NAN, -std.f64.INFINITY, std.f64.INFINITY]
+    for i in 0..8 { vm.def_val(c, names[i], Value.num(vals[i]), 0) }
+    let p = Value { bits: vm.protos[PR_NUMBER].bits }
+    vm.def_fn(p, "toExponential", 1, B_NP_TOEXP)
+    vm.def_fn(p, "toFixed", 1, B_NP_TOFIXED)
+    vm.def_fn(p, "toLocaleString", 0, B_NP_TOLOCALE)
+    vm.def_fn(p, "toPrecision", 1, B_NP_TOPRECISION)
+    vm.def_fn(p, "toString", 1, B_NP_TOSTRING)
+    let _ = vm.def_fn(p, "valueOf", 0, B_NP_VALUEOF)
+}
+
+fn Vm.this_num<H>(mut vm: Vm<H>, this: Value, name: str) -> f64 {
+    if this.is_number() { return this.as_num() }
+    if this.is_object() {
+        let oi = this.index().to_u64()
+        let p = Value { bits: vm.heap.objs[oi].a }
+        if vm.heap.objs[oi].kind == K_BOXED && p.is_number() { return p.as_num() }
+    }
+    let _ = vm.type_error("Number.prototype.$name requires that 'this' be a Number")
+    0.0
+}
+
+/// en-US grouping with at most three fraction digits.
+fn locale_number(x: f64) -> str {
+    if x != x { return "NaN" }
+    if std.f64.is_infinite(x) { return if x > 0.0 { "∞" } else { "-∞" } }
+    let t = num_to_fixed(x, 3) catch { NumRangeError { .. } => num_to_string(x) }
+    if std.f64.abs(x) >= 1e21 { t = num_to_string(x) }
+    let neg = t.starts_with("-")
+    let body = if neg { t[1..t.len()].clone() } else { t.clone() }
+    let dot = body.find(".") ?? body.len()
+    let ip = body[0..dot].clone()
+    let fp = if dot < body.len() { body[(dot + 1)..body.len()].clone() } else { "" }
+    while fp.ends_with("0") { fp = fp[0..(fp.len() - 1)].clone() }
+    let out = ""
+    if neg && (ip != "0" || fp.len() > 0) { out.push("-") }
+    let n = ip.len()
+    for i in 0..n {
+        if i > 0 && (n - i) % 3 == 0 { out.push(",") }
+        out.push(ip[i..(i + 1)].clone())
+    }
+    if fp.len() > 0 {
+        out.push(".")
+        out.push(fp)
+    }
+    out
+}
+
+pub fn Vm.bi_number<H>(mut vm: Vm<H>, id: u64, this: Value, args: Args) -> Value {
+    let a0 = vm.arg(args, 0)
+    match id {
+        B_NUMBER => {
+            let x = if args.count == 0 { 0.0 } else { vm.to_number(a0) }
+            if vm.has_exc { return Value.undefined() }
+            if vm.nt.is_undefined() { return Value.num(x) }
+            let proto = vm.nt_proto(PR_NUMBER)
+            let o = vm.new_object_with_proto(proto)
+            vm.heap.objs[o.index().to_u64()].kind = K_BOXED
+            vm.heap.objs[o.index().to_u64()].a = Value.num(x).bits
+            o
+        },
+        B_NUM_ISFINITE => {
+            if !a0.is_number() { return Value.of_bool(false) }
+            let x = a0.as_num()
+            Value.of_bool(x == x && !std.f64.is_infinite(x))
+        },
+        B_NUM_ISINTEGER | B_NUM_ISSAFE => {
+            if !a0.is_number() { return Value.of_bool(false) }
+            let x = a0.as_num()
+            if x != x || std.f64.is_infinite(x) || std.f64.trunc(x) != x { return Value.of_bool(false) }
+            if id == B_NUM_ISSAFE { return Value.of_bool(std.f64.abs(x) <= 9007199254740991.0) }
+            Value.of_bool(true)
+        },
+        B_NUM_ISNAN => {
+            if !a0.is_number() { return Value.of_bool(false) }
+            let x = a0.as_num()
+            Value.of_bool(x != x)
+        },
+        B_NP_VALUEOF => {
+            let x = vm.this_num(this, "valueOf")
+            if vm.has_exc { return Value.undefined() }
+            Value.num(x)
+        },
+        B_NP_TOSTRING => {
+            let x = vm.this_num(this, "toString")
+            if vm.has_exc { return Value.undefined() }
+            let r = if a0.is_undefined() { 10.0 } else { vm.to_integer(a0) }
+            if vm.has_exc { return Value.undefined() }
+            if r < 2.0 || r > 36.0 { return vm.range_error("toString() radix must be between 2 and 36") }
+            if r == 10.0 { return vm.num_to_str(x) }
+            let s = num_to_radix(x, r.to_u32()) catch { NumRangeError { msg } => {
+                return vm.range_error(msg)
+            } }
+            vm.new_string(s)
+        },
+        B_NP_TOLOCALE => {
+            let x = vm.this_num(this, "toLocaleString")
+            if vm.has_exc { return Value.undefined() }
+            vm.new_string(locale_number(x))
+        },
+        B_NP_TOFIXED | B_NP_TOEXP | B_NP_TOPRECISION => {
+            let name = if id == B_NP_TOFIXED { "toFixed" } else if id == B_NP_TOEXP { "toExponential" } else { "toPrecision" }
+            let x = vm.this_num(this, name)
+            if vm.has_exc { return Value.undefined() }
+            if id == B_NP_TOPRECISION && a0.is_undefined() { return vm.num_to_str(x) }
+            let d = vm.to_integer(a0)
+            if vm.has_exc { return Value.undefined() }
+            let di = if d > 1000.0 { 1000 } else if d < -1000.0 { -1000 } else { d.to_i64() }
+            let s = if id == B_NP_TOFIXED {
+                num_to_fixed(x, di) catch { NumRangeError { msg } => { return vm.range_error(msg) } }
+            } else if id == B_NP_TOEXP {
+                num_to_exponential(x, if a0.is_undefined() { -1 } else { di }) catch { NumRangeError { msg } => { return vm.range_error(msg) } }
+            } else {
+                num_to_precision(x, di) catch { NumRangeError { msg } => { return vm.range_error(msg) } }
+            }
+            vm.new_string(s)
+        },
+        _ => vm.type_error("unknown builtin $id"),
+    }
+}

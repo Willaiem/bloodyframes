@@ -1,0 +1,91 @@
+literal holes -> [1, <hole>, 3]
+length -> 3
+new Array(3) -> [<hole>, <hole>, <hole>]
+new Array(3).length -> 3
+Array(1,2) -> [1, 2]
+Array.of -> [7]
+Array.from string -> ["h", "é", "l", "l", "o"]
+Array.from map fn -> [0, 1, 4, 9]
+Array.from Set -> [3, 1, 2]
+isArray -> [true, false, false]
+push returns -> 5
+after push -> [1, 2, 3, 4, 5]
+pop -> 5
+shift -> 1
+unshift -> 5
+after unshift -> [0, 0.5, 2, 3, 4]
+splice remove -> [2, 3]
+splice insert -> [1, "a", "b", 2, 3]
+splice negative -> [[1, 2], [3, 4]]
+splice no count -> [[1], [2, 3, 4]]
+slice -> [2, 3, 4]
+slice neg start -> [4, 5]
+concat -> [1, 2, 3, [4], 5]
+join default -> "1,,,a,2,3"
+join sep -> "1 - 2 - 3"
+toString nested -> "1,2,3,4,5"
+reverse -> [3, 2, 1]
+indexOf -> 1
+indexOf NaN -> -1
+includes NaN -> true
+lastIndexOf -> 3
+lastIndexOf from -> 1
+indexOf -0 -> 0
+find -> 12
+findIndex -> -1
+findLast -> 8
+findLastIndex -> 2
+filter -> [2, 4, 6]
+map -> [10, 21, 32]
+map holes -> [2, <hole>, 6]
+forEach order -> ["0:3", "1:1", "2:2"]
+reduce -> 10
+reduce init -> 16
+reduce empty throws -> throws TypeError
+reduceRight -> "cba"
+some -> true
+every -> true
+every empty -> true
+sort default -> [1, 10, 100, 25, 9]
+sort strings -> ["B", "C", "a", "b", "e", "é"]
+sort numeric -> [-3, 1, 9, 10, 25, 100]
+sort stable -> "bdac"
+sort undefined last -> [1, 2, 3, undefined, undefined]
+sort holes -> [[1, 3, <hole>], 3, false]
+toSorted -> [[3, 1, 2], [1, 2, 3]]
+toReversed -> [3, 2, 1]
+with -> [1, 9, 3]
+at -> [3, undefined]
+fill -> [<hole>, 0, 0, <hole>]
+copyWithin -> [4, 5, 3, 4, 5]
+flat -> [1, 2, [3, [4]]]
+flat Infinity -> [1, 2, 3, 4]
+flatMap -> [1, 2, 2, 4, 3, 6]
+keys -> [0, 1]
+values -> ["a", "b"]
+entries -> [[0, "a"], [1, "b"]]
+for of -> [1, 2, 3]
+for in -> ["0", "1", "extra"]
+spread -> [0, 1, 2, "a", "b"]
+destructure -> [1, 5, [4, 5]]
+length set shrink -> [1, 2]
+length set grow -> [[1, <hole>, <hole>], 3]
+index beyond -> [6, [<hole>, <hole>, <hole>, <hole>, <hole>, 1]]
+string index key -> 3
+non index key -> [0, ["-1", "1.5"]]
+array as object keys -> ["0", "1"]
+array equality -> [true, true, true]
+array plus -> ""
+array plus object -> "1[object Object]"
+Math.max spread -> 5
+apply args -> [2, 3]
+array-like -> ["xx", "yy"]
+join holes null -> "--"
+sort comparator returns bool -> [1, 2, 3]
+typed Float32Array -> [1.100000023841858, 2.5]
+typed Uint8Array clamp -> [255, 0, 2, 2]
+typed Int16 wrap -> [-25536, 25536]
+typed subarray -> [2, 3]
+typed set -> [0, 1, 2, 0]
+Array.prototype.includes fromIndex -> false
+array toLocaleString -> "1234.5,a"

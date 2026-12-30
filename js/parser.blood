@@ -1,0 +1,1587 @@
+namespace js
+
+// The syntax tree is an arena of Nodes. Lists of children are runs in Parser.lists.
+
+// expressions
+pub const N_NUM: u8 = 1
+pub const N_STR: u8 = 2
+pub const N_TEMPLATE: u8 = 3
+pub const N_TAGGED: u8 = 4
+pub const N_REGEX: u8 = 5
+pub const N_IDENT: u8 = 6
+pub const N_THIS: u8 = 7
+pub const N_SUPER: u8 = 8
+pub const N_NEWTARGET: u8 = 9
+pub const N_ARRAY: u8 = 10
+pub const N_OBJECT: u8 = 11
+pub const N_PROP: u8 = 12
+pub const N_FUNC: u8 = 13
+pub const N_CLASS: u8 = 14
+pub const N_UNARY: u8 = 15
+pub const N_UPDATE: u8 = 16
+pub const N_BINARY: u8 = 17
+pub const N_LOGICAL: u8 = 18
+pub const N_ASSIGN: u8 = 19
+pub const N_COND: u8 = 20
+pub const N_CALL: u8 = 21
+pub const N_NEW: u8 = 22
+pub const N_MEMBER: u8 = 23
+pub const N_INDEX: u8 = 24
+pub const N_CHAIN: u8 = 25
+pub const N_SEQ: u8 = 26
+pub const N_SPREAD: u8 = 27
+pub const N_YIELD: u8 = 28
+pub const N_AWAIT: u8 = 29
+pub const N_HOLE: u8 = 30
+pub const N_NULL: u8 = 31
+pub const N_TRUE: u8 = 32
+pub const N_FALSE: u8 = 33
+pub const N_PAREN: u8 = 34
+// statements
+pub const N_VAR: u8 = 40
+pub const N_EXPR: u8 = 41
+pub const N_BLOCK: u8 = 42
+pub const N_IF: u8 = 43
+pub const N_FOR: u8 = 44
+pub const N_FORIN: u8 = 45
+pub const N_FOROF: u8 = 46
+pub const N_WHILE: u8 = 47
+pub const N_DOWHILE: u8 = 48
+pub const N_RETURN: u8 = 49
+pub const N_BREAK: u8 = 50
+pub const N_CONTINUE: u8 = 51
+pub const N_THROW: u8 = 52
+pub const N_TRY: u8 = 53
+pub const N_SWITCH: u8 = 54
+pub const N_CASE: u8 = 55
+pub const N_LABEL: u8 = 56
+pub const N_EMPTY: u8 = 57
+pub const N_DECL: u8 = 58
+pub const N_MEMBERDEF: u8 = 59
+
+// N_PROP kinds (op)
+pub const PK_INIT: u8 = 0
+pub const PK_GET: u8 = 1
+pub const PK_SET: u8 = 2
+pub const PK_SPREAD: u8 = 3
+pub const PK_METHOD: u8 = 4
+pub const PK_SHORT: u8 = 5
+pub const PK_SHORT_INIT: u8 = 6
+pub const PK_PROTO: u8 = 7
+// class member kinds (op of N_MEMBERDEF)
+pub const MK_METHOD: u8 = 0
+pub const MK_GET: u8 = 1
+pub const MK_SET: u8 = 2
+pub const MK_FIELD: u8 = 3
+pub const MK_BLOCK: u8 = 4
+
+// node flags
+pub const NF_OPTIONAL: u16 = 1
+pub const NF_COMPUTED: u16 = 2
+pub const NF_STATIC: u16 = 4
+pub const NF_PRIVATE: u16 = 8
+pub const NF_PREFIX: u16 = 16
+pub const NF_DELEGATE: u16 = 32
+pub const NF_AWAIT: u16 = 64
+
+// function flags
+pub const FN_ARROW: u32 = 1
+pub const FN_ASYNC: u32 = 2
+pub const FN_GEN: u32 = 4
+pub const FN_METHOD: u32 = 8
+pub const FN_GETTER: u32 = 16
+pub const FN_SETTER: u32 = 32
+pub const FN_CTOR: u32 = 64
+pub const FN_DERIVED: u32 = 128
+pub const FN_DECL: u32 = 256
+pub const FN_NAMED_EXPR: u32 = 512
+pub const FN_STRICT: u32 = 1024
+pub const FN_EXPR_BODY: u32 = 2048
+pub const FN_SIMPLE_PARAMS: u32 = 4096
+pub const FN_CLASS_FIELDS: u32 = 8192
+pub const FN_PROGRAM: u32 = 16384
+pub const FN_STATIC_BLOCK: u32 = 32768
+
+pub const VK_VAR: u8 = 0
+pub const VK_LET: u8 = 1
+pub const VK_CONST: u8 = 2
+
+@derive(Copy)
+pub struct Node {
+    pub kind: u8 = 0
+    pub op: u8 = 0
+    pub flags: u16 = 0
+    pub a: u32 = NONE
+    pub b: u32 = NONE
+    pub c: u32 = NONE
+    pub d: u32 = NONE
+    pub pos: u32 = 0
+    pub num: f64 = 0.0
+}
+
+pub struct FuncNode {
+    pub name: u32 = NONE
+    pub params: u32 = 0
+    pub nparams: u32 = 0
+    pub body: u32 = 0
+    pub nbody: u32 = 0
+    pub flags: u32 = 0
+    pub pos: u32 = 0
+    pub end: u32 = 0
+    /// For a class constructor: the class.
+    pub class_idx: u32 = NONE
+}
+
+pub struct ClassNode {
+    pub name: u32 = NONE
+    pub heritage: u32 = NONE
+    pub ctor: u32 = NONE
+    pub members: u32 = 0
+    pub nmembers: u32 = 0
+    pub pos: u32 = 0
+}
+
+@derive(Copy)
+pub struct LexState {
+    pub pos: u64
+    pub tok: Tok
+    pub prev_end: u32
+}
+
+pub struct Parser {
+    pub src: Vec<u8>
+    pub pos: u64 = 0
+    pub tok: Tok = Tok {}
+    pub prev_end: u32 = 0
+    pub h: Heap
+    pub nodes: Vec<Node> = []
+    pub lists: Vec<u32> = []
+    pub funcs: Vec<FuncNode> = []
+    pub classes: Vec<ClassNode> = []
+    pub in_func: bool = false
+    pub in_gen: bool = false
+    pub in_async: bool = false
+    pub strict: bool = false
+}
+
+pub fn Parser.save(p: Parser) -> LexState { LexState { pos: p.pos, tok: p.tok, prev_end: p.prev_end } }
+
+pub fn Parser.restore(mut p: Parser, s: LexState) {
+    p.pos = s.pos
+    p.tok = s.tok
+    p.prev_end = s.prev_end
+}
+
+fn Parser.add(mut p: Parser, n: Node) -> u32 {
+    p.nodes.push(n)
+    (p.nodes.len() - 1).to_u32()
+}
+
+fn Parser.list(mut p: Parser, items: [u32]) -> u32 {
+    let s = p.lists.len().to_u32()
+    for x in items { p.lists.push(x) }
+    s
+}
+
+fn Parser.err(p: Parser, move msg: str) -> SyntaxErr {
+    SyntaxErr { msg, pos: p.tok.start }
+}
+
+fn Parser.unexpected(p: Parser) -> SyntaxErr {
+    let t = p.tok
+    if t.kind == T_EOF { return SyntaxErr { msg: "Unexpected end of input", pos: t.start } }
+    if t.kind == T_IDENT {
+        if is_reserved(t.atom) { return SyntaxErr { msg: "Unexpected token '${p.h.atom_text(t.atom)}'", pos: t.start } }
+        return SyntaxErr { msg: "Unexpected identifier '${p.h.atom_text(t.atom)}'", pos: t.start }
+    }
+    if t.kind == T_NUM { return SyntaxErr { msg: "Unexpected number", pos: t.start } }
+    if t.kind == T_STR { return SyntaxErr { msg: "Unexpected string", pos: t.start } }
+    if t.kind == T_TEMPLATE { return SyntaxErr { msg: "Unexpected template string", pos: t.start } }
+    let text = std.text.from_utf8_slice(p.src.view_of()[t.start.to_u64()..t.end.to_u64()]) ?? "?"
+    SyntaxErr { msg: "Unexpected token '$text'", pos: t.start }
+}
+
+fn Parser.is(p: Parser, k: u8) -> bool { p.tok.kind == k }
+
+fn Parser.is_word(p: Parser, a: u32) -> bool { p.tok.kind == T_IDENT && p.tok.atom == a && !p.tok.esc }
+
+fn Parser.eat(mut p: Parser, k: u8) -> bool fails { SyntaxErr } {
+    if p.tok.kind == k {
+        p.next()?
+        return true
+    }
+    false
+}
+
+fn Parser.expect(mut p: Parser, k: u8) fails { SyntaxErr } {
+    if p.tok.kind != k { fail p.unexpected() }
+    p.next()?
+}
+
+fn Parser.semi(mut p: Parser) fails { SyntaxErr } {
+    if p.tok.kind == P_SEMI {
+        p.next()?
+        return
+    }
+    if p.tok.kind == P_RBRACE || p.tok.kind == T_EOF || p.tok.nl { return }
+    fail p.unexpected()
+}
+
+/// The kind of the token after the current one.
+fn Parser.peek(mut p: Parser) -> Tok fails { SyntaxErr } {
+    let s = p.save()
+    p.next()?
+    let t = p.tok
+    p.restore(s)
+    t
+}
+
+/// An identifier usable as a binding or reference here.
+fn Parser.is_ident_ref(p: Parser) -> bool {
+    if p.tok.kind != T_IDENT { return false }
+    let a = p.tok.atom
+    if is_reserved(a) && !p.tok.esc { return false }
+    if a == AT_YIELD && (p.in_gen || p.strict) { return false }
+    if a == AT_AWAIT && p.in_async { return false }
+    true
+}
+
+fn Parser.ident(mut p: Parser) -> u32 fails { SyntaxErr } {
+    if !p.is_ident_ref() { fail p.unexpected() }
+    let a = p.tok.atom
+    p.next()?
+    a
+}
+
+// ---------------------------------------------------------------- program
+
+/// Parses a classic script. Returns the program's function index (always 0).
+pub fn Parser.parse_program(mut p: Parser) -> u32 fails { SyntaxErr } {
+    p.next()?
+    let f = p.funcs.len().to_u32()
+    p.funcs.push(FuncNode { flags: FN_PROGRAM })
+    p.in_func = false
+    let body: Vec<u32> = []
+    p.directives(mut body)?
+    while p.tok.kind != T_EOF {
+        let s = p.stmt_item()?
+        body.push(s)
+    }
+    let fl = p.funcs[f.to_u64()].flags
+    if p.strict { p.funcs[f.to_u64()].flags = fl | FN_STRICT }
+    p.funcs[f.to_u64()].body = p.list(body)
+    p.funcs[f.to_u64()].nbody = body.len().to_u32()
+    p.funcs[f.to_u64()].end = p.src.len().to_u32()
+    f
+}
+
+/// Directive prologue: string literal statements at the start of a body.
+fn Parser.directives(mut p: Parser, mut body: Vec<u32>) fails { SyntaxErr } {
+    while p.tok.kind == T_STR {
+        let t = p.tok
+        let st = p.save()
+        p.next()?
+        let ends = p.tok.kind == P_SEMI || p.tok.kind == P_RBRACE || p.tok.kind == T_EOF || p.tok.nl
+        p.restore(st)
+        if !ends { return }
+        let is_strict = t.atom == AT_USE_STRICT && (t.end - t.start) == 12
+        let s = p.stmt()?
+        body.push(s)
+        if is_strict { p.strict = true }
+    }
+}
+
+// ---------------------------------------------------------------- statements
+
+fn Parser.stmt_item(mut p: Parser) -> u32 fails { SyntaxErr } {
+    if p.tok.kind == T_IDENT && !p.tok.esc {
+        let a = p.tok.atom
+        if a == AT_FUNCTION { return p.func_decl(0)? }
+        if a == AT_CLASS { return p.class_decl()? }
+        if a == AT_CONST { return p.var_decl(VK_CONST, false, true)? }
+        if a == AT_LET {
+            let t = p.peek()?
+            if (t.kind == T_IDENT && t.atom != AT_IN && t.atom != AT_INSTANCEOF) || t.kind == P_LBRACK || t.kind == P_LBRACE {
+                return p.var_decl(VK_LET, false, true)?
+            }
+        }
+        if a == AT_ASYNC {
+            let t = p.peek()?
+            if t.kind == T_IDENT && t.atom == AT_FUNCTION && !t.nl {
+                p.next()?
+                return p.func_decl(FN_ASYNC)?
+            }
+        }
+        if a == AT_IMPORT {
+            let t = p.peek()?
+            if t.kind != P_LPAREN && t.kind != P_DOT { fail p.err("Cannot use import statement outside a module (modules are not supported)") }
+        }
+        if a == AT_EXPORT { fail p.err("Unexpected token 'export' (modules are not supported)") }
+    }
+    p.stmt()?
+}
+
+fn Parser.stmt(mut p: Parser) -> u32 fails { SyntaxErr } {
+    let pos = p.tok.start
+    let k = p.tok.kind
+    if k == P_LBRACE { return p.block()? }
+    if k == P_SEMI {
+        p.next()?
+        return p.add(Node { kind: N_EMPTY, pos })
+    }
+    if k == T_IDENT && !p.tok.esc {
+        let a = p.tok.atom
+        if a == AT_VAR { return p.var_decl(VK_VAR, false, true)? }
+        if a == AT_IF {
+            p.next()?
+            p.expect(P_LPAREN)?
+            let t = p.expr(false)?
+            p.expect(P_RPAREN)?
+            let c = p.sub_stmt()?
+            let e: u32 = NONE
+            if p.is_word(AT_ELSE) {
+                p.next()?
+                e = p.sub_stmt()?
+            }
+            return p.add(Node { kind: N_IF, a: t, b: c, c: e, pos })
+        }
+        if a == AT_FOR { return p.for_stmt()? }
+        if a == AT_WHILE {
+            p.next()?
+            p.expect(P_LPAREN)?
+            let t = p.expr(false)?
+            p.expect(P_RPAREN)?
+            let body = p.sub_stmt()?
+            return p.add(Node { kind: N_WHILE, a: t, d: body, pos })
+        }
+        if a == AT_DO {
+            p.next()?
+            let body = p.sub_stmt()?
+            if !p.is_word(AT_WHILE) { fail p.unexpected() }
+            p.next()?
+            p.expect(P_LPAREN)?
+            let t = p.expr(false)?
+            p.expect(P_RPAREN)?
+            p.eat(P_SEMI)?
+            return p.add(Node { kind: N_DOWHILE, a: t, d: body, pos })
+        }
+        if a == AT_CONTINUE || a == AT_BREAK {
+            p.next()?
+            let label: u32 = NONE
+            if p.tok.kind == T_IDENT && !p.tok.nl && !is_reserved(p.tok.atom) {
+                label = p.tok.atom
+                p.next()?
+            }
+            p.semi()?
+            let kind = if a == AT_BREAK { N_BREAK } else { N_CONTINUE }
+            return p.add(Node { kind, a: label, pos })
+        }
+        if a == AT_RETURN {
+            if !p.in_func { fail p.err("Illegal return statement") }
+            p.next()?
+            let v: u32 = NONE
+            if p.tok.kind != P_SEMI && p.tok.kind != P_RBRACE && p.tok.kind != T_EOF && !p.tok.nl {
+                v = p.expr(false)?
+            }
+            p.semi()?
+            return p.add(Node { kind: N_RETURN, a: v, pos })
+        }
+        if a == AT_THROW {
+            p.next()?
+            if p.tok.nl { fail p.err("Illegal newline after throw") }
+            let v = p.expr(false)?
+            p.semi()?
+            return p.add(Node { kind: N_THROW, a: v, pos })
+        }
+        if a == AT_TRY { return p.try_stmt()? }
+        if a == AT_SWITCH { return p.switch_stmt()? }
+        if a == AT_WITH { fail p.err("'with' statements are not supported") }
+        if a == AT_DEBUGGER {
+            p.next()?
+            p.semi()?
+            return p.add(Node { kind: N_EMPTY, pos })
+        }
+        if a == AT_FUNCTION { return p.func_decl(0)? }
+        if a == AT_CLASS { return p.class_decl()? }
+        if a == AT_CONST { return p.var_decl(VK_CONST, false, true)? }
+        if p.is_ident_ref() {
+            let t = p.peek()?
+            if t.kind == P_COLON {
+                p.next()?
+                p.next()?
+                let body = if p.is_word(AT_FUNCTION) { p.func_decl(0)? } else { p.stmt()? }
+                return p.add(Node { kind: N_LABEL, a, b: body, pos })
+            }
+        }
+    }
+    let e = p.expr(false)?
+    p.semi()?
+    p.add(Node { kind: N_EXPR, a: e, pos })
+}
+
+/// The body of if, for, while: a statement, where sloppy code also allows a function.
+fn Parser.sub_stmt(mut p: Parser) -> u32 fails { SyntaxErr } {
+    if p.is_word(AT_FUNCTION) && !p.strict {
+        // wrap in a block so the declaration gets a scope
+        let pos = p.tok.start
+        let f = p.func_decl(0)?
+        let l = p.list([f])
+        return p.add(Node { kind: N_BLOCK, a: l, b: 1, pos })
+    }
+    p.stmt()?
+}
+
+fn Parser.block(mut p: Parser) -> u32 fails { SyntaxErr } {
+    let pos = p.tok.start
+    p.expect(P_LBRACE)?
+    let items: Vec<u32> = []
+    while p.tok.kind != P_RBRACE {
+        if p.tok.kind == T_EOF { fail p.unexpected() }
+        let s = p.stmt_item()?
+        items.push(s)
+    }
+    p.next()?
+    let l = p.list(items)
+    p.add(Node { kind: N_BLOCK, a: l, b: items.len().to_u32(), pos })
+}
+
+fn Parser.var_decl(mut p: Parser, kind: u8, no_in: bool, semi: bool) -> u32 fails { SyntaxErr } {
+    let pos = p.tok.start
+    p.next()?
+    let decls: Vec<u32> = []
+    loop {
+        let dpos = p.tok.start
+        let target = p.binding_target()?
+        let init: u32 = NONE
+        if p.tok.kind == P_ASSIGN {
+            p.next()?
+            init = p.assign(no_in)?
+        }
+        decls.push(p.add(Node { kind: N_DECL, a: target, b: init, pos: dpos }))
+        if p.tok.kind != P_COMMA { break }
+        p.next()?
+    }
+    if semi { p.semi()? }
+    let l = p.list(decls)
+    p.add(Node { kind: N_VAR, op: kind, a: l, b: decls.len().to_u32(), pos })
+}
+
+/// A binding name or a destructuring pattern.
+fn Parser.binding_target(mut p: Parser) -> u32 fails { SyntaxErr } {
+    let pos = p.tok.start
+    if p.tok.kind == P_LBRACK || p.tok.kind == P_LBRACE {
+        let e = p.primary()?
+        p.to_pattern(e)?
+        return e
+    }
+    let a = p.ident()?
+    p.add(Node { kind: N_IDENT, a, pos })
+}
+
+/// A binding element: target with an optional default.
+fn Parser.binding_elem(mut p: Parser) -> u32 fails { SyntaxErr } {
+    let pos = p.tok.start
+    let t = p.binding_target()?
+    if p.tok.kind == P_ASSIGN {
+        p.next()?
+        let d = p.assign(false)?
+        return p.add(Node { kind: N_ASSIGN, op: P_ASSIGN, a: t, b: d, pos })
+    }
+    t
+}
+
+fn Parser.for_stmt(mut p: Parser) -> u32 fails { SyntaxErr } {
+    let pos = p.tok.start
+    p.next()?
+    let is_await = false
+    if p.is_word(AT_AWAIT) {
+        if !p.in_async { fail p.unexpected() }
+        is_await = true
+        p.next()?
+    }
+    p.expect(P_LPAREN)?
+    let init: u32 = NONE
+    if p.tok.kind != P_SEMI {
+        let is_decl = false
+        let vk: u8 = VK_VAR
+        if p.is_word(AT_VAR) {
+            is_decl = true
+        } else if p.is_word(AT_CONST) {
+            is_decl = true
+            vk = VK_CONST
+        } else if p.is_word(AT_LET) {
+            let t = p.peek()?
+            if t.kind == T_IDENT || t.kind == P_LBRACK || t.kind == P_LBRACE {
+                is_decl = true
+                vk = VK_LET
+            }
+        }
+        if is_decl {
+            init = p.var_decl(vk, true, false)?
+        } else {
+            init = p.expr(true)?
+        }
+        let of = p.is_word(AT_OF)
+        if of || p.is_word(AT_IN) {
+            if is_decl {
+                let n = p.nodes[init.to_u64()]
+                if n.b != 1 { fail p.err("Invalid left-hand side in for-loop: must have a single binding.") }
+            } else {
+                p.to_pattern(init)?
+            }
+            p.next()?
+            let right = if of { p.assign(false)? } else { p.expr(false)? }
+            p.expect(P_RPAREN)?
+            let body = p.sub_stmt()?
+            let kind = if of { N_FOROF } else { N_FORIN }
+            let fl: u16 = if is_await { NF_AWAIT } else { 0 }
+            return p.add(Node { kind, flags: fl, a: init, b: right, d: body, pos })
+        }
+        if !is_decl {
+            let ipos = p.nodes[init.to_u64()].pos
+            init = p.add(Node { kind: N_EXPR, a: init, pos: ipos })
+        }
+    }
+    p.expect(P_SEMI)?
+    let tst: u32 = NONE
+    if p.tok.kind != P_SEMI { tst = p.expr(false)? }
+    p.expect(P_SEMI)?
+    let update: u32 = NONE
+    if p.tok.kind != P_RPAREN { update = p.expr(false)? }
+    p.expect(P_RPAREN)?
+    let body = p.sub_stmt()?
+    p.add(Node { kind: N_FOR, a: init, b: tst, c: update, d: body, pos })
+}
+
+fn Parser.try_stmt(mut p: Parser) -> u32 fails { SyntaxErr } {
+    let pos = p.tok.start
+    p.next()?
+    let blk = p.block()?
+    let param: u32 = NONE
+    let handler: u32 = NONE
+    let fin: u32 = NONE
+    if p.is_word(AT_CATCH) {
+        p.next()?
+        if p.tok.kind == P_LPAREN {
+            p.next()?
+            param = p.binding_target()?
+            p.expect(P_RPAREN)?
+        }
+        handler = p.block()?
+    }
+    if p.is_word(AT_FINALLY) {
+        p.next()?
+        fin = p.block()?
+    }
+    if handler == NONE && fin == NONE { fail p.err("Missing catch or finally after try") }
+    p.add(Node { kind: N_TRY, a: blk, b: param, c: handler, d: fin, pos })
+}
+
+fn Parser.switch_stmt(mut p: Parser) -> u32 fails { SyntaxErr } {
+    let pos = p.tok.start
+    p.next()?
+    p.expect(P_LPAREN)?
+    let d = p.expr(false)?
+    p.expect(P_RPAREN)?
+    p.expect(P_LBRACE)?
+    let cases: Vec<u32> = []
+    while p.tok.kind != P_RBRACE {
+        let cpos = p.tok.start
+        let tst: u32 = NONE
+        if p.is_word(AT_CASE) {
+            p.next()?
+            tst = p.expr(false)?
+        } else if p.is_word(AT_DEFAULT) {
+            p.next()?
+        } else {
+            fail p.unexpected()
+        }
+        p.expect(P_COLON)?
+        let body: Vec<u32> = []
+        while p.tok.kind != P_RBRACE && !p.is_word(AT_CASE) && !p.is_word(AT_DEFAULT) {
+            if p.tok.kind == T_EOF { fail p.unexpected() }
+            let s = p.stmt_item()?
+            body.push(s)
+        }
+        let l = p.list(body)
+        cases.push(p.add(Node { kind: N_CASE, a: tst, b: l, c: body.len().to_u32(), pos: cpos }))
+    }
+    p.next()?
+    let l = p.list(cases)
+    p.add(Node { kind: N_SWITCH, a: d, b: l, c: cases.len().to_u32(), pos })
+}
+
+// ---------------------------------------------------------------- functions
+
+fn Parser.func_decl(mut p: Parser, flags: u32) -> u32 fails { SyntaxErr } {
+    let pos = p.tok.start
+    p.next()?
+    let fl = flags | FN_DECL
+    if p.tok.kind == P_STAR {
+        p.next()?
+        fl = fl | FN_GEN
+    }
+    let name = p.ident()?
+    let f = p.func_rest(name, fl, pos)?
+    p.add(Node { kind: N_FUNC, a: f, pos })
+}
+
+/// After the name: parameters and body. Returns the function index.
+fn Parser.func_rest(mut p: Parser, name: u32, flags: u32, pos: u32) -> u32 fails { SyntaxErr } {
+    let saved_f = p.in_func
+    let saved_g = p.in_gen
+    let saved_a = p.in_async
+    let saved_s = p.strict
+    p.in_func = true
+    p.in_gen = (flags & FN_GEN) != 0
+    p.in_async = (flags & FN_ASYNC) != 0
+    p.expect(P_LPAREN)?
+    let params: Vec<u32> = []
+    let simple = true
+    while p.tok.kind != P_RPAREN {
+        if p.tok.kind == P_ELLIPSIS {
+            let rpos = p.tok.start
+            p.next()?
+            let t = p.binding_target()?
+            params.push(p.add(Node { kind: N_SPREAD, a: t, pos: rpos }))
+            simple = false
+            break
+        }
+        let e = p.binding_elem()?
+        if p.nodes[e.to_u64()].kind != N_IDENT { simple = false }
+        params.push(e)
+        if p.tok.kind != P_COMMA { break }
+        p.next()?
+    }
+    p.expect(P_RPAREN)?
+    let fl = flags
+    if simple { fl = fl | FN_SIMPLE_PARAMS }
+    let f = p.funcs.len().to_u32()
+    p.funcs.push(FuncNode { name, flags: fl, pos })
+    p.funcs[f.to_u64()].params = p.list(params)
+    p.funcs[f.to_u64()].nparams = params.len().to_u32()
+    p.func_body(f)?
+    p.in_func = saved_f
+    p.in_gen = saved_g
+    p.in_async = saved_a
+    p.strict = saved_s
+    f
+}
+
+fn Parser.func_body(mut p: Parser, f: u32) fails { SyntaxErr } {
+    p.expect(P_LBRACE)?
+    let body: Vec<u32> = []
+    p.directives(mut body)?
+    while p.tok.kind != P_RBRACE {
+        if p.tok.kind == T_EOF { fail p.unexpected() }
+        let s = p.stmt_item()?
+        body.push(s)
+    }
+    let fi = f.to_u64()
+    p.funcs[fi].end = p.tok.end
+    p.next()?
+    p.funcs[fi].body = p.list(body)
+    p.funcs[fi].nbody = body.len().to_u32()
+    if p.strict { p.funcs[fi].flags = p.funcs[fi].flags | FN_STRICT }
+}
+
+/// Arrow function from already parsed parameter nodes.
+fn Parser.arrow(mut p: Parser, params: [u32], flags: u32, pos: u32) -> u32 fails { SyntaxErr } {
+    if p.tok.nl { fail p.unexpected() }
+    p.expect(P_ARROW)?
+    let saved_f = p.in_func
+    let saved_g = p.in_gen
+    let saved_a = p.in_async
+    let saved_s = p.strict
+    p.in_func = true
+    p.in_gen = false
+    p.in_async = (flags & FN_ASYNC) != 0
+    let simple = true
+    for x in params {
+        if p.nodes[x.to_u64()].kind != N_IDENT { simple = false }
+    }
+    let fl = flags | FN_ARROW
+    if simple { fl = fl | FN_SIMPLE_PARAMS }
+    let f = p.funcs.len().to_u32()
+    p.funcs.push(FuncNode { name: NONE, flags: fl, pos })
+    p.funcs[f.to_u64()].params = p.list(params)
+    p.funcs[f.to_u64()].nparams = params.len().to_u32()
+    if p.tok.kind == P_LBRACE {
+        p.func_body(f)?
+    } else {
+        let e = p.assign(false)?
+        let epos = p.nodes[e.to_u64()].pos
+        let r = p.add(Node { kind: N_RETURN, a: e, pos: epos })
+        p.funcs[f.to_u64()].body = p.list([r])
+        p.funcs[f.to_u64()].nbody = 1
+        p.funcs[f.to_u64()].end = p.prev_end
+        p.funcs[f.to_u64()].flags = p.funcs[f.to_u64()].flags | FN_EXPR_BODY
+        if p.strict { p.funcs[f.to_u64()].flags = p.funcs[f.to_u64()].flags | FN_STRICT }
+    }
+    p.in_func = saved_f
+    p.in_gen = saved_g
+    p.in_async = saved_a
+    p.strict = saved_s
+    p.add(Node { kind: N_FUNC, a: f, pos })
+}
+
+/// Turns parenthesized contents into arrow parameters.
+fn Parser.arrow_params(mut p: Parser, e: u32, mut out: Vec<u32>) fails { SyntaxErr } {
+    if e == NONE { return }
+    let n = p.nodes[e.to_u64()]
+    if n.kind == N_SEQ {
+        for i in 0..n.b.to_u64() {
+            let x = p.lists[n.a.to_u64() + i]
+            p.to_pattern(x)?
+            out.push(x)
+        }
+        return
+    }
+    p.to_pattern(e)?
+    out.push(e)
+}
+
+/// Checks that an expression can be an assignment or binding target and strips parentheses.
+pub fn Parser.to_pattern(mut p: Parser, e: u32) fails { SyntaxErr } {
+    let n = p.nodes[e.to_u64()]
+    let k = n.kind
+    if k == N_IDENT || k == N_MEMBER || k == N_INDEX { return }
+    if k == N_PAREN {
+        let inner = p.nodes[n.a.to_u64()]
+        if inner.kind == N_IDENT || inner.kind == N_MEMBER || inner.kind == N_INDEX {
+            p.nodes[e.to_u64()] = inner
+            return
+        }
+        fail SyntaxErr { msg: "Invalid destructuring assignment target", pos: n.pos }
+    }
+    if k == N_ASSIGN && n.op == P_ASSIGN {
+        p.to_pattern(n.a)?
+        return
+    }
+    if k == N_SPREAD {
+        p.to_pattern(n.a)?
+        return
+    }
+    if k == N_ARRAY {
+        for i in 0..n.b.to_u64() {
+            let x = p.lists[n.a.to_u64() + i]
+            if p.nodes[x.to_u64()].kind != N_HOLE { p.to_pattern(x)? }
+        }
+        return
+    }
+    if k == N_OBJECT {
+        for i in 0..n.b.to_u64() {
+            let x = p.lists[n.a.to_u64() + i]
+            let pr = p.nodes[x.to_u64()]
+            if pr.op == PK_INIT || pr.op == PK_PROTO {
+                p.to_pattern(pr.b)?
+                p.nodes[x.to_u64()].op = PK_INIT
+            } else if pr.op == PK_SPREAD {
+                p.to_pattern(pr.b)?
+            } else if pr.op != PK_SHORT && pr.op != PK_SHORT_INIT {
+                fail SyntaxErr { msg: "Invalid destructuring assignment target", pos: pr.pos }
+            }
+        }
+        return
+    }
+    if k == N_HOLE { return }
+    fail SyntaxErr { msg: "Invalid left-hand side in assignment", pos: n.pos }
+}
+
+// ---------------------------------------------------------------- classes
+
+fn Parser.class_decl(mut p: Parser) -> u32 fails { SyntaxErr } {
+    let pos = p.tok.start
+    p.next()?
+    let name = p.ident()?
+    let c = p.class_rest(name, pos)?
+    p.add(Node { kind: N_CLASS, a: c, op: 1, pos })
+}
+
+fn Parser.class_rest(mut p: Parser, name: u32, pos: u32) -> u32 fails { SyntaxErr } {
+    let saved_s = p.strict
+    p.strict = true
+    let heritage: u32 = NONE
+    if p.is_word(AT_EXTENDS) {
+        p.next()?
+        heritage = p.lhs()?
+    }
+    let ci = p.classes.len().to_u32()
+    p.classes.push(ClassNode { name, heritage, pos })
+    p.expect(P_LBRACE)?
+    let members: Vec<u32> = []
+    let ctor: u32 = NONE
+    while p.tok.kind != P_RBRACE {
+        if p.tok.kind == P_SEMI {
+            p.next()?
+            continue
+        }
+        let mpos = p.tok.start
+        let flags: u16 = 0
+        if p.is_word(AT_STATIC) {
+            let t = p.peek()?
+            if t.kind != P_LPAREN && t.kind != P_ASSIGN && t.kind != P_SEMI && t.kind != P_RBRACE {
+                p.next()?
+                flags = flags | NF_STATIC
+                if p.tok.kind == P_LBRACE {
+                    // static block, compiled as a method called once
+                    let f = p.funcs.len().to_u32()
+                    p.funcs.push(FuncNode { name: NONE, flags: FN_METHOD | FN_STATIC_BLOCK | FN_SIMPLE_PARAMS, pos: mpos })
+                    let saved_f = p.in_func
+                    p.in_func = true
+                    p.func_body(f)?
+                    p.in_func = saved_f
+                    let fnode = p.add(Node { kind: N_FUNC, a: f, pos: mpos })
+                    members.push(p.add(Node { kind: N_MEMBERDEF, op: MK_BLOCK, flags, b: fnode, pos: mpos }))
+                    continue
+                }
+            }
+        }
+        let fk: u32 = 0
+        let kind: u8 = MK_METHOD
+        if p.is_word(AT_ASYNC) {
+            let t = p.peek()?
+            if t.kind != P_LPAREN && t.kind != P_ASSIGN && t.kind != P_SEMI && t.kind != P_RBRACE && !t.nl {
+                p.next()?
+                fk = fk | FN_ASYNC
+            }
+        }
+        if p.tok.kind == P_STAR {
+            p.next()?
+            fk = fk | FN_GEN
+        }
+        if (p.is_word(AT_GET) || p.is_word(AT_SET)) && fk == 0 {
+            let t = p.peek()?
+            if t.kind != P_LPAREN && t.kind != P_ASSIGN && t.kind != P_SEMI && t.kind != P_RBRACE {
+                kind = if p.is_word(AT_GET) { MK_GET } else { MK_SET }
+                p.next()?
+            }
+        }
+        let key = p.prop_key(mut flags)?
+        let is_ctor = false
+        let kn = p.nodes[key.to_u64()]
+        if (flags & (NF_STATIC | NF_COMPUTED | NF_PRIVATE)) == 0 && kn.kind == N_STR && kn.a == AT_CONSTRUCTOR {
+            is_ctor = true
+        }
+        if p.tok.kind == P_LPAREN {
+            let ff = fk | FN_METHOD
+            if kind == MK_GET { ff = ff | FN_GETTER }
+            if kind == MK_SET { ff = ff | FN_SETTER }
+            if is_ctor {
+                ff = FN_CTOR
+                if heritage != NONE { ff = ff | FN_DERIVED }
+            }
+            let mname = if kn.kind == N_STR { kn.a } else { NONE }
+            let f = p.func_rest(mname, ff, mpos)?
+            if is_ctor {
+                p.funcs[f.to_u64()].class_idx = ci
+                ctor = f
+                continue
+            }
+            let fnode = p.add(Node { kind: N_FUNC, a: f, pos: mpos })
+            members.push(p.add(Node { kind: N_MEMBERDEF, op: kind, flags, a: key, b: fnode, pos: mpos }))
+        } else {
+            // field
+            let init: u32 = NONE
+            if p.tok.kind == P_ASSIGN {
+                p.next()?
+                // the initializer is a method-like function body
+                let f = p.funcs.len().to_u32()
+                p.funcs.push(FuncNode { name: NONE, flags: FN_METHOD | FN_SIMPLE_PARAMS | FN_EXPR_BODY, pos: p.tok.start })
+                let saved_f = p.in_func
+                let saved_g = p.in_gen
+                let saved_a = p.in_async
+                p.in_func = true
+                p.in_gen = false
+                p.in_async = false
+                let e = p.assign(false)?
+                p.in_func = saved_f
+                p.in_gen = saved_g
+                p.in_async = saved_a
+                let epos = p.nodes[e.to_u64()].pos
+                let r = p.add(Node { kind: N_RETURN, a: e, pos: epos })
+                p.funcs[f.to_u64()].body = p.list([r])
+                p.funcs[f.to_u64()].nbody = 1
+                p.funcs[f.to_u64()].end = p.prev_end
+                init = p.add(Node { kind: N_FUNC, a: f, pos: epos })
+            }
+            p.semi()?
+            members.push(p.add(Node { kind: N_MEMBERDEF, op: MK_FIELD, flags, a: key, b: init, pos: mpos }))
+        }
+    }
+    p.next()?
+    p.strict = saved_s
+    let ci64 = ci.to_u64()
+    p.classes[ci64].members = p.list(members)
+    p.classes[ci64].nmembers = members.len().to_u32()
+    p.classes[ci64].ctor = ctor
+    ci
+}
+
+/// A property name: identifier name, string, number, computed or private.
+fn Parser.prop_key(mut p: Parser, mut flags: u16) -> u32 fails { SyntaxErr } {
+    let pos = p.tok.start
+    let k = p.tok.kind
+    if k == T_IDENT {
+        let a = p.tok.atom
+        p.next()?
+        return p.add(Node { kind: N_STR, a, pos })
+    }
+    if k == T_STR {
+        let a = p.tok.atom
+        p.next()?
+        return p.add(Node { kind: N_STR, a, pos })
+    }
+    if k == T_NUM {
+        let v = p.tok.num
+        p.next()?
+        // numeric keys are their canonical string
+        let a = p.num_atom(v)
+        return p.add(Node { kind: N_STR, a, pos })
+    }
+    if k == T_PRIVATE {
+        let a = p.tok.atom
+        p.next()?
+        flags = flags | NF_PRIVATE
+        return p.add(Node { kind: N_STR, a, pos })
+    }
+    if k == P_LBRACK {
+        p.next()?
+        let e = p.assign(false)?
+        p.expect(P_RBRACK)?
+        flags = flags | NF_COMPUTED
+        return e
+    }
+    fail p.unexpected()
+}
+
+fn Parser.num_atom(mut p: Parser, v: f64) -> u32 {
+    let u: Vec<u16> = []
+    push_number(mut u, v)
+    p.h.intern(u)
+}
+
+// ---------------------------------------------------------------- expressions
+
+pub fn Parser.expr(mut p: Parser, no_in: bool) -> u32 fails { SyntaxErr } {
+    let pos = p.tok.start
+    let e = p.assign(no_in)?
+    if p.tok.kind != P_COMMA { return e }
+    let items: Vec<u32> = [e]
+    while p.tok.kind == P_COMMA {
+        p.next()?
+        let x = p.assign(no_in)?
+        items.push(x)
+    }
+    let l = p.list(items)
+    p.add(Node { kind: N_SEQ, a: l, b: items.len().to_u32(), pos })
+}
+
+fn is_assign_op(k: u8) -> bool {
+    k == P_ASSIGN || (k >= P_LT + ASSIGN_OFFSET && k <= P_NULLISH + ASSIGN_OFFSET)
+}
+
+pub fn Parser.assign(mut p: Parser, no_in: bool) -> u32 fails { SyntaxErr } {
+    let pos = p.tok.start
+    // arrow functions and yield
+    if p.tok.kind == T_IDENT && !p.tok.esc {
+        let a = p.tok.atom
+        if a == AT_YIELD && p.in_gen {
+            p.next()?
+            let fl: u16 = 0
+            if p.tok.kind == P_STAR && !p.tok.nl {
+                p.next()?
+                fl = NF_DELEGATE
+            }
+            let v: u32 = NONE
+            let k = p.tok.kind
+            let ends = k == P_RPAREN || k == P_RBRACK || k == P_RBRACE || k == P_COMMA || k == P_SEMI || k == P_COLON || k == T_EOF || (k == T_IDENT && p.tok.atom == AT_IN)
+            if fl != 0 || (!p.tok.nl && !ends) {
+                v = p.assign(no_in)?
+            }
+            return p.add(Node { kind: N_YIELD, flags: fl, a: v, pos })
+        }
+        if a == AT_ASYNC {
+            let t = p.peek()?
+            if !t.nl && t.kind == T_IDENT && t.atom != AT_FUNCTION {
+                // async x => ...
+                let st = p.save()
+                p.next()?
+                let pa = p.tok.start
+                let name = p.tok.atom
+                p.next()?
+                if p.tok.kind == P_ARROW && !p.tok.nl {
+                    let id = p.add(Node { kind: N_IDENT, a: name, pos: pa })
+                    return p.arrow([id], FN_ASYNC, pos)?
+                }
+                p.restore(st)
+            }
+        }
+        if p.is_ident_ref() {
+            let t = p.peek()?
+            if t.kind == P_ARROW {
+                let id = p.add(Node { kind: N_IDENT, a, pos })
+                p.next()?
+                return p.arrow([id], 0, pos)?
+            }
+        }
+    }
+    let left = p.cond(no_in)?
+    let lk = p.nodes[left.to_u64()].kind
+    if p.tok.kind == P_ARROW {
+        if lk == N_PAREN {
+            let params: Vec<u32> = []
+            p.arrow_params(p.nodes[left.to_u64()].a, mut params)?
+            return p.arrow(params, 0, pos)?
+        }
+        if lk == N_CALL && p.nodes[left.to_u64()].op == 1 {
+            // async (a, b) => ...
+            let n = p.nodes[left.to_u64()]
+            let params: Vec<u32> = []
+            for i in 0..n.c.to_u64() {
+                let x = p.lists[n.b.to_u64() + i]
+                p.to_pattern(x)?
+                params.push(x)
+            }
+            return p.arrow(params, FN_ASYNC, pos)?
+        }
+        fail p.unexpected()
+    }
+    let op = p.tok.kind
+    if is_assign_op(op) {
+        if op == P_ASSIGN {
+            p.to_pattern(left)?
+        } else {
+            let n = p.nodes[left.to_u64()]
+            if n.kind == N_PAREN {
+                p.to_pattern(left)?
+            }
+            let k2 = p.nodes[left.to_u64()].kind
+            if k2 != N_IDENT && k2 != N_MEMBER && k2 != N_INDEX {
+                fail SyntaxErr { msg: "Invalid left-hand side in assignment", pos }
+            }
+        }
+        p.next()?
+        let right = p.assign(no_in)?
+        return p.add(Node { kind: N_ASSIGN, op, a: left, b: right, pos })
+    }
+    left
+}
+
+fn Parser.cond(mut p: Parser, no_in: bool) -> u32 fails { SyntaxErr } {
+    let pos = p.tok.start
+    let t = p.binary(0, no_in)?
+    if p.tok.kind != P_QUESTION { return t }
+    p.next()?
+    let a = p.assign(false)?
+    p.expect(P_COLON)?
+    let b = p.assign(no_in)?
+    p.add(Node { kind: N_COND, a: t, b: a, c: b, pos })
+}
+
+/// Binding power of a binary operator token, 0 when it is none.
+fn Parser.binop(p: Parser, no_in: bool) -> (u8, u8) {
+    let k = p.tok.kind
+    if k == T_IDENT && !p.tok.esc {
+        if p.tok.atom == AT_INSTANCEOF { return (P_INSTANCEOF, 7) }
+        if p.tok.atom == AT_IN && !no_in { return (P_IN, 7) }
+        return (0, 0)
+    }
+    if k == P_NULLISH { return (k, 1) }
+    if k == P_OR { return (k, 2) }
+    if k == P_AND { return (k, 3) }
+    if k == P_PIPE { return (k, 4) }
+    if k == P_CARET { return (k, 5) }
+    if k == P_AMP { return (k, 6) }
+    if k == P_EQ || k == P_NE || k == P_SEQ || k == P_SNE { return (k, 7) }
+    if k == P_LT || k == P_GT || k == P_LE || k == P_GE { return (k, 8) }
+    if k == P_SHL || k == P_SAR || k == P_SHR { return (k, 9) }
+    if k == P_PLUS || k == P_MINUS { return (k, 10) }
+    if k == P_STAR || k == P_SLASH || k == P_PERCENT { return (k, 11) }
+    if k == P_STARSTAR { return (k, 12) }
+    (0, 0)
+}
+
+fn Parser.binary(mut p: Parser, min: u8, no_in: bool) -> u32 fails { SyntaxErr } {
+    let pos = p.tok.start
+    let left = p.unary()?
+    // `in` and `instanceof` share a level with the relational operators
+    loop {
+        let bo = p.binop(no_in)
+        let op = bo.0
+        let prec = if op == P_INSTANCEOF || op == P_IN { 8 } else { bo.1 }
+        if op == 0 || prec <= min { break }
+        p.next()?
+        let right = if op == P_STARSTAR { p.binary(prec - 1, no_in)? } else { p.binary(prec, no_in)? }
+        let kind = if op == P_AND || op == P_OR || op == P_NULLISH { N_LOGICAL } else { N_BINARY }
+        left = p.add(Node { kind, op, a: left, b: right, pos })
+    }
+    left
+}
+
+fn Parser.unary(mut p: Parser) -> u32 fails { SyntaxErr } {
+    let pos = p.tok.start
+    let k = p.tok.kind
+    if k == P_BANG || k == P_TILDE || k == P_PLUS || k == P_MINUS {
+        p.next()?
+        let a = p.unary()?
+        if p.tok.kind == P_STARSTAR { fail p.err("Unary operator used immediately before exponentiation expression. Parenthesis must be used to disambiguate operator precedence") }
+        return p.add(Node { kind: N_UNARY, op: k, a, pos })
+    }
+    if k == P_INC || k == P_DEC {
+        p.next()?
+        let a = p.unary()?
+        let n = p.nodes[a.to_u64()]
+        if n.kind == N_PAREN { p.to_pattern(a)? }
+        let k2 = p.nodes[a.to_u64()].kind
+        if k2 != N_IDENT && k2 != N_MEMBER && k2 != N_INDEX { fail SyntaxErr { msg: "Invalid left-hand side expression in prefix operation", pos } }
+        return p.add(Node { kind: N_UPDATE, op: k, flags: NF_PREFIX, a, pos })
+    }
+    if k == T_IDENT && !p.tok.esc {
+        let at = p.tok.atom
+        if at == AT_TYPEOF || at == AT_VOID || at == AT_DELETE {
+            p.next()?
+            let a = p.unary()?
+            let op: u8 = if at == AT_TYPEOF { 1 } else if at == AT_VOID { 2 } else { 3 }
+            return p.add(Node { kind: N_UNARY, op, a, pos })
+        }
+        if at == AT_AWAIT && p.in_async {
+            p.next()?
+            let a = p.unary()?
+            return p.add(Node { kind: N_AWAIT, a, pos })
+        }
+    }
+    let e = p.lhs()?
+    let k3 = p.tok.kind
+    if (k3 == P_INC || k3 == P_DEC) && !p.tok.nl {
+        let n = p.nodes[e.to_u64()]
+        if n.kind == N_PAREN { p.to_pattern(e)? }
+        let k2 = p.nodes[e.to_u64()].kind
+        if k2 != N_IDENT && k2 != N_MEMBER && k2 != N_INDEX { fail SyntaxErr { msg: "Invalid left-hand side expression in postfix operation", pos } }
+        p.next()?
+        return p.add(Node { kind: N_UPDATE, op: k3, a: e, pos })
+    }
+    e
+}
+
+/// Member, call and new expressions, with optional chains.
+fn Parser.lhs(mut p: Parser) -> u32 fails { SyntaxErr } {
+    let pos = p.tok.start
+    let e: u32 = NONE
+    if p.is_word(AT_NEW) {
+        e = p.new_expr()?
+    } else {
+        e = p.primary()?
+    }
+    let chain = false
+    loop {
+        let k = p.tok.kind
+        if k == P_DOT {
+            p.next()?
+            if p.tok.kind == T_PRIVATE {
+                let a = p.tok.atom
+                p.next()?
+                e = p.add(Node { kind: N_MEMBER, flags: NF_PRIVATE, a: e, b: a, pos })
+                continue
+            }
+            if p.tok.kind != T_IDENT { fail p.unexpected() }
+            let a = p.tok.atom
+            p.next()?
+            e = p.add(Node { kind: N_MEMBER, a: e, b: a, pos })
+        } else if k == P_QDOT {
+            p.next()?
+            chain = true
+            if p.tok.kind == P_LPAREN {
+                let args = p.arguments()?
+                e = p.add(Node { kind: N_CALL, flags: NF_OPTIONAL, a: e, b: args.0, c: args.1, pos })
+            } else if p.tok.kind == P_LBRACK {
+                p.next()?
+                let x = p.expr(false)?
+                p.expect(P_RBRACK)?
+                e = p.add(Node { kind: N_INDEX, flags: NF_OPTIONAL, a: e, b: x, pos })
+            } else if p.tok.kind == T_IDENT {
+                let a = p.tok.atom
+                p.next()?
+                e = p.add(Node { kind: N_MEMBER, flags: NF_OPTIONAL, a: e, b: a, pos })
+            } else if p.tok.kind == T_PRIVATE {
+                let a = p.tok.atom
+                p.next()?
+                e = p.add(Node { kind: N_MEMBER, flags: NF_OPTIONAL | NF_PRIVATE, a: e, b: a, pos })
+            } else {
+                fail p.unexpected()
+            }
+        } else if k == P_LBRACK {
+            p.next()?
+            let x = p.expr(false)?
+            p.expect(P_RBRACK)?
+            e = p.add(Node { kind: N_INDEX, a: e, b: x, pos })
+        } else if k == P_LPAREN {
+            let is_async = p.nodes[e.to_u64()].kind == N_IDENT && p.nodes[e.to_u64()].a == AT_ASYNC && !p.tok.nl
+            let args = p.arguments_or_params(is_async)?
+            let op: u8 = if is_async { 1 } else { 0 }
+            e = p.add(Node { kind: N_CALL, op, a: e, b: args.0, c: args.1, pos })
+        } else if k == T_TEMPLATE {
+            if chain { fail p.err("Invalid tagged template on optional chain") }
+            let t = p.template()?
+            e = p.add(Node { kind: N_TAGGED, a: e, b: t, pos })
+        } else {
+            break
+        }
+    }
+    if chain {
+        e = p.add(Node { kind: N_CHAIN, a: e, pos })
+    }
+    e
+}
+
+fn Parser.new_expr(mut p: Parser) -> u32 fails { SyntaxErr } {
+    let pos = p.tok.start
+    p.next()?
+    if p.tok.kind == P_DOT {
+        p.next()?
+        if !p.is_word(AT_TARGET) { fail p.unexpected() }
+        p.next()?
+        return p.add(Node { kind: N_NEWTARGET, pos })
+    }
+    let callee: u32 = NONE
+    if p.is_word(AT_NEW) {
+        callee = p.new_expr()?
+    } else {
+        callee = p.primary()?
+    }
+    loop {
+        let k = p.tok.kind
+        if k == P_DOT {
+            p.next()?
+            if p.tok.kind == T_PRIVATE {
+                let a = p.tok.atom
+                p.next()?
+                callee = p.add(Node { kind: N_MEMBER, flags: NF_PRIVATE, a: callee, b: a, pos })
+                continue
+            }
+            if p.tok.kind != T_IDENT { fail p.unexpected() }
+            let a = p.tok.atom
+            p.next()?
+            callee = p.add(Node { kind: N_MEMBER, a: callee, b: a, pos })
+        } else if k == P_LBRACK {
+            p.next()?
+            let x = p.expr(false)?
+            p.expect(P_RBRACK)?
+            callee = p.add(Node { kind: N_INDEX, a: callee, b: x, pos })
+        } else if k == T_TEMPLATE {
+            let t = p.template()?
+            callee = p.add(Node { kind: N_TAGGED, a: callee, b: t, pos })
+        } else {
+            break
+        }
+    }
+    let args: (u32, u32) = (0, 0)
+    if p.tok.kind == P_LPAREN {
+        args = p.arguments()?
+    }
+    p.add(Node { kind: N_NEW, a: callee, b: args.0, c: args.1, pos })
+}
+
+fn Parser.arguments(mut p: Parser) -> (u32, u32) fails { SyntaxErr } {
+    p.arguments_or_params(false)?
+}
+
+/// Call arguments. For `async(...)` the list may turn into arrow parameters, so patterns are allowed.
+fn Parser.arguments_or_params(mut p: Parser, cover: bool) -> (u32, u32) fails { SyntaxErr } {
+    p.expect(P_LPAREN)?
+    let items: Vec<u32> = []
+    while p.tok.kind != P_RPAREN {
+        let pos = p.tok.start
+        if p.tok.kind == P_ELLIPSIS {
+            p.next()?
+            let x = p.assign(false)?
+            items.push(p.add(Node { kind: N_SPREAD, a: x, pos }))
+        } else {
+            let x = p.assign(false)?
+            items.push(x)
+        }
+        if p.tok.kind != P_COMMA { break }
+        p.next()?
+    }
+    p.expect(P_RPAREN)?
+    let l = p.list(items)
+    (l, items.len().to_u32())
+}
+
+fn Parser.template(mut p: Parser) -> u32 fails { SyntaxErr } {
+    let pos = p.tok.start
+    let parts: Vec<u32> = []
+    let raws: Vec<u32> = []
+    loop {
+        if p.tok.kind != T_TEMPLATE { fail p.unexpected() }
+        parts.push(p.tok.atom)
+        raws.push(p.tok.raw)
+        if p.tok.tail {
+            p.next()?
+            break
+        }
+        p.next()?
+        let e = p.expr(false)?
+        parts.push(e)
+        if p.tok.kind != P_RBRACE { fail p.unexpected() }
+        // continue the template right after the }
+        p.pos = p.tok.end.to_u64()
+        let t = Tok { start: p.tok.start }
+        p.lex_template(mut t)?
+        p.tok = t
+    }
+    let l = p.list(parts)
+    let r = p.list(raws)
+    p.add(Node { kind: N_TEMPLATE, a: l, b: parts.len().to_u32(), c: r, pos })
+}
+
+fn Parser.primary(mut p: Parser) -> u32 fails { SyntaxErr } {
+    let pos = p.tok.start
+    let k = p.tok.kind
+    if k == T_NUM {
+        let v = p.tok.num
+        p.next()?
+        return p.add(Node { kind: N_NUM, num: v, pos })
+    }
+    if k == T_STR {
+        let a = p.tok.atom
+        if p.tok.esc && p.strict { fail p.err("Octal escape sequences are not allowed in strict mode.") }
+        p.next()?
+        return p.add(Node { kind: N_STR, a, pos })
+    }
+    if k == T_TEMPLATE {
+        let t = p.template()?
+        for i in 0..p.nodes[t.to_u64()].b.to_u64() {
+            if i % 2 == 0 && p.lists[p.nodes[t.to_u64()].a.to_u64() + i] == NONE {
+                fail SyntaxErr { msg: "Invalid escape sequence in template", pos }
+            }
+        }
+        return t
+    }
+    if k == P_SLASH || k == P_SLASH + ASSIGN_OFFSET {
+        p.lex_regex()?
+        let a = p.tok.atom
+        let b = p.tok.raw
+        p.next()?
+        return p.add(Node { kind: N_REGEX, a, b, pos })
+    }
+    if k == P_LPAREN {
+        p.next()?
+        if p.tok.kind == P_RPAREN {
+            p.next()?
+            if p.tok.kind != P_ARROW { fail p.unexpected() }
+            return p.add(Node { kind: N_PAREN, a: NONE, pos })
+        }
+        let items: Vec<u32> = []
+        loop {
+            if p.tok.kind == P_ELLIPSIS {
+                let rpos = p.tok.start
+                p.next()?
+                let t = p.binding_target()?
+                items.push(p.add(Node { kind: N_SPREAD, a: t, pos: rpos }))
+                if p.tok.kind != P_RPAREN { fail p.unexpected() }
+                break
+            }
+            let x = p.assign(false)?
+            items.push(x)
+            if p.tok.kind != P_COMMA { break }
+            p.next()?
+            if p.tok.kind == P_RPAREN {
+                // trailing comma: only valid for arrow parameters
+                let st = p.save()
+                p.next()?
+                let ok = p.tok.kind == P_ARROW
+                p.restore(st)
+                if !ok { fail p.unexpected() }
+                break
+            }
+        }
+        p.expect(P_RPAREN)?
+        let inner = items[0]
+        if items.len() > 1 {
+            let l = p.list(items)
+            inner = p.add(Node { kind: N_SEQ, a: l, b: items.len().to_u32(), pos })
+        } else if p.nodes[inner.to_u64()].kind == N_SPREAD && p.tok.kind != P_ARROW {
+            fail p.unexpected()
+        }
+        return p.add(Node { kind: N_PAREN, a: inner, pos })
+    }
+    if k == P_LBRACK { return p.array_lit()? }
+    if k == P_LBRACE { return p.object_lit()? }
+    if k == T_PRIVATE {
+        fail p.err("private names in 'in' expressions are not supported")
+    }
+    if k == T_IDENT {
+        let a = p.tok.atom
+        if !p.tok.esc {
+            if a == AT_FUNCTION {
+                p.next()?
+                let fl: u32 = 0
+                if p.tok.kind == P_STAR {
+                    p.next()?
+                    fl = FN_GEN
+                }
+                let name: u32 = NONE
+                if p.tok.kind == T_IDENT && !(p.tok.atom == AT_YIELD && (fl & FN_GEN) != 0) {
+                    name = p.ident()?
+                    fl = fl | FN_NAMED_EXPR
+                }
+                let f = p.func_rest(name, fl, pos)?
+                return p.add(Node { kind: N_FUNC, a: f, pos })
+            }
+            if a == AT_ASYNC {
+                let t = p.peek()?
+                if t.kind == T_IDENT && t.atom == AT_FUNCTION && !t.nl {
+                    p.next()?
+                    p.next()?
+                    let fl: u32 = FN_ASYNC
+                    if p.tok.kind == P_STAR {
+                        p.next()?
+                        fl = fl | FN_GEN
+                    }
+                    let name: u32 = NONE
+                    if p.tok.kind == T_IDENT {
+                        name = p.ident()?
+                        fl = fl | FN_NAMED_EXPR
+                    }
+                    let f = p.func_rest(name, fl, pos)?
+                    return p.add(Node { kind: N_FUNC, a: f, pos })
+                }
+            }
+            if a == AT_CLASS {
+                p.next()?
+                let name: u32 = NONE
+                if p.tok.kind == T_IDENT && !p.is_word(AT_EXTENDS) { name = p.ident()? }
+                let c = p.class_rest(name, pos)?
+                return p.add(Node { kind: N_CLASS, a: c, pos })
+            }
+            if a == AT_THIS {
+                p.next()?
+                return p.add(Node { kind: N_THIS, pos })
+            }
+            if a == AT_NULL {
+                p.next()?
+                return p.add(Node { kind: N_NULL, pos })
+            }
+            if a == AT_TRUE {
+                p.next()?
+                return p.add(Node { kind: N_TRUE, pos })
+            }
+            if a == AT_FALSE {
+                p.next()?
+                return p.add(Node { kind: N_FALSE, pos })
+            }
+            if a == AT_SUPER {
+                p.next()?
+                if p.tok.kind != P_LPAREN && p.tok.kind != P_DOT && p.tok.kind != P_LBRACK { fail p.err("'super' keyword unexpected here") }
+                return p.add(Node { kind: N_SUPER, pos })
+            }
+            if a == AT_NEW { return p.new_expr()? }
+            if a == AT_IMPORT { fail p.err("import() and import.meta are not supported (modules are not supported)") }
+        }
+        let name = p.ident()?
+        return p.add(Node { kind: N_IDENT, a: name, pos })
+    }
+    fail p.unexpected()
+}
+
+fn Parser.array_lit(mut p: Parser) -> u32 fails { SyntaxErr } {
+    let pos = p.tok.start
+    p.next()?
+    let items: Vec<u32> = []
+    while p.tok.kind != P_RBRACK {
+        let ipos = p.tok.start
+        if p.tok.kind == P_COMMA {
+            p.next()?
+            items.push(p.add(Node { kind: N_HOLE, pos: ipos }))
+            continue
+        }
+        if p.tok.kind == P_ELLIPSIS {
+            p.next()?
+            let x = p.assign(false)?
+            items.push(p.add(Node { kind: N_SPREAD, a: x, pos: ipos }))
+        } else {
+            let x = p.assign(false)?
+            items.push(x)
+        }
+        if p.tok.kind != P_RBRACK { p.expect(P_COMMA)? }
+    }
+    p.next()?
+    let l = p.list(items)
+    p.add(Node { kind: N_ARRAY, a: l, b: items.len().to_u32(), pos })
+}
+
+fn Parser.object_lit(mut p: Parser) -> u32 fails { SyntaxErr } {
+    let pos = p.tok.start
+    p.next()?
+    let items: Vec<u32> = []
+    while p.tok.kind != P_RBRACE {
+        let x = p.prop_def()?
+        items.push(x)
+        if p.tok.kind != P_RBRACE { p.expect(P_COMMA)? }
+    }
+    p.next()?
+    let l = p.list(items)
+    p.add(Node { kind: N_OBJECT, a: l, b: items.len().to_u32(), pos })
+}
+
+fn Parser.prop_def(mut p: Parser) -> u32 fails { SyntaxErr } {
+    let pos = p.tok.start
+    if p.tok.kind == P_ELLIPSIS {
+        p.next()?
+        let x = p.assign(false)?
+        return p.add(Node { kind: N_PROP, op: PK_SPREAD, b: x, pos })
+    }
+    let fk: u32 = 0
+    let kind: u8 = PK_INIT
+    if p.is_word(AT_ASYNC) {
+        let t = p.peek()?
+        if t.kind != P_COMMA && t.kind != P_COLON && t.kind != P_LPAREN && t.kind != P_RBRACE && t.kind != P_ASSIGN && !t.nl {
+            p.next()?
+            fk = FN_ASYNC
+        }
+    }
+    if p.tok.kind == P_STAR {
+        p.next()?
+        fk = fk | FN_GEN
+    }
+    if fk == 0 && (p.is_word(AT_GET) || p.is_word(AT_SET)) {
+        let t = p.peek()?
+        if t.kind != P_COMMA && t.kind != P_COLON && t.kind != P_LPAREN && t.kind != P_RBRACE && t.kind != P_ASSIGN {
+            kind = if p.is_word(AT_GET) { PK_GET } else { PK_SET }
+            p.next()?
+        }
+    }
+    let is_ident = p.tok.kind == T_IDENT
+    let ident_atom = p.tok.atom
+    let ident_ok = p.is_ident_ref()
+    let flags: u16 = 0
+    let key = p.prop_key(mut flags)?
+    if kind == PK_GET || kind == PK_SET || fk != 0 || p.tok.kind == P_LPAREN {
+        let ff = fk | FN_METHOD
+        if kind == PK_GET { ff = ff | FN_GETTER }
+        if kind == PK_SET { ff = ff | FN_SETTER }
+        let kn = p.nodes[key.to_u64()]
+        let mname = if (flags & NF_COMPUTED) == 0 { kn.a } else { NONE }
+        let f = p.func_rest(mname, ff, pos)?
+        let fnode = p.add(Node { kind: N_FUNC, a: f, pos })
+        let k2 = if kind == PK_INIT { PK_METHOD } else { kind }
+        return p.add(Node { kind: N_PROP, op: k2, flags, a: key, b: fnode, pos })
+    }
+    if p.tok.kind == P_COLON {
+        p.next()?
+        let v = p.assign(false)?
+        let kn = p.nodes[key.to_u64()]
+        let op = if (flags & NF_COMPUTED) == 0 && kn.a == AT_PROTO_KEY { PK_PROTO } else { PK_INIT }
+        return p.add(Node { kind: N_PROP, op, flags, a: key, b: v, pos })
+    }
+    if !is_ident || !ident_ok || (flags & NF_COMPUTED) != 0 { fail p.unexpected() }
+    let id = p.add(Node { kind: N_IDENT, a: ident_atom, pos })
+    if p.tok.kind == P_ASSIGN {
+        // only valid when the object literal becomes a pattern
+        p.next()?
+        let d = p.assign(false)?
+        return p.add(Node { kind: N_PROP, op: PK_SHORT_INIT, a: key, b: id, c: d, pos })
+    }
+    p.add(Node { kind: N_PROP, op: PK_SHORT, a: key, b: id, pos })
+}

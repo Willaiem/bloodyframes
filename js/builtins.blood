@@ -1,0 +1,23 @@
+namespace js
+
+// Dispatch of built-in functions by id range.
+
+pub fn hex16(c: u16) -> i64 {
+    if c >= '0' && c <= '9' { return (c - '0').to_i64() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_i64() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_i64() + 10 }
+    -1
+}
+
+pub fn Vm.builtin<H>(mut vm: Vm<H>, id: u64, this: Value, args: Args) -> Value {
+    if id >= 1000 { return vm.bi_date(id, this, args) }
+    if id < 100 { return vm.bi_object(id, this, args) }
+    if id < 200 { return vm.bi_misc(id, this, args) }
+    if id < 300 { return vm.bi_array(id, this, args) }
+    if id < 400 { return vm.bi_string(id, this, args) }
+    if id < 500 { return vm.bi_number(id, this, args) }
+    if id < 700 { return vm.bi_collection(id, this, args) }
+    if id < 800 { return vm.bi_promise(id, this, args) }
+    if id < 900 { return vm.bi_regexp(id, this, args) }
+    vm.bi_typed(id, this, args)
+}

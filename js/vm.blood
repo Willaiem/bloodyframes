@@ -1,0 +1,602 @@
+namespace js
+
+// The virtual machine: heap, compiled code, the register stack and call frames, and the
+// embedding API described in README.md.
+
+// frame flags
+pub const FR_CONSTRUCT: u32 = 1
+/// Returning from this frame leaves the exec loop (a call from Blood).
+pub const FR_BOUNDARY: u32 = 2
+pub const FR_GEN: u32 = 4
+
+@derive(Copy)
+pub struct Frame {
+    pub func: u32 = 0
+    pub pc: u64 = 0
+    pub base: u64 = 0
+    pub env: u32 = NONE
+    pub argc: u32 = 0
+    /// Absolute stack slot that receives the result.
+    pub dst: u64 = 0
+    pub flags: u32 = 0
+    pub new_target: Value = Value { bits: V_UNDEF }
+    /// Height of the handler stack when the frame started.
+    pub handlers: u32 = 0
+    /// Generator object running in this frame, or NONE.
+    pub gen: u32 = NONE
+}
+
+@derive(Copy)
+pub struct Handler {
+    pub frame: u32
+    pub pc: u64
+    pub env: u32
+}
+
+// generator states
+pub const GS_START: u8 = 0
+pub const GS_YIELD: u8 = 1
+pub const GS_RUNNING: u8 = 2
+pub const GS_DONE: u8 = 3
+
+pub struct GenState {
+    pub func: u32 = 0
+    pub regs: Vec<Value> = []
+    pub pc: u64 = 0
+    pub env: u32 = NONE
+    pub state: u8 = 0
+    pub handlers: Vec<Handler> = []
+    pub argc: u32 = 0
+    /// Register that receives the value sent by next().
+    pub dst: u32 = 0
+    pub is_async: bool = false
+    /// For async functions: the promise of the call.
+    pub promise: Value = Value { bits: V_UNDEF }
+    pub callee: Value = Value { bits: V_UNDEF }
+    /// Delegate iterator of a running yield*.
+    pub delegate: Value = Value { bits: V_UNDEF }
+    pub delegate_next: Value = Value { bits: V_UNDEF }
+    /// Resume mode for a running yield*.
+    pub mode: u8 = 0
+    /// The generator object, or NONE for async functions.
+    pub obj: u32 = NONE
+    pub freed: bool = false
+    /// An async generator: requests queue on its object as [mode, value, promise].
+    pub agen: bool = false
+    /// Suspended at an await (not at a yield).
+    pub awaiting: bool = false
+}
+
+// microtask kinds
+pub const JOB_REACTION: u8 = 0
+pub const JOB_THENABLE: u8 = 1
+pub const JOB_CALLBACK: u8 = 2
+
+@derive(Copy)
+pub struct Job {
+    pub kind: u8
+    pub a: Value
+    pub b: Value
+    pub c: Value
+}
+
+pub struct Vm<H> {
+    pub host: H
+    pub heap: Heap
+    pub prog: Program
+    pub stack: Vec<Value>
+    pub sp: u64 = 0
+    pub frames: Vec<Frame> = []
+    pub handlers: Vec<Handler> = []
+    pub natives: Vec<fn(mut Vm<H>, move Value, move Args) -> Value> = []
+    pub exc: Value = Value { bits: V_UNDEF }
+    pub has_exc: bool = false
+    pub global: Value = Value { bits: V_UNDEF }
+    pub global_lex: Value = Value { bits: V_UNDEF }
+    pub roots: Vec<Value> = []
+    pub root_free: Vec<u32> = []
+    pub jobs: Vec<Job> = []
+    pub job_head: u64 = 0
+    pub cur_job: Job = Job { kind: 0, a: Value { bits: V_UNDEF }, b: Value { bits: V_UNDEF }, c: Value { bits: V_UNDEF } }
+    pub gens: Vec<GenState> = []
+    pub gen_free: Vec<u32> = []
+    pub native_depth: u32 = 0
+    pub gc_next: u64 = 200000
+    pub callee: Value = Value { bits: V_UNDEF }
+    pub resume_return: bool = false
+    pub protos: Vec<Value> = []
+    pub regexes: Vec<Regex> = []
+    pub regex_free: Vec<u32> = []
+    /// Error stack text captured when an error object is made.
+    pub trace_depth: u32 = 0
+    pub symbol_registry: Map<u32, u32> = Map.new()
+    pub iter_epoch: u32 = 0
+    pub names: Vec<u32> = []
+    pub small_strs: Vec<Value> = []
+    pub char_strs: Vec<Value> = []
+    /// Root shapes of closures: plain, generator, async, async generator.
+    pub fn_shapes: Vec<u32> = []
+    /// new.target of the running native.
+    pub nt: Value = Value { bits: V_UNDEF }
+    pub cur_pc: u64 = 0
+    pub exec_depth: u32 = 0
+    pub ret: Value = Value { bits: V_UNDEF }
+    pub orig_has_instance: Value = Value { bits: V_UNDEF }
+    pub orig_array_values: Value = Value { bits: V_UNDEF }
+    pub orig_array_iter_next: Value = Value { bits: V_UNDEF }
+    pub orig_promise_then: Value = Value { bits: V_UNDEF }
+    pub iter_result_shape: u32 = 0
+    pub gc_count: u64 = 0
+    pub extra_roots: Vec<Value> = []
+    pub symbol_keys: Map<u32, u32> = Map.new()
+    pub saved_parse_int: Value = Value { bits: V_UNDEF }
+    pub saved_parse_float: Value = Value { bits: V_UNDEF }
+    pub promise_ctor: Value = Value { bits: V_UNDEF }
+    /// Promises rejected while nothing handled them; checked after the queue drains.
+    pub rejections: Vec<Value> = []
+    pub draining: bool = false
+    /// Arrays being joined, to cut cycles.
+    pub join_stack: Vec<u32> = []
+    pub orig_regexp_exec: Value = Value { bits: V_UNDEF }
+    pub regexp_shape: u32 = 0
+    /// Compiled literal patterns by (pattern atom, flags atom).
+    pub regex_cache: Map<u64, u64> = Map.new()
+    pub regex_templates: Vec<Regex> = []
+    pub rx_caps: Vec<i64> = []
+    pub prof: Prof = Prof {}
+    /// The Math object as made, with the shape, slots and values of its functions (for OP_MATHCALL)
+    pub math_obj: Value = Value { bits: V_UNDEF }
+    pub math_shape: u32 = NONE
+    pub math_slot: Vec<u32> = []
+    pub math_fn: Vec<Value> = []
+    pub math_atom: Vec<u32> = []
+    /// Time for Date.now() and new Date(), in ms since the epoch; set by the host.
+    pub clock_ms: f64 = 0.0
+    pub rng0: u64 = 0x9E3779B97F4A7C15
+    pub rng1: u64 = 0xBF58476D1CE4E5B9
+}
+
+// indices into vm.protos
+pub const PR_OBJECT: u64 = 0
+pub const PR_FUNCTION: u64 = 1
+pub const PR_ARRAY: u64 = 2
+pub const PR_STRING: u64 = 3
+pub const PR_NUMBER: u64 = 4
+pub const PR_BOOLEAN: u64 = 5
+pub const PR_SYMBOL: u64 = 6
+pub const PR_ERROR: u64 = 7
+pub const PR_TYPE_ERROR: u64 = 8
+pub const PR_RANGE_ERROR: u64 = 9
+pub const PR_REFERENCE_ERROR: u64 = 10
+pub const PR_SYNTAX_ERROR: u64 = 11
+pub const PR_EVAL_ERROR: u64 = 12
+pub const PR_URI_ERROR: u64 = 13
+pub const PR_MAP: u64 = 14
+pub const PR_SET: u64 = 15
+pub const PR_WEAKMAP: u64 = 16
+pub const PR_WEAKSET: u64 = 17
+pub const PR_PROMISE: u64 = 18
+pub const PR_GENERATOR: u64 = 19
+pub const PR_ASYNC_GENERATOR: u64 = 20
+pub const PR_REGEXP: u64 = 21
+pub const PR_DATE: u64 = 22
+pub const PR_ARRAY_ITER: u64 = 23
+pub const PR_MAP_ITER: u64 = 24
+pub const PR_SET_ITER: u64 = 25
+pub const PR_STRING_ITER: u64 = 26
+pub const PR_ITERATOR: u64 = 27
+pub const PR_TYPED: u64 = 28
+pub const PR_BUFFER: u64 = 29
+pub const PR_ARGUMENTS: u64 = 30
+pub const PR_REGEXP_ITER: u64 = 31
+pub const PR_AGGREGATE_ERROR: u64 = 32
+pub const PR_GENERATOR_FUNCTION: u64 = 33
+pub const PR_ASYNC_FUNCTION: u64 = 34
+pub const PR_WEAKREF: u64 = 35
+pub const PR_DATAVIEW: u64 = 36
+pub const PR_ASYNC_GENERATOR_FUNCTION: u64 = 37
+pub const PR_COUNT: u64 = 48
+
+pub const STACK_SIZE: u64 = 1 << 16
+
+/// A VM with all built-ins and the global object.
+pub fn Vm.create<H>(move host: H) -> Vm<H> {
+    let vm = Vm { host, heap: Heap.create(), prog: Program {}, stack: Vec.filled(STACK_SIZE, Value.undefined()) }
+    if GC_STRESS { vm.gc_next = 300 }
+    vm.init_realm()
+    vm
+}
+
+// ---------------------------------------------------------------- running
+
+/// Parses, compiles and runs a classic script. Returns the completion value.
+pub fn Vm.run<H>(mut vm: Vm<H>, src: str, file: str) -> Value fails { JsError } {
+    let t0 = if VM_PROF { std.perf.now_ns() } else { 0 }
+    let fid = vm.compile_script(src, file)?
+    if VM_PROF {
+        vm.prof.compile_ns += std.perf.now_ns() - t0
+        vm.prof.compiles += 1
+    }
+    let f = vm.new_closure(fid, NONE)
+    let g = Value { bits: vm.global.bits }
+    let r = vm.call(f, g, [])?
+    r
+}
+
+/// Compiles a script; a syntax error becomes a thrown SyntaxError.
+pub fn Vm.compile_script<H>(mut vm: Vm<H>, src: str, file: str) -> u32 fails { JsError } {
+    let bytes: Vec<u8> = std.bytes.of_str(src)
+    let file_idx = vm.prog.files.len().to_u32()
+    let p = Parser { src: bytes, h: std.mem.replace(mut vm.heap, Heap {}) }
+    let res = try compile_all(mut p, mut vm.prog, file_idx)
+    vm.heap = std.mem.replace(mut p.h, Heap {})
+    vm.prog.files.push(SourceFile { name: file.clone(), src: std.mem.take(mut p.src) })
+    match res {
+        .Ok(fid) => fid,
+        .Err(e) => {
+            let lc = line_col(vm.prog.files[file_idx.to_u64()].src, e.pos.to_u64())
+            let msg = "${e.msg}"
+            let err = vm.make_error(PR_SYNTAX_ERROR, msg)
+            let text = "SyntaxError: ${e.msg}\n    at $file:${lc.0}:${lc.1}"
+            fail JsError { message: text, value: err }
+        }
+    }
+}
+
+fn compile_all(mut p: Parser, mut g: Program, file: u32) -> u32 fails { SyntaxErr } {
+    let f = p.parse_program()?
+    let r = Resolver {}
+    resolve_program(mut r, mut p, f)?
+    let c = Comp { p: std.mem.replace(mut p, Parser { src: [], h: Heap {} }), g: std.mem.replace(mut g, Program {}), r, file }
+    let res = try c.compile_program(f)
+    p = std.mem.replace(mut c.p, Parser { src: [], h: Heap {} })
+    g = std.mem.replace(mut c.g, Program {})
+    match res {
+        .Ok(fid) => fid,
+        .Err(e) => { fail e }
+    }
+}
+
+/// Calls a function value. A JS exception becomes JsError.
+pub fn Vm.call<H>(mut vm: Vm<H>, f: Value, this: Value, args: [Value]) -> Value fails { JsError } {
+    let r = vm.call_value(f, this, args)
+    if vm.has_exc { fail vm.take_error() }
+    r
+}
+
+pub fn Vm.construct<H>(mut vm: Vm<H>, f: Value, args: [Value]) -> Value fails { JsError } {
+    let r = vm.construct_value(f, args, f)
+    if vm.has_exc { fail vm.take_error() }
+    r
+}
+
+/// Takes the pending exception as a JsError with text.
+pub fn Vm.take_error<H>(mut vm: Vm<H>) -> JsError {
+    let v = vm.exc
+    vm.has_exc = false
+    vm.exc = Value.undefined()
+    let text = vm.error_text(v)
+    JsError { message: text, value: v }
+}
+
+/// The text of an uncaught exception: the stack of an Error, else String(value).
+pub fn Vm.error_text<H>(mut vm: Vm<H>, v: Value) -> str {
+    if v.is_object() && vm.heap.objs[v.index().to_u64()].kind == K_ERROR {
+        let st = vm.get_own_data(v, AT_STACK)
+        if st.is_string() { return vm.heap.str_text(st.index()) }
+    }
+    let s = vm.to_string_val(v)
+    if vm.has_exc {
+        vm.has_exc = false
+        return "exception"
+    }
+    vm.heap.str_text(s.index())
+}
+
+/// Runs microtasks until the queue is empty.
+pub fn Vm.run_microtasks<H>(mut vm: Vm<H>) fails { JsError } {
+    vm.drain_jobs()
+    if vm.has_exc { fail vm.take_error() }
+}
+
+// ---------------------------------------------------------------- globals
+
+pub fn Vm.global_object<H>(vm: Vm<H>) -> Value { vm.global }
+
+pub fn Vm.global<H>(mut vm: Vm<H>, name: str) -> Value {
+    let a = vm.heap.intern_str(name)
+    let lex = Value { bits: vm.global_lex.bits }
+    let lx = vm.get_own_data(lex, a)
+    if !lx.is_hole() && !lx.is_undefined() { return lx }
+    let g = Value { bits: vm.global.bits }
+    let r = vm.get_prop(g, a, g)
+    vm.has_exc = false
+    r
+}
+
+pub fn Vm.set_global<H>(mut vm: Vm<H>, name: str, v: Value) {
+    let a = vm.heap.intern_str(name)
+    let g = Value { bits: vm.global.bits }
+    vm.put_prop(g, a, v, g, false)
+    vm.has_exc = false
+}
+
+// ---------------------------------------------------------------- arguments
+
+pub fn Vm.arg<H>(vm: Vm<H>, a: Args, i: u64) -> Value {
+    if i < a.count { vm.stack[a.base + i] } else { Value.undefined() }
+}
+
+pub fn Vm.arg_f64<H>(mut vm: Vm<H>, a: Args, i: u64) -> f64 {
+    if i >= a.count { return std.f64.NAN }
+    let v = vm.stack[a.base + i]
+    if v.is_number() { return v.as_num() }
+    vm.to_number(v)
+}
+
+pub fn Vm.arg_i32<H>(mut vm: Vm<H>, a: Args, i: u64) -> i32 {
+    num_to_int32(vm.arg_f64(a, i))
+}
+
+pub fn Vm.arg_bool<H>(vm: Vm<H>, a: Args, i: u64) -> bool {
+    vm.truthy(vm.arg(a, i))
+}
+
+pub fn Vm.arg_str<H>(mut vm: Vm<H>, a: Args, i: u64) -> str {
+    vm.to_str(vm.arg(a, i))
+}
+
+// ---------------------------------------------------------------- natives
+
+pub const HOST_NATIVE: u64 = 0x10000
+
+fn Vm.native_obj<H>(mut vm: Vm<H>, id: u64, name: u32, length: u32) -> Value {
+    let s = vm.heap.root_shape(vm.protos[PR_FUNCTION])
+    let o = vm.heap.alloc(K_NATIVE, s)
+    let oi = o.to_u64()
+    vm.heap.objs[oi].a = id
+    vm.heap.objs[oi].b = (name.to_u64() << 32) | length.to_u64()
+    Value.obj_ref(o)
+}
+
+pub fn Vm.new_function<H>(mut vm: Vm<H>, name: str, length: u64, f: fn(mut Vm<H>, move Value, move Args) -> Value) -> Value {
+    vm.natives.push(f)
+    let id = HOST_NATIVE + vm.natives.len() - 1
+    let a = vm.heap.intern_str(name)
+    vm.native_obj(id, a, length.to_u32())
+}
+
+pub fn Vm.new_class<H>(mut vm: Vm<H>, name: str, length: u64, ctor: fn(mut Vm<H>, move Value, move Args) -> Value) -> Value {
+    let c = vm.new_function(name, length, ctor)
+    let ci = c.index()
+    vm.heap.objs[ci.to_u64()].flags = vm.heap.objs[ci.to_u64()].flags | F_CTOR
+    let proto = vm.new_object()
+    vm.define_hidden(proto, AT_CONSTRUCTOR, c)
+    vm.heap.add_prop(ci, AT_PROTOTYPE, proto, A_W)
+    vm.heap.mark_proto(proto)
+    c
+}
+
+pub fn Vm.prototype_of_class<H>(mut vm: Vm<H>, c: Value) -> Value {
+    vm.get_own_data(c, AT_PROTOTYPE)
+}
+
+pub fn Vm.define_method<H>(mut vm: Vm<H>, obj: Value, name: str, length: u64, f: fn(mut Vm<H>, move Value, move Args) -> Value) {
+    let fv = vm.new_function(name, length, f)
+    let a = vm.heap.intern_str(name)
+    vm.define_hidden(obj, a, fv)
+}
+
+pub fn Vm.define_accessor<H>(mut vm: Vm<H>, obj: Value, name: str, get: fn(mut Vm<H>, move Value, move Args) -> Value, set: fn(mut Vm<H>, move Value, move Args) -> Value) {
+    let g = vm.new_function("get $name", 0, get)
+    let s = vm.new_function("set $name", 1, set)
+    let a = vm.heap.intern_str(name)
+    vm.define_accessor_atom(obj, a, g, s, A_C)
+}
+
+pub fn Vm.define_getter<H>(mut vm: Vm<H>, obj: Value, name: str, get: fn(mut Vm<H>, move Value, move Args) -> Value) {
+    let g = vm.new_function("get $name", 0, get)
+    let a = vm.heap.intern_str(name)
+    vm.define_accessor_atom(obj, a, g, Value.undefined(), A_C)
+}
+
+pub fn Vm.throw_error<H>(mut vm: Vm<H>, kind: ErrorKind, msg: str) -> Value {
+    let p = match kind {
+        .Error => PR_ERROR,
+        .Type => PR_TYPE_ERROR,
+        .Range => PR_RANGE_ERROR,
+        .Reference => PR_REFERENCE_ERROR,
+        .Syntax => PR_SYNTAX_ERROR,
+    }
+    let e = vm.make_error(p, msg)
+    vm.throw_value(e)
+}
+
+pub fn Vm.throw_value<H>(mut vm: Vm<H>, v: Value) -> Value {
+    vm.exc = v
+    vm.has_exc = true
+    Value.undefined()
+}
+
+pub fn Vm.has_exception<H>(vm: Vm<H>) -> bool { vm.has_exc }
+
+pub fn Vm.type_error<H>(mut vm: Vm<H>, msg: str) -> Value {
+    let e = vm.make_error(PR_TYPE_ERROR, msg)
+    vm.throw_value(e)
+}
+
+pub fn Vm.range_error<H>(mut vm: Vm<H>, msg: str) -> Value {
+    let e = vm.make_error(PR_RANGE_ERROR, msg)
+    vm.throw_value(e)
+}
+
+pub fn Vm.reference_error<H>(mut vm: Vm<H>, msg: str) -> Value {
+    let e = vm.make_error(PR_REFERENCE_ERROR, msg)
+    vm.throw_value(e)
+}
+
+// ---------------------------------------------------------------- objects
+
+pub fn Vm.new_object<H>(mut vm: Vm<H>) -> Value {
+    let s = vm.heap.root_shape(vm.protos[PR_OBJECT])
+    Value.obj_ref(vm.heap.alloc(K_ORD, s))
+}
+
+pub fn Vm.new_object_with_proto<H>(mut vm: Vm<H>, proto: Value) -> Value {
+    vm.heap.mark_proto(proto)
+    let s = vm.heap.root_shape(proto)
+    Value.obj_ref(vm.heap.alloc(K_ORD, s))
+}
+
+pub fn Vm.new_kind<H>(mut vm: Vm<H>, kind: u8, proto: u64) -> Value {
+    let s = vm.heap.root_shape(vm.protos[proto])
+    Value.obj_ref(vm.heap.alloc(kind, s))
+}
+
+pub fn Vm.set_tag<H>(mut vm: Vm<H>, obj: Value, tag: u64) {
+    if obj.is_object() { vm.heap.objs[obj.index().to_u64()].tag = tag }
+}
+
+pub fn Vm.tag<H>(vm: Vm<H>, v: Value) -> u64 {
+    if v.is_object() { vm.heap.objs[v.index().to_u64()].tag } else { 0 }
+}
+
+pub fn Vm.atom<H>(mut vm: Vm<H>, name: str) -> Atom {
+    Atom { id: vm.heap.intern_str(name) }
+}
+
+pub fn Vm.get_atom<H>(mut vm: Vm<H>, obj: Value, a: Atom) -> Value fails { JsError } {
+    let r = vm.get_value_prop(obj, a.id)
+    if vm.has_exc { fail vm.take_error() }
+    r
+}
+
+pub fn Vm.set_atom<H>(mut vm: Vm<H>, obj: Value, a: Atom, v: Value) fails { JsError } {
+    vm.set_value_prop(obj, a.id, v, true)
+    if vm.has_exc { fail vm.take_error() }
+}
+
+pub fn Vm.get<H>(mut vm: Vm<H>, obj: Value, key: str) -> Value fails { JsError } {
+    let a = vm.heap.intern_str(key)
+    vm.get_atom(obj, Atom { id: a })?
+}
+
+pub fn Vm.set<H>(mut vm: Vm<H>, obj: Value, key: str, v: Value) fails { JsError } {
+    let a = vm.heap.intern_str(key)
+    vm.set_atom(obj, Atom { id: a }, v)?
+}
+
+pub fn Vm.get_index<H>(mut vm: Vm<H>, obj: Value, i: u64) -> Value fails { JsError } {
+    let r = vm.get_elem(obj, Value.num(i.to_f64()))
+    if vm.has_exc { fail vm.take_error() }
+    r
+}
+
+pub fn Vm.set_index<H>(mut vm: Vm<H>, obj: Value, i: u64, v: Value) fails { JsError } {
+    vm.set_elem(obj, Value.num(i.to_f64()), v)
+    if vm.has_exc { fail vm.take_error() }
+}
+
+pub fn Vm.has<H>(mut vm: Vm<H>, obj: Value, key: str) -> bool {
+    if !obj.is_object() { return false }
+    let a = vm.heap.intern_str(key)
+    let r = vm.has_property(obj, a)
+    vm.has_exc = false
+    r
+}
+
+pub fn Vm.keys<H>(mut vm: Vm<H>, obj: Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if !obj.is_object() { return out }
+    let ks = vm.own_keys(obj, true, false)
+    for k in ks { out.push(vm.heap.atom_text(k)) }
+    out
+}
+
+pub fn Vm.is_callable<H>(vm: Vm<H>, v: Value) -> bool {
+    if !v.is_object() { return false }
+    let k = vm.heap.objs[v.index().to_u64()].kind
+    k == K_CLOSURE || k == K_NATIVE || k == K_BOUND
+}
+
+pub fn Vm.is_array<H>(vm: Vm<H>, v: Value) -> bool {
+    v.is_object() && vm.heap.objs[v.index().to_u64()].kind == K_ARRAY
+}
+
+pub fn Vm.new_array<H>(mut vm: Vm<H>) -> Value {
+    vm.new_kind(K_ARRAY, PR_ARRAY)
+}
+
+pub fn Vm.array_push<H>(mut vm: Vm<H>, a: Value, v: Value) {
+    if a.is_object() { vm.heap.objs[a.index().to_u64()].elems.push(v) }
+}
+
+pub fn Vm.array_len<H>(vm: Vm<H>, a: Value) -> u64 {
+    if !a.is_object() { return 0 }
+    let o = vm.heap.objs[a.index().to_u64()]
+    if o.kind != K_ARRAY && o.kind != K_ARGS { return 0 }
+    o.elems.len()
+}
+
+pub fn Vm.array_get<H>(vm: Vm<H>, a: Value, i: u64) -> Value {
+    if !a.is_object() { return Value.undefined() }
+    let o = vm.heap.objs[a.index().to_u64()]
+    if i >= o.elems.len() { return Value.undefined() }
+    let v = o.elems[i]
+    if v.is_hole() { Value.undefined() } else { v }
+}
+
+// ---------------------------------------------------------------- strings
+
+pub fn Vm.new_string<H>(mut vm: Vm<H>, s: str) -> Value {
+    Value.str_ref(vm.heap.new_str_utf8(s))
+}
+
+pub fn Vm.new_string_utf16<H>(mut vm: Vm<H>, units: [u16]) -> Value {
+    Value.str_ref(vm.heap.new_str_units(units))
+}
+
+pub fn Vm.str_val<H>(mut vm: Vm<H>, move units: Vec<u16>) -> Value {
+    Value.str_ref(vm.heap.new_str(units))
+}
+
+pub fn Vm.string_units<H>(vm: Vm<H>, v: Value) -> view Vec<u16> {
+    if v.is_string() { return vm.heap.strs[v.index().to_u64()].units }
+    vm.heap.strs[0].units
+}
+
+pub fn Vm.to_str<H>(mut vm: Vm<H>, v: Value) -> str {
+    let s = vm.to_string_val(v)
+    if vm.has_exc {
+        vm.has_exc = false
+        return "[object]"
+    }
+    vm.heap.str_text(s.index())
+}
+
+pub fn Vm.type_of<H>(mut vm: Vm<H>, v: Value) -> str {
+    let s = vm.typeof_atom(v)
+    vm.heap.atom_text(s)
+}
+
+// ---------------------------------------------------------------- roots
+
+pub fn Vm.root<H>(mut vm: Vm<H>, v: Value) -> Root {
+    if (try vm.root_free.pop()).ok() is .Some(i) {
+        vm.roots[i.to_u64()] = v
+        return Root { id: i }
+    }
+    vm.roots.push(v)
+    Root { id: (vm.roots.len() - 1).to_u32() }
+}
+
+pub fn Vm.rooted<H>(vm: Vm<H>, r: Root) -> Value { vm.roots[r.id.to_u64()] }
+
+pub fn Vm.unroot<H>(mut vm: Vm<H>, r: Root) {
+    vm.roots[r.id.to_u64()] = Value.undefined()
+    vm.root_free.push(r.id)
+}
+
+pub fn Vm.take_freed_tags<H>(mut vm: Vm<H>) -> Vec<u64> {
+    std.mem.take(mut vm.heap.freed_tags)
+}

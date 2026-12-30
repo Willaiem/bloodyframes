@@ -1,0 +1,52 @@
+size -> 4
+get -> [1, "two", undefined, "nan", "zero", "zero"]
+has -> [true, false, true]
+keys order -> ["a", 2, NaN, 0]
+-0 key normalized -> true
+set existing keeps order -> [["a", 3], ["b", 2]]
+delete then re-add moves to end -> ["b", "a"]
+delete return -> [true, false]
+object keys identity -> [1, 2, undefined]
+forEach args -> [1, "x", 1]
+iteration sees added -> [1, 2, 3, 4]
+iteration skips deleted -> [1, 3]
+clear -> 0
+Map from entries -> Map{"b" => 1, "a" => 2}
+Object.fromEntries -> {x: 1, y: 2}
+spread map -> [[1, "a"]]
+Map.groupBy -> [[1, [1, 3]], [0, [2, 4]]]
+Set dedupe -> Set{3, 1, 2}
+Set size -> 3
+Set add returns set -> true
+Set has -> [true, false, true]
+Set delete -> [true, false, [1, 2, 5]]
+Set from string -> Set{"h", "e", "l", "o"}
+Set entries -> [["a", "a"]]
+Set keys = values -> [1, 2]
+Set forEach -> ["aa", "bb"]
+Set re-add keeps position -> [1, 2, 3]
+Set union -> Set{1, 2, 3}
+Set intersection -> Set{2, 3}
+WeakMap -> ["v", false, true]
+WeakMap primitive key throws -> throws TypeError
+WeakSet -> [true, false]
+object key order -> ["1", "2", "4294967294", "b", "a", "-1", "01", "4294967295"]
+object key order after delete -> ["b", "c", "a"]
+Object.entries -> [["x", 1], ["y", [2]]]
+Object.assign -> {a: 3, b: 2}
+spread object -> {x: 1, y: 3, z: 4}
+in operator -> [true, true, true]
+hasOwnProperty -> [true, false, true]
+getter setter -> [11, 10]
+defineProperty -> [1, []]
+freeze -> [1, true]
+freeze strict throws -> throws TypeError
+prototype chain -> ["hi x", true]
+class -> ["BA3", 6, "s", true, ["x"]]
+class fields -> [1, 2, 9, ["a"]]
+symbol keys hidden -> [["a"], 2, "{"a":1}"]
+optional chaining -> [undefined, undefined, null, "undefined"]
+nullish -> ["d", 0, "d", null]
+logical assignment -> [5, 7, 3]
+object toString -> ["[object Object]", "[object Array]", "[object Null]"]
+object valueOf in arith -> [5, "T", 8, "T"]

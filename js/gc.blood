@@ -1,0 +1,241 @@
+namespace js
+
+// Mark-sweep collection of objects and strings. Runs only at interpreter safepoints of the
+// outermost exec, or when the host calls vm.gc() (no native may hold values then).
+
+/// Collect every few hundred allocations (testing the collector).
+pub const GC_STRESS: bool = false
+
+@inline
+pub fn Vm.gc_due<H>(vm: Vm<H>) -> bool { vm.heap.allocs >= vm.gc_next }
+
+pub fn Vm.gc<H>(mut vm: Vm<H>) {
+    vm.collect()
+}
+
+fn Vm.mark_val<H>(mut vm: Vm<H>, v: Value, mut work: Vec<u32>) {
+    let t = v.bits & TAG_MASK
+    if t == TAG_OBJ {
+        let i = v.index()
+        if vm.heap.obj_mark[i.to_u64()] == 0 {
+            vm.heap.obj_mark[i.to_u64()] = 1
+            work.push(i)
+        }
+    } else if t == TAG_STR {
+        vm.heap.str_mark[v.index().to_u64()] = 1
+    }
+}
+
+fn Vm.mark_obj_idx<H>(mut vm: Vm<H>, i: u32, mut work: Vec<u32>) {
+    if i == NONE { return }
+    if vm.heap.obj_mark[i.to_u64()] == 0 {
+        vm.heap.obj_mark[i.to_u64()] = 1
+        work.push(i)
+    }
+}
+
+fn Vm.mark_gen<H>(mut vm: Vm<H>, g: u64, mut work: Vec<u32>) {
+    let n = vm.gens[g].regs.len()
+    for i in 0..n {
+        let v = vm.gens[g].regs[i]
+        vm.mark_val(v, mut work)
+    }
+    vm.mark_obj_idx(vm.gens[g].env, mut work)
+    let hn = vm.gens[g].handlers.len()
+    for i in 0..hn { vm.mark_obj_idx(vm.gens[g].handlers[i].env, mut work) }
+    let p = vm.gens[g].promise
+    vm.mark_val(p, mut work)
+    let d = vm.gens[g].delegate
+    vm.mark_val(d, mut work)
+    let dn = vm.gens[g].delegate_next
+    vm.mark_val(dn, mut work)
+}
+
+pub fn Vm.collect<H>(mut vm: Vm<H>) {
+    let work: Vec<u32> = []
+    let no = vm.heap.objs.len()
+    let ns = vm.heap.strs.len()
+    for i in 0..no { vm.heap.obj_mark[i] = 0 }
+    for i in 0..ns { vm.heap.str_mark[i] = 0 }
+    // atoms (property names, symbol descriptions) live forever
+    let na = vm.heap.atoms.len()
+    for i in 0..na {
+        let s = vm.heap.atoms[i].str
+        if s != NONE { vm.heap.str_mark[s.to_u64()] = 1 }
+    }
+    vm.heap.str_mark[0] = 1
+    // roots
+    let top = vm.sp
+    for i in 0..top {
+        let v = vm.stack[i]
+        vm.mark_val(v, mut work)
+    }
+    let nf = vm.frames.len()
+    for i in 0..nf {
+        vm.mark_obj_idx(vm.frames[i].env, mut work)
+        let nt = vm.frames[i].new_target
+        vm.mark_val(nt, mut work)
+    }
+    let nh = vm.handlers.len()
+    for i in 0..nh { vm.mark_obj_idx(vm.handlers[i].env, mut work) }
+    let g = vm.global
+    vm.mark_val(g, mut work)
+    let gl = vm.global_lex
+    vm.mark_val(gl, mut work)
+    let np = vm.protos.len()
+    for i in 0..np {
+        let v = vm.protos[i]
+        vm.mark_val(v, mut work)
+    }
+    let nr = vm.roots.len()
+    for i in 0..nr {
+        let v = vm.roots[i]
+        vm.mark_val(v, mut work)
+    }
+    let misc = [vm.exc, vm.ret, vm.nt, vm.callee, vm.orig_has_instance, vm.orig_array_values, vm.orig_array_iter_next, vm.orig_promise_then, vm.promise_ctor, vm.saved_parse_int, vm.saved_parse_float, vm.orig_regexp_exec]
+    for v in misc { vm.mark_val(v, mut work) }
+    let nk = vm.prog.consts.len()
+    for i in 0..nk {
+        let v = vm.prog.consts[i]
+        vm.mark_val(v, mut work)
+    }
+    let nt = vm.prog.templates.len()
+    for i in 0..nt {
+        let v = vm.prog.templates[i].cache
+        vm.mark_val(v, mut work)
+    }
+    let nm = vm.math_fn.len()
+    for i in 0..nm {
+        let v = vm.math_fn[i]
+        vm.mark_val(v, mut work)
+    }
+    let mo = vm.math_obj
+    vm.mark_val(mo, mut work)
+    let cj = vm.cur_job
+    vm.mark_val(cj.a, mut work)
+    vm.mark_val(cj.b, mut work)
+    vm.mark_val(cj.c, mut work)
+    let nj = vm.jobs.len()
+    let j = vm.job_head
+    while j < nj {
+        let a = vm.jobs[j].a
+        let b = vm.jobs[j].b
+        let c = vm.jobs[j].c
+        vm.mark_val(a, mut work)
+        vm.mark_val(b, mut work)
+        vm.mark_val(c, mut work)
+        j += 1
+    }
+    let ng = vm.gens.len()
+    for i in 0..ng {
+        if vm.gens[i].obj == NONE && vm.gens[i].state != GS_DONE { vm.mark_gen(i, mut work) }
+    }
+    let nrj = vm.rejections.len()
+    for i in 0..nrj {
+        let v = vm.rejections[i]
+        vm.mark_val(v, mut work)
+    }
+    let ne = vm.extra_roots.len()
+    for i in 0..ne {
+        let v = vm.extra_roots[i]
+        vm.mark_val(v, mut work)
+    }
+    // trace
+    while (try work.pop()).ok() is .Some(o) {
+        let oi = o.to_u64()
+        let sh = vm.heap.objs[oi].shape.to_u64()
+        let p = vm.heap.shapes[sh].proto
+        vm.mark_val(p, mut work)
+        let n = vm.heap.objs[oi].slots.len()
+        for i in 0..n {
+            let v = vm.heap.objs[oi].slots[i]
+            vm.mark_val(v, mut work)
+        }
+        let m = vm.heap.objs[oi].elems.len()
+        let kind = vm.heap.objs[oi].kind
+        if kind != K_TYPED {
+            for i in 0..m {
+                let v = vm.heap.objs[oi].elems[i]
+                vm.mark_val(v, mut work)
+            }
+        }
+        let a = vm.heap.objs[oi].a
+        let b = vm.heap.objs[oi].b
+        let c = vm.heap.objs[oi].c
+        if kind == K_CLOSURE {
+            vm.mark_obj_idx(b.to_u32(), mut work)
+            if c != 0 { vm.mark_val(Value { bits: c }, mut work) }
+        } else if kind == K_ENV {
+            vm.mark_obj_idx(a.to_u32(), mut work)
+        } else if kind == K_MAP || kind == K_SET {
+            let md = a
+            let k = vm.heap.maps[md].keys.len()
+            for i in 0..k {
+                let kv = vm.heap.maps[md].keys[i]
+                let vv = vm.heap.maps[md].vals[i]
+                vm.mark_val(kv, mut work)
+                vm.mark_val(vv, mut work)
+            }
+        } else if kind == K_GEN {
+            if a < vm.gens.len() && vm.gens[a].state != GS_DONE { vm.mark_gen(a, mut work) }
+        } else if kind == K_NATIVE || kind == K_DATE || kind == K_REGEXP || kind == K_TYPED || kind == K_BUFFER {
+            vm.mark_val(Value { bits: c }, mut work)
+        } else {
+            vm.mark_val(Value { bits: a }, mut work)
+            vm.mark_val(Value { bits: b }, mut work)
+            vm.mark_val(Value { bits: c }, mut work)
+        }
+        let tg = vm.heap.objs[oi].tag
+        if kind == K_BOUND && tg != 0 { vm.mark_val(Value { bits: tg }, mut work) }
+    }
+    // sweep
+    let live: u64 = 0
+    let freed_proto = false
+    for i in 0..no {
+        let k = vm.heap.objs[i].kind
+        if k == K_FREE { continue }
+        if vm.heap.obj_mark[i] != 0 {
+            live += 1
+            continue
+        }
+        if (vm.heap.objs[i].flags & F_PROTO) != 0 { freed_proto = true }
+        let tg = vm.heap.objs[i].tag
+        if tg != 0 && k != K_BOUND { vm.heap.freed_tags.push(tg) }
+        if k == K_MAP || k == K_SET {
+            let md = vm.heap.objs[i].a
+            vm.heap.maps[md] = MapData {}
+            vm.heap.map_free.push(md.to_u32())
+        } else if k == K_GEN {
+            let gi = vm.heap.objs[i].a
+            if gi < vm.gens.len() && !vm.gens[gi].freed {
+                vm.gens[gi] = GenState { freed: true, state: GS_DONE }
+                vm.gen_free.push(gi.to_u32())
+            }
+        } else if k == K_REGEXP {
+            let ri = vm.heap.objs[i].a
+            if ri < vm.regexes.len() {
+                vm.regexes[ri] = Regex { source: [], flags: [] }
+                vm.regex_free.push(ri.to_u32())
+            }
+        }
+        vm.heap.objs[i].kind = K_FREE
+        vm.heap.objs[i].slots = []
+        vm.heap.objs[i].elems = []
+        vm.heap.objs[i].tag = 0
+        vm.heap.obj_free.push(i.to_u32())
+    }
+    for i in 0..ns {
+        if vm.heap.str_mark[i] == 0 && vm.heap.strs[i].units.len() > 0 {
+            vm.heap.strs[i].units = []
+            vm.heap.strs[i].atom = NONE
+            vm.heap.str_free.push(i.to_u32())
+            vm.heap.str_mark[i] = 2
+        } else if vm.heap.str_mark[i] == 0 {
+            vm.heap.str_mark[i] = 2
+        }
+    }
+    if freed_proto { vm.heap.epoch += 1 }
+    vm.gc_count += 1
+    let floor: u64 = 400000
+    vm.gc_next = vm.heap.allocs + (if GC_STRESS { 300 } else if live * 2 > floor { live * 2 } else { floor })
+}

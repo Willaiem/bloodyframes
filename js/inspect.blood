@@ -1,0 +1,159 @@
+namespace js
+
+// A short one-line rendering of values in the style of Node's util.inspect.
+
+pub fn Vm.inspect<H>(mut vm: Vm<H>, v: Value, depth: u64) -> str {
+    if v.is_number() {
+        let x = v.as_num()
+        if x == 0.0 && v.bits != 0 { return "-0" }
+        return vm.to_str(v)
+    }
+    if v.is_string() {
+        if depth == 0 { return vm.to_str(v) }
+        return "'${vm.to_str(v)}'"
+    }
+    if v.is_symbol() { return "Symbol(${vm.heap.atom_text(v.index())})" }
+    if !v.is_object() { return vm.to_str(v) }
+    let oi = v.index().to_u64()
+    let kind = vm.heap.objs[oi].kind
+    if Vm.is_fn_kind(kind) {
+        let n = vm.get_prop(v, AT_NAME, v)
+        vm.has_exc = false
+        let name = if n.is_string() { vm.to_str(n) } else { "" }
+        let is_class = kind == K_CLOSURE && (vm.prog.funcs[vm.heap.objs[oi].a].flags & FN_CTOR) != 0
+        if is_class { return if name.len() > 0 { "[class $name]" } else { "[class (anonymous)]" } }
+        return if name.len() > 0 { "[Function: $name]" } else { "[Function (anonymous)]" }
+    }
+    if kind == K_ERROR {
+        let s = vm.get_prop(v, AT_STACK, v)
+        vm.has_exc = false
+        if s.is_string() { return vm.to_str(s) }
+    }
+    if depth > 2 {
+        return if kind == K_ARRAY { "[Array]" } else { "[Object]" }
+    }
+    let out = ""
+    if kind == K_ARRAY {
+        let n = vm.heap.objs[oi].elems.len()
+        if n == 0 { return "[]" }
+        out.push("[ ")
+        let holes: u64 = 0
+        let first = true
+        for i in 0..n {
+            let e = vm.heap.objs[oi].elems[i]
+            if e.is_hole() {
+                holes += 1
+                continue
+            }
+            if holes > 0 {
+                if !first { out.push(", ") }
+                out.push("<$holes empty item${if holes > 1 { "s" } else { "" }}>")
+                holes = 0
+                first = false
+            }
+            if !first { out.push(", ") }
+            out.push(vm.inspect(e, depth + 1))
+            first = false
+        }
+        if holes > 0 {
+            if !first { out.push(", ") }
+            out.push("<$holes empty item${if holes > 1 { "s" } else { "" }}>")
+        }
+        out.push(" ]")
+        return out
+    }
+    if kind == K_MAP || kind == K_SET {
+        let md = vm.heap.objs[oi].a
+        let size = vm.heap.maps[md].size
+        out.push(if kind == K_MAP { "Map($size) {" } else { "Set($size) {" })
+        if size == 0 {
+            out.push("}")
+            return out
+        }
+        let first = true
+        let n = vm.heap.maps[md].keys.len()
+        for i in 0..n {
+            let k = vm.heap.maps[md].keys[i]
+            if k.is_hole() { continue }
+            out.push(if first { " " } else { ", " })
+            first = false
+            out.push(vm.inspect(k, depth + 1))
+            if kind == K_MAP {
+                let val = vm.heap.maps[md].vals[i]
+                out.push(" => ")
+                out.push(vm.inspect(val, depth + 1))
+            }
+        }
+        out.push(" }")
+        return out
+    }
+    let keys = vm.own_keys(v, true, true)
+    let prefix = ""
+    let cname = vm.constructor_name(v)
+    if kind == K_BOXED {
+        let p = Value { bits: vm.heap.objs[oi].a }
+        let t = if p.is_string() { "String" } else if p.is_number() { "Number" } else if p.is_bool() { "Boolean" } else { "Symbol" }
+        prefix = "[$t: ${vm.inspect(p, 1)}]"
+        if keys.len() == 0 { return prefix }
+    } else if kind == K_DATE {
+        let f = vm.get_prop(v, vm.heap.intern_str("toISOString"), v)
+        let r = vm.call_value(f, v, [])
+        vm.has_exc = false
+        return vm.to_str(r)
+    } else if kind == K_REGEXP {
+        return vm.to_str(v)
+    } else if kind == K_PROMISE {
+        prefix = "Promise"
+    } else if vm.heap.proto_of(v.index()).is_null() {
+        prefix = "[Object: null prototype]"
+    } else if cname.len() > 0 && cname != "Object" {
+        prefix = cname
+    }
+    if keys.len() == 0 {
+        return if prefix.len() > 0 { "$prefix {}" } else { "{}" }
+    }
+    if prefix.len() > 0 {
+        out.push(prefix)
+        out.push(" ")
+    }
+    out.push("{ ")
+    let first = true
+    for k in keys {
+        if !first { out.push(", ") }
+        first = false
+        if vm.heap.atoms[k.to_u64()].sym {
+            out.push("[${vm.key_text(k)}]")
+        } else {
+            let t = vm.heap.atom_text(k)
+            if is_plain_key(t) { out.push(t) } else { out.push("'$t'") }
+        }
+        out.push(": ")
+        let p = vm.own_prop(v, k)
+        if (p.1 & A_ACC) != 0 {
+            let acc = p.2.index().to_u64()
+            let has_get = !Value { bits: vm.heap.objs[acc].a }.is_undefined()
+            let has_set = !Value { bits: vm.heap.objs[acc].b }.is_undefined()
+            out.push(if has_get && has_set { "[Getter/Setter]" } else if has_get { "[Getter]" } else { "[Setter]" })
+        } else {
+            out.push(vm.inspect(p.2, depth + 1))
+        }
+    }
+    out.push(" }")
+    out
+}
+
+fn is_plain_key(t: str) -> bool {
+    if t.len() == 0 { return false }
+    let first = true
+    for c in t.chars() {
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || (!first && c >= '0' && c <= '9')
+        if !ok { return false }
+        first = false
+    }
+    true
+}
+
+/// For debugging: like node's console.log of one value.
+pub fn Vm.describe<H>(mut vm: Vm<H>, v: Value) -> str {
+    vm.inspect(v, 0)
+}

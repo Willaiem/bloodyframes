@@ -1,0 +1,862 @@
+namespace js
+
+// Array constructor, Array.prototype and the array iterator.
+// Methods are generic over array-likes; K_ARRAY objects take direct element access.
+
+pub const B_ARRAY: u64 = 200
+pub const B_ARR_ISARRAY: u64 = 201
+pub const B_ARR_OF: u64 = 202
+pub const B_ARR_FROM: u64 = 203
+pub const B_AP_AT: u64 = 210
+pub const B_AP_CONCAT: u64 = 211
+pub const B_AP_COPYWITHIN: u64 = 212
+pub const B_AP_ENTRIES: u64 = 213
+pub const B_AP_EVERY: u64 = 214
+pub const B_AP_FILL: u64 = 215
+pub const B_AP_FILTER: u64 = 216
+pub const B_AP_FIND: u64 = 217
+pub const B_AP_FINDINDEX: u64 = 218
+pub const B_AP_FINDLAST: u64 = 219
+pub const B_AP_FINDLASTINDEX: u64 = 220
+pub const B_AP_FLAT: u64 = 221
+pub const B_AP_FLATMAP: u64 = 222
+pub const B_AP_FOREACH: u64 = 223
+pub const B_AP_INCLUDES: u64 = 224
+pub const B_AP_INDEXOF: u64 = 225
+pub const B_AP_JOIN: u64 = 226
+pub const B_AP_KEYS: u64 = 227
+pub const B_AP_LASTINDEXOF: u64 = 228
+pub const B_AP_MAP: u64 = 229
+pub const B_AP_POP: u64 = 230
+pub const B_AP_PUSH: u64 = 231
+pub const B_AP_REDUCE: u64 = 232
+pub const B_AP_REDUCERIGHT: u64 = 233
+pub const B_AP_REVERSE: u64 = 234
+pub const B_AP_SHIFT: u64 = 235
+pub const B_AP_SLICE: u64 = 236
+pub const B_AP_SOME: u64 = 237
+pub const B_AP_SORT: u64 = 238
+pub const B_AP_SPLICE: u64 = 239
+pub const B_AP_TOLOCALE: u64 = 240
+pub const B_AP_TOREVERSED: u64 = 241
+pub const B_AP_TOSORTED: u64 = 242
+pub const B_AP_TOSPLICED: u64 = 243
+pub const B_AP_TOSTRING: u64 = 244
+pub const B_AP_UNSHIFT: u64 = 245
+pub const B_AP_VALUES: u64 = 246
+pub const B_AP_WITH: u64 = 247
+pub const B_ARRITER_NEXT: u64 = 250
+pub const B_ARR_SPECIES: u64 = 251
+pub const B_ITER_SELF: u64 = 252
+
+pub const AP_NAMES: [str; 38] = ["at", "concat", "copyWithin", "entries", "every", "fill", "filter", "find", "findIndex", "findLast", "findLastIndex", "flat", "flatMap", "forEach", "includes", "indexOf", "join", "keys", "lastIndexOf", "map", "pop", "push", "reduce", "reduceRight", "reverse", "shift", "slice", "some", "sort", "splice", "toLocaleString", "toReversed", "toSorted", "toSpliced", "toString", "unshift", "values", "with"]
+pub const AP_LENGTHS: [u64; 38] = [1, 1, 2, 0, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 0, 1, 1, 0, 1, 1, 1, 0, 0, 2, 1, 1, 2, 0, 0, 1, 2, 0, 1, 0, 2]
+
+pub fn Vm.init_array_builtins<H>(mut vm: Vm<H>) {
+    let a = vm.def_ctor("Array", 1, B_ARRAY, PR_ARRAY)
+    vm.def_fn(a, "isArray", 1, B_ARR_ISARRAY)
+    vm.def_fn(a, "of", 0, B_ARR_OF)
+    vm.def_fn(a, "from", 1, B_ARR_FROM)
+    let sp = vm.bfn("get [Symbol.species]", 0, B_ARR_SPECIES)
+    vm.define_accessor_atom(a, SYM_SPECIES, sp, Value.undefined(), A_C)
+    let ap = Value { bits: vm.protos[PR_ARRAY].bits }
+    for i in 0..38 {
+        let f = vm.def_fn(ap, AP_NAMES[i], AP_LENGTHS[i], B_AP_AT + i)
+        if B_AP_AT + i == B_AP_VALUES {
+            vm.define_own(ap, SYM_ITERATOR, f, A_W | A_C)
+            vm.orig_array_values = f
+        }
+    }
+    let ai = Value { bits: vm.protos[PR_ARRAY_ITER].bits }
+    let nx = vm.def_fn(ai, "next", 0, B_ARRITER_NEXT)
+    vm.orig_array_iter_next = nx
+    vm.set_tag_name(ai, "Array Iterator")
+    let ip = Value { bits: vm.protos[PR_ITERATOR].bits }
+    let _ = vm.def_sym_fn(ip, SYM_ITERATOR, "[Symbol.iterator]", 0, B_ITER_SELF)
+}
+
+// ---------------------------------------------------------------- element access
+
+pub fn Vm.is_dense_array<H>(vm: Vm<H>, o: Value) -> bool {
+    o.is_object() && vm.heap.objs[o.index().to_u64()].kind == K_ARRAY
+}
+
+pub fn Vm.len_of<H>(mut vm: Vm<H>, o: Value) -> u64 {
+    let oi = o.index().to_u64()
+    let k = vm.heap.objs[oi].kind
+    if k == K_ARRAY || k == K_TYPED { return vm.heap.objs[oi].elems.len() }
+    let lv = vm.get_prop(o, AT_LENGTH, o)
+    if vm.has_exc { return 0 }
+    vm.to_length(lv)
+}
+
+pub fn Vm.has_i<H>(mut vm: Vm<H>, o: Value, i: u64) -> bool {
+    let oi = o.index().to_u64()
+    let k = vm.heap.objs[oi].kind
+    if k == K_ARRAY || k == K_ARGS || k == K_TYPED {
+        if i < vm.heap.objs[oi].elems.len() && !vm.heap.objs[oi].elems[i].is_hole() { return true }
+        if k == K_TYPED { return false }
+    }
+    let key = vm.index_atom(i)
+    vm.has_property(o, key)
+}
+
+pub fn Vm.get_i<H>(mut vm: Vm<H>, o: Value, i: u64) -> Value {
+    let oi = o.index().to_u64()
+    let k = vm.heap.objs[oi].kind
+    if k == K_ARRAY || k == K_ARGS || k == K_TYPED {
+        if i < vm.heap.objs[oi].elems.len() {
+            let v = vm.heap.objs[oi].elems[i]
+            if !v.is_hole() { return v }
+        }
+    }
+    vm.get_elem(o, Value.num(i.to_f64()))
+}
+
+pub fn Vm.set_i<H>(mut vm: Vm<H>, o: Value, i: u64, v: Value) {
+    vm.set_elem_mode(o, Value.num(i.to_f64()), v, true)
+}
+
+pub fn Vm.del_i<H>(mut vm: Vm<H>, o: Value, i: u64) {
+    let oi = o.index().to_u64()
+    if vm.heap.objs[oi].kind == K_ARRAY && (vm.heap.objs[oi].flags & (F_FROZEN | F_SEALED)) == 0 {
+        if i < vm.heap.objs[oi].elems.len() { vm.heap.objs[oi].elems[i] = Value.hole() }
+        return
+    }
+    let key = vm.index_atom(i)
+    let _ = vm.delete_prop(o, key, true)
+}
+
+pub fn Vm.set_len<H>(mut vm: Vm<H>, o: Value, n: u64) {
+    vm.put_prop(o, AT_LENGTH, Value.num(n.to_f64()), o, true)
+}
+
+fn Vm.callable_arg<H>(mut vm: Vm<H>, f: Value) -> bool {
+    if f.is_object() && vm.is_callable_obj(f.index()) { return true }
+    let _ = vm.type_error("${vm.describe_short(f)} is not a function")
+    false
+}
+
+/// Is v spreadable in concat?
+fn Vm.spreadable<H>(mut vm: Vm<H>, v: Value) -> bool {
+    if !v.is_object() { return false }
+    let s = vm.get_prop(v, SYM_CONCAT_SPREADABLE, v)
+    if vm.has_exc { return false }
+    if !s.is_undefined() { return vm.truthy(s) }
+    vm.heap.objs[v.index().to_u64()].kind == K_ARRAY
+}
+
+/// Stable merge sort of values with a comparator (undefined: string order).
+fn Vm.sort_values<H>(mut vm: Vm<H>, mut xs: Vec<Value>, cmp: Value) {
+    let n = xs.len()
+    if n < 2 { return }
+    let keys: Vec<Value> = []
+    let use_keys = cmp.is_undefined()
+    if use_keys {
+        // compare by string values, computed once
+        for i in 0..n {
+            let s = vm.to_string_val(xs[i])
+            if vm.has_exc { return }
+            keys.push(s)
+        }
+    }
+    let idx: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { idx.push(i) }
+    let tmp: Vec<u64> = Vec.filled(n, 0)
+    let width: u64 = 1
+    // insertion sort runs of 8 first
+    let run: u64 = 8
+    let s: u64 = 0
+    while s < n {
+        let e = if s + run < n { s + run } else { n }
+        let i = s + 1
+        while i < e {
+            let x = idx[i]
+            let j = i
+            while j > s {
+                let c = vm.sort_cmp(xs, keys, cmp, idx[j - 1], x)
+                if vm.has_exc { return }
+                if c <= 0.0 { break }
+                idx[j] = idx[j - 1]
+                j -= 1
+            }
+            idx[j] = x
+            i += 1
+        }
+        s = e
+    }
+    width = run
+    while width < n {
+        let lo: u64 = 0
+        while lo < n {
+            let mid = if lo + width < n { lo + width } else { n }
+            let hi = if lo + 2 * width < n { lo + 2 * width } else { n }
+            let i = lo
+            let j = mid
+            let k = lo
+            while i < mid && j < hi {
+                let c = vm.sort_cmp(xs, keys, cmp, idx[i], idx[j])
+                if vm.has_exc { return }
+                if c <= 0.0 {
+                    tmp[k] = idx[i]
+                    i += 1
+                } else {
+                    tmp[k] = idx[j]
+                    j += 1
+                }
+                k += 1
+            }
+            while i < mid { tmp[k] = idx[i]; i += 1; k += 1 }
+            while j < hi { tmp[k] = idx[j]; j += 1; k += 1 }
+            lo = hi
+        }
+        for t in 0..n { idx[t] = tmp[t] }
+        width = width * 2
+    }
+    let out: Vec<Value> = Vec.with_capacity(n)
+    for i in 0..n { out.push(xs[idx[i]]) }
+    xs = out
+}
+
+fn Vm.sort_cmp<H>(mut vm: Vm<H>, xs: [Value], keys: [Value], cmp: Value, a: u64, b: u64) -> f64 {
+    if cmp.is_undefined() {
+        let c = u16_cmp(vm.units_of(keys[a]).view_of(), vm.units_of(keys[b]).view_of())
+        return c.to_f64()
+    }
+    let r = vm.call_value(cmp, Value.undefined(), [xs[a], xs[b]])
+    if vm.has_exc { return 0.0 }
+    let x = if r.is_number() { r.as_num() } else { vm.to_number(r) }
+    if x != x { 0.0 } else { x }
+}
+
+/// Values for sort: present elements, undefineds counted apart, holes counted apart.
+fn Vm.sort_array<H>(mut vm: Vm<H>, o: Value, cmp: Value) {
+    let len = vm.len_of(o)
+    if vm.has_exc { return }
+    let vals: Vec<Value> = []
+    let undefs: u64 = 0
+    for i in 0..len {
+        if !vm.has_i(o, i) { continue }
+        let v = vm.get_i(o, i)
+        if vm.has_exc { return }
+        if v.is_undefined() { undefs += 1 } else { vals.push(v) }
+    }
+    vm.sort_values(mut vals, cmp)
+    if vm.has_exc { return }
+    let n = vals.len()
+    for i in 0..n {
+        vm.set_i(o, i, vals[i])
+        if vm.has_exc { return }
+    }
+    for i in n..(n + undefs) { vm.set_i(o, i, Value.undefined()) }
+    for i in (n + undefs)..len {
+        vm.del_i(o, i)
+        if vm.has_exc { return }
+    }
+}
+
+pub fn Vm.join_values<H>(mut vm: Vm<H>, o: Value, sep: Value) -> Value {
+    let oi = o.index()
+    for x in vm.join_stack.view_of() { if x == oi { return Value.str_ref(0) } }
+    let len = vm.len_of(o)
+    if vm.has_exc { return Value.undefined() }
+    let sepu: Vec<u16> = if sep.is_undefined() { [','] } else {
+        let s = vm.to_string_val(sep)
+        if vm.has_exc { return Value.undefined() }
+        let u: Vec<u16> = vm.units_of(s).to_owned()
+        u
+    }
+    vm.join_stack.push(oi)
+    let out: Vec<u16> = []
+    for i in 0..len {
+        if i > 0 { for c in sepu { out.push(c) } }
+        let v = vm.get_i(o, i)
+        if vm.has_exc { break }
+        if v.is_nullish() { continue }
+        if !vm.push_str_of(mut out, v) { break }
+    }
+    let _ = try vm.join_stack.pop()
+    if vm.has_exc { return Value.undefined() }
+    vm.str_val(move out)
+}
+
+fn Vm.flatten_into<H>(mut vm: Vm<H>, mut out: Vec<Value>, src: Value, depth: f64, f: Value, this_arg: Value) {
+    let len = vm.len_of(src)
+    if vm.has_exc { return }
+    for i in 0..len {
+        if !vm.has_i(src, i) { continue }
+        let e = vm.get_i(src, i)
+        if vm.has_exc { return }
+        if !f.is_undefined() {
+            e = vm.call_value(f, this_arg, [e, Value.num(i.to_f64()), src])
+            if vm.has_exc { return }
+        }
+        if depth > 0.0 && e.is_object() && vm.heap.objs[e.index().to_u64()].kind == K_ARRAY {
+            vm.flatten_into(mut out, e, depth - 1.0, Value.undefined(), Value.undefined())
+            if vm.has_exc { return }
+        } else {
+            out.push(e)
+        }
+    }
+}
+
+pub fn Vm.array_iter_next<H>(mut vm: Vm<H>, this: Value) -> Value {
+    if !this.is_object() || vm.heap.objs[this.index().to_u64()].kind != K_ITER {
+        return vm.type_error("next method called on incompatible receiver ${vm.describe_short(this)}")
+    }
+    let oi = this.index().to_u64()
+    if vm.heap.objs[oi].elems.len() == 0 { return vm.iter_result(Value.undefined(), true) }
+    let t = vm.heap.objs[oi].elems[0]
+    let i = vm.heap.objs[oi].b
+    let len = vm.len_of(t)
+    if vm.has_exc { return Value.undefined() }
+    if i >= len {
+        vm.heap.objs[oi].elems = []
+        return vm.iter_result(Value.undefined(), true)
+    }
+    vm.heap.objs[oi].b = i + 1
+    let kind = vm.heap.objs[oi].c
+    if kind == IK_KEYS { return vm.iter_result(Value.num(i.to_f64()), false) }
+    let v = vm.get_i(t, i)
+    if vm.has_exc { return Value.undefined() }
+    if kind == IK_VALUES { return vm.iter_result(v, false) }
+    let pair = vm.array_of([Value.num(i.to_f64()), v])
+    vm.iter_result(pair, false)
+}
+
+pub fn Vm.array_iter_of<H>(mut vm: Vm<H>, t: Value, kind: u64) -> Value {
+    let proto = Value { bits: vm.protos[PR_ARRAY_ITER].bits }
+    let o = vm.new_object_with_proto(proto)
+    let oi = o.index().to_u64()
+    vm.heap.objs[oi].kind = K_ITER
+    vm.heap.objs[oi].elems = [t]
+    vm.heap.objs[oi].c = kind
+    o
+}
+
+/// A relative index argument clamped into [0, len].
+fn Vm.rel_arg<H>(mut vm: Vm<H>, args: Args, i: u64, len: u64, dflt: u64) -> u64 {
+    if i >= args.count { return dflt }
+    let v = vm.stack[args.base + i]
+    if v.is_undefined() { return dflt }
+    vm.rel_index(v, len, dflt)
+}
+
+// ---------------------------------------------------------------- dispatch
+
+pub fn Vm.bi_array<H>(mut vm: Vm<H>, id: u64, this: Value, args: Args) -> Value {
+    let a0 = vm.arg(args, 0)
+    let a1 = vm.arg(args, 1)
+    if id == B_ARRAY {
+        let proto = vm.nt_proto(PR_ARRAY)
+        let a = vm.new_array()
+        if proto.bits != vm.protos[PR_ARRAY].bits { vm.heap.set_proto(a.index(), proto) }
+        if args.count == 1 && a0.is_number() {
+            let x = a0.as_num()
+            let n = num_to_uint32(x)
+            if n.to_f64() != x { return vm.range_error("Invalid array length") }
+            vm.set_array_length(a.index(), a0, true)
+            return a
+        }
+        for i in 0..args.count { vm.heap.objs[a.index().to_u64()].elems.push(vm.stack[args.base + i]) }
+        return a
+    }
+    if id == B_ARR_ISARRAY { return Value.of_bool(a0.is_object() && vm.heap.objs[a0.index().to_u64()].kind == K_ARRAY) }
+    if id == B_ARR_OF {
+        let items = vm.args_vec(args)
+        return vm.array_of(move items)
+    }
+    if id == B_ARR_FROM {
+        let f = a1
+        if !f.is_undefined() && !vm.callable_arg(f) { return Value.undefined() }
+        let this_arg = vm.arg(args, 2)
+        if a0.is_nullish() { return vm.type_error("${vm.to_str(a0)} is not iterable (cannot read property Symbol(Symbol.iterator))") }
+        let m = vm.get_value_prop(a0, SYM_ITERATOR)
+        if vm.has_exc { return Value.undefined() }
+        let items: Vec<Value> = []
+        if !m.is_nullish() {
+            let at = vm.sp
+            vm.sp += 3
+            vm.iter_init(at, a0, false)
+            let k: u64 = 0
+            if !vm.has_exc {
+                loop {
+                    let e = vm.iter_step(at)
+                    if vm.has_exc || e.is_hole() { break }
+                    if !f.is_undefined() {
+                        e = vm.call_value(f, this_arg, [e, Value.num(k.to_f64())])
+                        if vm.has_exc {
+                            vm.iter_close(at)
+                            break
+                        }
+                    }
+                    items.push(e)
+                    k += 1
+                }
+            }
+            vm.sp = at
+        } else {
+            let o = vm.to_object(a0)
+            let len = vm.len_of(o)
+            for i in 0..len {
+                if vm.has_exc { break }
+                let e = vm.get_i(o, i)
+                if vm.has_exc { break }
+                if !f.is_undefined() {
+                    e = vm.call_value(f, this_arg, [e, Value.num(i.to_f64())])
+                    if vm.has_exc { break }
+                }
+                items.push(e)
+            }
+        }
+        if vm.has_exc { return Value.undefined() }
+        return vm.array_of(move items)
+    }
+    if id == B_ARRITER_NEXT { return vm.array_iter_next(this) }
+    if id == B_ARR_SPECIES || id == B_ITER_SELF { return this }
+    // prototype methods
+    let o = vm.to_object(this)
+    if vm.has_exc { return Value.undefined() }
+    let oi = o.index().to_u64()
+    let dense = vm.heap.objs[oi].kind == K_ARRAY
+    match id {
+        B_AP_PUSH => {
+            if dense && (vm.heap.objs[oi].flags & (F_FROZEN | F_NOEXT)) == 0 {
+                for i in 0..args.count { vm.heap.objs[oi].elems.push(vm.stack[args.base + i]) }
+                return Value.num(vm.heap.objs[oi].elems.len().to_f64())
+            }
+            let len = vm.len_of(o)
+            for i in 0..args.count {
+                vm.set_i(o, len + i, vm.stack[args.base + i])
+                if vm.has_exc { return Value.undefined() }
+            }
+            vm.set_len(o, len + args.count)
+            Value.num((len + args.count).to_f64())
+        },
+        B_AP_POP => {
+            if dense && (vm.heap.objs[oi].flags & (F_FROZEN | F_SEALED)) == 0 {
+                let n = vm.heap.objs[oi].elems.len()
+                if n == 0 { return Value.undefined() }
+                let v = vm.get_i(o, n - 1)
+                vm.heap.objs[oi].elems.truncate(n - 1)
+                return v
+            }
+            let len = vm.len_of(o)
+            if vm.has_exc { return Value.undefined() }
+            if len == 0 {
+                vm.set_len(o, 0)
+                return Value.undefined()
+            }
+            let v = vm.get_i(o, len - 1)
+            vm.del_i(o, len - 1)
+            vm.set_len(o, len - 1)
+            v
+        },
+        B_AP_SHIFT => {
+            if dense && (vm.heap.objs[oi].flags & (F_FROZEN | F_SEALED)) == 0 {
+                let n = vm.heap.objs[oi].elems.len()
+                if n == 0 { return Value.undefined() }
+                let v = vm.get_i(o, 0)
+                let _ = try vm.heap.objs[oi].elems.remove(0)
+                return v
+            }
+            let len = vm.len_of(o)
+            if len == 0 {
+                vm.set_len(o, 0)
+                return Value.undefined()
+            }
+            let first = vm.get_i(o, 0)
+            for k in 1..len {
+                if vm.has_i(o, k) {
+                    let v = vm.get_i(o, k)
+                    vm.set_i(o, k - 1, v)
+                } else {
+                    vm.del_i(o, k - 1)
+                }
+                if vm.has_exc { return Value.undefined() }
+            }
+            vm.del_i(o, len - 1)
+            vm.set_len(o, len - 1)
+            first
+        },
+        B_AP_UNSHIFT => {
+            let n = args.count
+            if dense && (vm.heap.objs[oi].flags & (F_FROZEN | F_NOEXT)) == 0 {
+                for i in 0..n {
+                    let v = vm.stack[args.base + i]
+                    let _ = try vm.heap.objs[oi].elems.insert(i, v)
+                }
+                return Value.num(vm.heap.objs[oi].elems.len().to_f64())
+            }
+            let len = vm.len_of(o)
+            if n > 0 {
+                let k = len
+                while k > 0 {
+                    if vm.has_i(o, k - 1) {
+                        let v = vm.get_i(o, k - 1)
+                        vm.set_i(o, k - 1 + n, v)
+                    } else {
+                        vm.del_i(o, k - 1 + n)
+                    }
+                    if vm.has_exc { return Value.undefined() }
+                    k -= 1
+                }
+                for i in 0..n { vm.set_i(o, i, vm.stack[args.base + i]) }
+            }
+            vm.set_len(o, len + n)
+            Value.num((len + n).to_f64())
+        },
+        B_AP_SLICE => {
+            let len = vm.len_of(o)
+            let s = vm.rel_arg(args, 0, len, 0)
+            let e = vm.rel_arg(args, 1, len, len)
+            if vm.has_exc { return Value.undefined() }
+            let items: Vec<Value> = []
+            let k = s
+            while k < e {
+                if dense && k < vm.heap.objs[oi].elems.len() {
+                    items.push(vm.heap.objs[oi].elems[k])
+                } else if vm.has_i(o, k) {
+                    items.push(vm.get_i(o, k))
+                } else {
+                    items.push(Value.hole())
+                }
+                if vm.has_exc { return Value.undefined() }
+                k += 1
+            }
+            vm.array_of(move items)
+        },
+        B_AP_SPLICE | B_AP_TOSPLICED => {
+            let len = vm.len_of(o)
+            let start = vm.rel_arg(args, 0, len, 0)
+            let del: u64 = if args.count == 0 { 0 } else if args.count == 1 { len - start } else {
+                let d = vm.to_integer(a1)
+                if d < 0.0 { 0 } else if d > (len - start).to_f64() { len - start } else { d.to_u64() }
+            }
+            if vm.has_exc { return Value.undefined() }
+            let ins: Vec<Value> = []
+            for i in 2..args.count { ins.push(vm.stack[args.base + i]) }
+            if id == B_AP_TOSPLICED {
+                let items: Vec<Value> = []
+                for k in 0..start { items.push(vm.get_i(o, k)) }
+                for v in ins { items.push(v) }
+                for k in (start + del)..len { items.push(vm.get_i(o, k)) }
+                if vm.has_exc { return Value.undefined() }
+                return vm.array_of(move items)
+            }
+            if dense && (vm.heap.objs[oi].flags & (F_FROZEN | F_SEALED | F_NOEXT)) == 0 {
+                let removed: Vec<Value> = []
+                for k in start..(start + del) { removed.push(vm.heap.objs[oi].elems[k]) }
+                let tail: Vec<Value> = []
+                let n = vm.heap.objs[oi].elems.len()
+                for k in (start + del)..n { tail.push(vm.heap.objs[oi].elems[k]) }
+                vm.heap.objs[oi].elems.truncate(start)
+                for v in ins { vm.heap.objs[oi].elems.push(v) }
+                for v in tail { vm.heap.objs[oi].elems.push(v) }
+                return vm.array_of(move removed)
+            }
+            let removed: Vec<Value> = []
+            for k in 0..del {
+                if vm.has_i(o, start + k) { removed.push(vm.get_i(o, start + k)) } else { removed.push(Value.hole()) }
+            }
+            let n = ins.len()
+            if n < del {
+                for k in start..(len - del) {
+                    if vm.has_i(o, k + del) {
+                        let v = vm.get_i(o, k + del)
+                        vm.set_i(o, k + n, v)
+                    } else {
+                        vm.del_i(o, k + n)
+                    }
+                    if vm.has_exc { return Value.undefined() }
+                }
+                let k = len
+                while k > len - del + n {
+                    vm.del_i(o, k - 1)
+                    k -= 1
+                }
+            } else if n > del {
+                let k = len - del
+                while k > start {
+                    if vm.has_i(o, k + del - 1) {
+                        let v = vm.get_i(o, k + del - 1)
+                        vm.set_i(o, k + n - 1, v)
+                    } else {
+                        vm.del_i(o, k + n - 1)
+                    }
+                    if vm.has_exc { return Value.undefined() }
+                    k -= 1
+                }
+            }
+            for i in 0..n { vm.set_i(o, start + i, ins[i]) }
+            vm.set_len(o, len - del + n)
+            vm.array_of(move removed)
+        },
+        B_AP_CONCAT => {
+            let items: Vec<Value> = []
+            let n = args.count + 1
+            for j in 0..n {
+                let e = if j == 0 { o } else { vm.stack[args.base + j - 1] }
+                if vm.spreadable(e) {
+                    let len = vm.len_of(e)
+                    let ei = e.index().to_u64()
+                    if vm.heap.objs[ei].kind == K_ARRAY {
+                        for k in 0..len { items.push(vm.heap.objs[ei].elems[k]) }
+                    } else {
+                        for k in 0..len {
+                            if vm.has_i(e, k) { items.push(vm.get_i(e, k)) } else { items.push(Value.hole()) }
+                        }
+                    }
+                } else {
+                    items.push(e)
+                }
+                if vm.has_exc { return Value.undefined() }
+            }
+            vm.array_of(move items)
+        },
+        B_AP_JOIN => vm.join_values(o, a0),
+        B_AP_TOSTRING => {
+            let j = vm.get_prop(o, AT_JOIN, o)
+            if vm.has_exc { return Value.undefined() }
+            if j.is_object() && vm.is_callable_obj(j.index()) { return vm.call_value(j, o, []) }
+            vm.object_to_string(o)
+        },
+        B_AP_TOLOCALE => {
+            let len = vm.len_of(o)
+            let out: Vec<u16> = []
+            for i in 0..len {
+                if i > 0 { out.push(',') }
+                let v = vm.get_i(o, i)
+                if v.is_nullish() { continue }
+                let f = vm.get_value_prop(v, vm.heap.intern_str("toLocaleString"))
+                if vm.has_exc { return Value.undefined() }
+                let r = vm.call_value(f, v, [])
+                if vm.has_exc || !vm.push_str_of(mut out, r) { return Value.undefined() }
+            }
+            vm.str_val(move out)
+        },
+        B_AP_REVERSE | B_AP_TOREVERSED => {
+            let len = vm.len_of(o)
+            if id == B_AP_TOREVERSED {
+                let items: Vec<Value> = []
+                let k = len
+                while k > 0 {
+                    items.push(vm.get_i(o, k - 1))
+                    k -= 1
+                }
+                return vm.array_of(move items)
+            }
+            if dense && (vm.heap.objs[oi].flags & F_FROZEN) == 0 {
+                vm.heap.objs[oi].elems.reverse()
+                return o
+            }
+            let lo: u64 = 0
+            while lo < len / 2 {
+                let hi = len - 1 - lo
+                let lh = vm.has_i(o, lo)
+                let hh = vm.has_i(o, hi)
+                let lv = vm.get_i(o, lo)
+                let hv = vm.get_i(o, hi)
+                if hh { vm.set_i(o, lo, hv) } else { vm.del_i(o, lo) }
+                if lh { vm.set_i(o, hi, lv) } else { vm.del_i(o, hi) }
+                if vm.has_exc { return Value.undefined() }
+                lo += 1
+            }
+            o
+        },
+        B_AP_INDEXOF | B_AP_LASTINDEXOF | B_AP_INCLUDES => {
+            let len = vm.len_of(o)
+            if len == 0 { return if id == B_AP_INCLUDES { Value.of_bool(false) } else { Value.num(-1.0) } }
+            if id == B_AP_LASTINDEXOF {
+                let from: i64 = if args.count > 1 {
+                    let x = vm.to_integer(a1)
+                    if x < 0.0 { (len.to_f64() + x).to_i64() } else if x >= len.to_f64() { len.to_i64() - 1 } else { x.to_i64() }
+                } else { len.to_i64() - 1 }
+                let k = from
+                while k >= 0 {
+                    let ku = k.to_u64()
+                    if vm.has_i(o, ku) && vm.strict_eq(vm.get_i(o, ku), a0) { return Value.num(k.to_f64()) }
+                    k -= 1
+                }
+                return Value.num(-1.0)
+            }
+            let start = vm.rel_arg(args, 1, len, 0)
+            for k in start..len {
+                if id == B_AP_INCLUDES {
+                    let v = vm.get_i(o, k)
+                    if vm.same_value_zero(v, a0) { return Value.of_bool(true) }
+                } else if dense {
+                    let v = vm.heap.objs[oi].elems[k]
+                    if !v.is_hole() && vm.strict_eq(v, a0) { return Value.num(k.to_f64()) }
+                } else if vm.has_i(o, k) && vm.strict_eq(vm.get_i(o, k), a0) {
+                    return Value.num(k.to_f64())
+                }
+                if vm.has_exc { return Value.undefined() }
+            }
+            if id == B_AP_INCLUDES { Value.of_bool(false) } else { Value.num(-1.0) }
+        },
+        B_AP_FOREACH | B_AP_MAP | B_AP_FILTER | B_AP_EVERY | B_AP_SOME => {
+            let len = vm.len_of(o)
+            if vm.has_exc || !vm.callable_arg(a0) { return Value.undefined() }
+            let out: Vec<Value> = []
+            if id == B_AP_MAP { out = Vec.filled(len, Value.hole()) }
+            for k in 0..len {
+                if !vm.has_i(o, k) { continue }
+                let v = vm.get_i(o, k)
+                if vm.has_exc { return Value.undefined() }
+                let r = vm.call_value(a0, a1, [v, Value.num(k.to_f64()), o])
+                if vm.has_exc { return Value.undefined() }
+                if id == B_AP_MAP {
+                    out[k] = r
+                } else if id == B_AP_FILTER {
+                    if vm.truthy(r) { out.push(v) }
+                } else if id == B_AP_EVERY {
+                    if !vm.truthy(r) { return Value.of_bool(false) }
+                } else if id == B_AP_SOME {
+                    if vm.truthy(r) { return Value.of_bool(true) }
+                }
+            }
+            if id == B_AP_EVERY { return Value.of_bool(true) }
+            if id == B_AP_SOME { return Value.of_bool(false) }
+            if id == B_AP_FOREACH { return Value.undefined() }
+            vm.array_of(move out)
+        },
+        B_AP_FIND | B_AP_FINDINDEX | B_AP_FINDLAST | B_AP_FINDLASTINDEX => {
+            let len = vm.len_of(o)
+            if vm.has_exc || !vm.callable_arg(a0) { return Value.undefined() }
+            let back = id == B_AP_FINDLAST || id == B_AP_FINDLASTINDEX
+            let want_index = id == B_AP_FINDINDEX || id == B_AP_FINDLASTINDEX
+            for j in 0..len {
+                let k = if back { len - 1 - j } else { j }
+                let v = vm.get_i(o, k)
+                if vm.has_exc { return Value.undefined() }
+                let r = vm.call_value(a0, a1, [v, Value.num(k.to_f64()), o])
+                if vm.has_exc { return Value.undefined() }
+                if vm.truthy(r) { return if want_index { Value.num(k.to_f64()) } else { v } }
+            }
+            if want_index { Value.num(-1.0) } else { Value.undefined() }
+        },
+        B_AP_REDUCE | B_AP_REDUCERIGHT => {
+            let len = vm.len_of(o)
+            if vm.has_exc || !vm.callable_arg(a0) { return Value.undefined() }
+            let back = id == B_AP_REDUCERIGHT
+            let acc = a1
+            let j: u64 = 0
+            if args.count < 2 {
+                let found = false
+                while j < len {
+                    let k = if back { len - 1 - j } else { j }
+                    j += 1
+                    if vm.has_i(o, k) {
+                        acc = vm.get_i(o, k)
+                        found = true
+                        break
+                    }
+                }
+                if !found { return vm.type_error("Reduce of empty array with no initial value") }
+            }
+            while j < len {
+                let k = if back { len - 1 - j } else { j }
+                j += 1
+                if !vm.has_i(o, k) { continue }
+                let v = vm.get_i(o, k)
+                if vm.has_exc { return Value.undefined() }
+                acc = vm.call_value(a0, Value.undefined(), [acc, v, Value.num(k.to_f64()), o])
+                if vm.has_exc { return Value.undefined() }
+            }
+            acc
+        },
+        B_AP_SORT | B_AP_TOSORTED => {
+            if !a0.is_undefined() && !vm.callable_arg(a0) {
+                return Value.undefined()
+            }
+            if id == B_AP_TOSORTED {
+                let len = vm.len_of(o)
+                let items: Vec<Value> = []
+                for k in 0..len { items.push(vm.get_i(o, k)) }
+                if vm.has_exc { return Value.undefined() }
+                let undefs: u64 = 0
+                let vals: Vec<Value> = []
+                for v in items { if v.is_undefined() { undefs += 1 } else { vals.push(v) } }
+                vm.sort_values(mut vals, a0)
+                for i in 0..undefs { vals.push(Value.undefined()) }
+                return vm.array_of(move vals)
+            }
+            vm.sort_array(o, a0)
+            if vm.has_exc { return Value.undefined() }
+            o
+        },
+        B_AP_FILL => {
+            let len = vm.len_of(o)
+            let s = vm.rel_arg(args, 1, len, 0)
+            let e = vm.rel_arg(args, 2, len, len)
+            for k in s..e {
+                vm.set_i(o, k, a0)
+                if vm.has_exc { return Value.undefined() }
+            }
+            o
+        },
+        B_AP_COPYWITHIN => {
+            let len = vm.len_of(o)
+            let to = vm.rel_arg(args, 0, len, 0)
+            let from = vm.rel_arg(args, 1, len, 0)
+            let fin = vm.rel_arg(args, 2, len, len)
+            let count = std.num.min(fin - std.num.min(from, fin), len - to)
+            if from < to && to < from + count {
+                let k = count
+                while k > 0 {
+                    k -= 1
+                    if vm.has_i(o, from + k) {
+                        let v = vm.get_i(o, from + k)
+                        vm.set_i(o, to + k, v)
+                    } else {
+                        vm.del_i(o, to + k)
+                    }
+                }
+            } else {
+                for k in 0..count {
+                    if vm.has_i(o, from + k) {
+                        let v = vm.get_i(o, from + k)
+                        vm.set_i(o, to + k, v)
+                    } else {
+                        vm.del_i(o, to + k)
+                    }
+                }
+            }
+            o
+        },
+        B_AP_AT => {
+            let len = vm.len_of(o)
+            let x = vm.to_integer(a0)
+            let k = if x < 0.0 { len.to_f64() + x } else { x }
+            if k < 0.0 || k >= len.to_f64() { return Value.undefined() }
+            vm.get_i(o, k.to_u64())
+        },
+        B_AP_WITH => {
+            let len = vm.len_of(o)
+            let x = vm.to_integer(a0)
+            let k = if x < 0.0 { len.to_f64() + x } else { x }
+            if k < 0.0 || k >= len.to_f64() { return vm.range_error("Invalid index : ${vm.to_str(a0)}") }
+            let items: Vec<Value> = []
+            for i in 0..len { items.push(if i == k.to_u64() { a1 } else { vm.get_i(o, i) }) }
+            if vm.has_exc { return Value.undefined() }
+            vm.array_of(move items)
+        },
+        B_AP_FLAT | B_AP_FLATMAP => {
+            let out: Vec<Value> = []
+            if id == B_AP_FLATMAP {
+                if !vm.callable_arg(a0) { return Value.undefined() }
+                vm.flatten_into(mut out, o, 1.0, a0, a1)
+            } else {
+                let d = if a0.is_undefined() { 1.0 } else { vm.to_integer(a0) }
+                vm.flatten_into(mut out, o, d, Value.undefined(), Value.undefined())
+            }
+            if vm.has_exc { return Value.undefined() }
+            vm.array_of(move out)
+        },
+        B_AP_KEYS => vm.array_iter_of(o, IK_KEYS),
+        B_AP_VALUES => vm.array_iter_of(o, IK_VALUES),
+        B_AP_ENTRIES => vm.array_iter_of(o, IK_ENTRIES),
+        _ => vm.type_error("unknown builtin $id"),
+    }
+}

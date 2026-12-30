@@ -1,0 +1,32 @@
+namespace js
+
+priv fn ut16(s: str) -> Vec<u16> {
+    u16_of(s)
+}
+
+test "utf8 and utf16" {
+    let s = ut16("aé€😀")
+    assert s.len() == 5
+    assert utf16_to_utf8(s) == "aé€😀"
+    let lone: Vec<u16> = [0xD800, 'x']
+    assert utf16_to_utf8(lone) == "\u{FFFD}x"
+    let cp = u16_code_point_at(s, 3)
+    assert cp.0 == 0x1F600 && cp.1 == 2
+}
+
+test "case mapping" {
+    assert u16_eq(uni_to_upper(ut16("straße ǆ ﬁ")), ut16("STRASSE Ǆ FI"))
+    assert u16_eq(uni_to_lower(ut16("ΟΔΥΣΣΕΥΣ")), ut16("οδυσσευς"))
+    assert u16_eq(uni_to_lower(ut16("İ")), ut16("i\u{307}"))
+    assert u16_eq(uni_to_upper(ut16("žluťoučký")), ut16("ŽLUŤOUČKÝ"))
+}
+
+test "normalize and search" {
+    assert u16_eq(uni_normalize(ut16("e\u{301}"), NormForm.Nfc), ut16("é"))
+    assert uni_normalize(ut16("Ångström"), NormForm.Nfd).len() == 10
+    assert u16_index_of(ut16("abcabc"), ut16("ca"), 0) == 2
+    assert u16_last_index_of(ut16("abcabc"), ut16("bc"), 6) == 4
+    assert u16_index_of(ut16("abc"), ut16(""), 9) == 3
+    assert uni_is_space(0xFEFF) && !uni_is_space(0x200B)
+    assert uni_is_id_start('$') && uni_is_id_part(0x200C) && !uni_is_id_start('1')
+}

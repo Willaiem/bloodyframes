@@ -1,0 +1,490 @@
+namespace js
+
+// Map, Set, WeakMap and WeakSet (the weak ones hold their keys strongly), and their iterators.
+// Entries live in insertion order in MapData.keys/vals; deleted entries become holes so that
+// live iterators keep their place.
+
+pub const B_MAP: u64 = 500
+pub const B_MAP_GET: u64 = 501
+pub const B_MAP_SET: u64 = 502
+pub const B_MAP_HAS: u64 = 503
+pub const B_MAP_DELETE: u64 = 504
+pub const B_MAP_CLEAR: u64 = 505
+pub const B_MAP_FOREACH: u64 = 506
+pub const B_MAP_SIZE: u64 = 507
+pub const B_MAP_KEYS: u64 = 508
+pub const B_MAP_VALUES: u64 = 509
+pub const B_MAP_ENTRIES: u64 = 510
+pub const B_MAP_GROUPBY: u64 = 511
+pub const B_SET: u64 = 520
+pub const B_SET_ADD: u64 = 521
+pub const B_SET_HAS: u64 = 522
+pub const B_SET_DELETE: u64 = 523
+pub const B_SET_CLEAR: u64 = 524
+pub const B_SET_FOREACH: u64 = 525
+pub const B_SET_SIZE: u64 = 526
+pub const B_SET_VALUES: u64 = 527
+pub const B_SET_ENTRIES: u64 = 528
+pub const B_SET_OPS: u64 = 530
+pub const SET_OPS: [str; 7] = ["union", "intersection", "difference", "symmetricDifference", "isSubsetOf", "isSupersetOf", "isDisjointFrom"]
+pub const B_WEAKMAP: u64 = 540
+pub const B_WM_GET: u64 = 541
+pub const B_WM_SET: u64 = 542
+pub const B_WM_HAS: u64 = 543
+pub const B_WM_DELETE: u64 = 544
+pub const B_WEAKSET: u64 = 550
+pub const B_WS_ADD: u64 = 551
+pub const B_WS_HAS: u64 = 552
+pub const B_WS_DELETE: u64 = 553
+pub const B_MAPITER_NEXT: u64 = 560
+pub const B_SETITER_NEXT: u64 = 561
+pub const B_WEAKREF: u64 = 570
+pub const B_WEAKREF_DEREF: u64 = 571
+
+// iteration kinds (K_ITER.c)
+pub const IK_KEYS: u64 = 0
+pub const IK_VALUES: u64 = 1
+pub const IK_ENTRIES: u64 = 2
+
+pub fn Vm.init_collection_builtins<H>(mut vm: Vm<H>) {
+    let m = vm.def_ctor("Map", 0, B_MAP, PR_MAP)
+    vm.def_fn(m, "groupBy", 2, B_MAP_GROUPBY)
+    let mp = Value { bits: vm.protos[PR_MAP].bits }
+    vm.def_fn(mp, "get", 1, B_MAP_GET)
+    vm.def_fn(mp, "set", 2, B_MAP_SET)
+    vm.def_fn(mp, "has", 1, B_MAP_HAS)
+    vm.def_fn(mp, "delete", 1, B_MAP_DELETE)
+    vm.def_fn(mp, "clear", 0, B_MAP_CLEAR)
+    let ent = vm.def_fn(mp, "entries", 0, B_MAP_ENTRIES)
+    vm.def_fn(mp, "forEach", 1, B_MAP_FOREACH)
+    vm.def_fn(mp, "keys", 0, B_MAP_KEYS)
+    vm.def_getter_id(mp, "size", B_MAP_SIZE)
+    vm.def_fn(mp, "values", 0, B_MAP_VALUES)
+    vm.define_own(mp, SYM_ITERATOR, ent, A_W | A_C)
+    vm.set_tag_name(mp, "Map")
+    vm.def_ctor("Set", 0, B_SET, PR_SET)
+    let sp = Value { bits: vm.protos[PR_SET].bits }
+    vm.def_fn(sp, "has", 1, B_SET_HAS)
+    vm.def_fn(sp, "add", 1, B_SET_ADD)
+    vm.def_fn(sp, "delete", 1, B_SET_DELETE)
+    vm.def_fn(sp, "clear", 0, B_SET_CLEAR)
+    vm.def_fn(sp, "entries", 0, B_SET_ENTRIES)
+    vm.def_fn(sp, "forEach", 1, B_SET_FOREACH)
+    vm.def_getter_id(sp, "size", B_SET_SIZE)
+    for i in 0..7 { vm.def_fn(sp, SET_OPS[i], 1, B_SET_OPS + i) }
+    let vals = vm.def_fn(sp, "values", 0, B_SET_VALUES)
+    vm.def_val(sp, "keys", vals, A_W | A_C)
+    vm.define_own(sp, SYM_ITERATOR, vals, A_W | A_C)
+    vm.set_tag_name(sp, "Set")
+    vm.def_ctor("WeakMap", 0, B_WEAKMAP, PR_WEAKMAP)
+    let wp = Value { bits: vm.protos[PR_WEAKMAP].bits }
+    vm.def_fn(wp, "delete", 1, B_WM_DELETE)
+    vm.def_fn(wp, "get", 1, B_WM_GET)
+    vm.def_fn(wp, "set", 2, B_WM_SET)
+    vm.def_fn(wp, "has", 1, B_WM_HAS)
+    vm.set_tag_name(wp, "WeakMap")
+    vm.def_ctor("WeakSet", 0, B_WEAKSET, PR_WEAKSET)
+    let wsp = Value { bits: vm.protos[PR_WEAKSET].bits }
+    vm.def_fn(wsp, "add", 1, B_WS_ADD)
+    vm.def_fn(wsp, "delete", 1, B_WS_DELETE)
+    vm.def_fn(wsp, "has", 1, B_WS_HAS)
+    vm.set_tag_name(wsp, "WeakSet")
+    vm.def_ctor("WeakRef", 1, B_WEAKREF, PR_WEAKREF)
+    let wr = Value { bits: vm.protos[PR_WEAKREF].bits }
+    vm.def_fn(wr, "deref", 0, B_WEAKREF_DEREF)
+    vm.set_tag_name(wr, "WeakRef")
+    let mi = Value { bits: vm.protos[PR_MAP_ITER].bits }
+    vm.def_fn(mi, "next", 0, B_MAPITER_NEXT)
+    vm.set_tag_name(mi, "Map Iterator")
+    let si = Value { bits: vm.protos[PR_SET_ITER].bits }
+    vm.def_fn(si, "next", 0, B_SETITER_NEXT)
+    vm.set_tag_name(si, "Set Iterator")
+}
+
+/// The hash key of a value: SameValueZero classes map to one key.
+pub fn Vm.map_key<H>(mut vm: Vm<H>, v: Value) -> u64 {
+    if v.is_number() {
+        let x = v.as_num()
+        if x == 0.0 { return 0 }
+        if x != x { return 0x7FF8_0000_0000_0000 }
+        return v.bits
+    }
+    if v.is_string() {
+        // equal strings share one atom
+        let a = vm.heap.atom_of_str(v.index())
+        return TAG_SYM ^ 0x0001_0000_0000_0000 ^ a.to_u64()
+    }
+    v.bits
+}
+
+pub fn Vm.map_find<H>(mut vm: Vm<H>, md: u64, k: Value) -> i64 {
+    let hk = vm.map_key(k)
+    if vm.heap.maps[md].index.lookup(hk) is .Some(i) { return i.to_i64() }
+    -1
+}
+
+pub fn Vm.map_put<H>(mut vm: Vm<H>, md: u64, k: Value, v: Value) {
+    let hk = vm.map_key(k)
+    if vm.heap.maps[md].index.lookup(hk) is .Some(i) {
+        vm.heap.maps[md].vals[i] = v
+        return
+    }
+    // -0 is stored as +0
+    let key = if k.is_number() && k.as_num() == 0.0 { Value.num(0.0) } else { k }
+    let i = vm.heap.maps[md].keys.len()
+    vm.heap.maps[md].keys.push(key)
+    vm.heap.maps[md].vals.push(v)
+    vm.heap.maps[md].index.insert(hk, i)
+    vm.heap.maps[md].size += 1
+}
+
+pub fn Vm.map_remove<H>(mut vm: Vm<H>, md: u64, k: Value) -> bool {
+    let hk = vm.map_key(k)
+    let .Some(i) = vm.heap.maps[md].index.remove(hk) else { return false }
+    vm.heap.maps[md].keys[i] = Value.hole()
+    vm.heap.maps[md].vals[i] = Value.undefined()
+    vm.heap.maps[md].size -= 1
+    true
+}
+
+pub fn Vm.map_clear<H>(mut vm: Vm<H>, md: u64) {
+    let n = vm.heap.maps[md].keys.len()
+    for i in 0..n {
+        vm.heap.maps[md].keys[i] = Value.hole()
+        vm.heap.maps[md].vals[i] = Value.undefined()
+    }
+    vm.heap.maps[md].index = Map.new()
+    vm.heap.maps[md].size = 0
+}
+
+/// The map data of `this` when it is of kind k, else a TypeError.
+fn Vm.this_map<H>(mut vm: Vm<H>, this: Value, k: u8, what: str) -> i64 {
+    if this.is_object() {
+        let oi = this.index().to_u64()
+        if vm.heap.objs[oi].kind == k { return vm.heap.objs[oi].a.to_i64() }
+    }
+    let _ = vm.type_error("Method $what called on incompatible receiver ${vm.describe_short(this)}")
+    -1
+}
+
+pub fn Vm.new_collection<H>(mut vm: Vm<H>, kind: u8, p: u64) -> Value {
+    let proto = vm.nt_proto(p)
+    let o = vm.new_object_with_proto(proto)
+    let oi = o.index().to_u64()
+    vm.heap.objs[oi].kind = kind
+    vm.heap.objs[oi].a = vm.heap.new_map_data().to_u64()
+    o
+}
+
+fn Vm.make_iter<H>(mut vm: Vm<H>, target: Value, p: u64, kind: u64) -> Value {
+    let proto = Value { bits: vm.protos[p].bits }
+    let o = vm.new_object_with_proto(proto)
+    let oi = o.index().to_u64()
+    vm.heap.objs[oi].kind = K_ITER
+    vm.heap.objs[oi].elems = [target]
+    vm.heap.objs[oi].b = 0
+    vm.heap.objs[oi].c = kind
+    o
+}
+
+/// Fills a new collection from an iterable through its adder method.
+fn Vm.fill_collection<H>(mut vm: Vm<H>, o: Value, src: Value, is_map: bool) {
+    if src.is_nullish() { return }
+    let adder_atom = if is_map { AT_SET } else { vm.heap.intern_str("add") }
+    let adder = vm.get_prop(o, adder_atom, o)
+    if vm.has_exc { return }
+    if !adder.is_object() || !vm.is_callable_obj(adder.index()) {
+        let _ = vm.type_error("'${vm.describe_short(adder)}' returned for property '${vm.key_text(adder_atom)}' of object '${vm.describe_short(o)}' is not callable")
+        return
+    }
+    let at = vm.sp
+    vm.sp += 3
+    vm.iter_init(at, src, false)
+    if !vm.has_exc {
+        loop {
+            let e = vm.iter_step(at)
+            if vm.has_exc || e.is_hole() { break }
+            if is_map {
+                if !e.is_object() {
+                    let _ = vm.type_error("Iterator value ${vm.to_str(e)} is not an entry object")
+                    vm.iter_close(at)
+                    break
+                }
+                let k = vm.get_elem(e, Value.num(0.0))
+                if vm.has_exc { vm.iter_close(at); break }
+                let v = vm.get_elem(e, Value.num(1.0))
+                if vm.has_exc { vm.iter_close(at); break }
+                let _ = vm.call_value(adder, o, [k, v])
+            } else {
+                let _ = vm.call_value(adder, o, [e])
+            }
+            if vm.has_exc {
+                vm.iter_close(at)
+                break
+            }
+        }
+    }
+    vm.sp = at
+}
+
+fn Vm.weak_key_ok<H>(mut vm: Vm<H>, k: Value, what: str) -> bool {
+    if k.is_object() || k.is_symbol() { return true }
+    let _ = vm.type_error("Invalid value used $what")
+    false
+}
+
+pub fn Vm.bi_collection<H>(mut vm: Vm<H>, id: u64, this: Value, args: Args) -> Value {
+    let a0 = vm.arg(args, 0)
+    let a1 = vm.arg(args, 1)
+    match id {
+        B_MAP | B_SET | B_WEAKMAP | B_WEAKSET => {
+            let names = ["Map", "Set", "WeakMap", "WeakSet"]
+            let ix = if id == B_MAP { 0 } else if id == B_SET { 1 } else if id == B_WEAKMAP { 2 } else { 3 }
+            if vm.nt.is_undefined() { return vm.type_error("Constructor ${names[ix]} requires 'new'") }
+            let kinds = [K_MAP, K_SET, K_MAP, K_SET]
+            let protos = [PR_MAP, PR_SET, PR_WEAKMAP, PR_WEAKSET]
+            let o = vm.new_collection(kinds[ix], protos[ix])
+            if id == B_WEAKMAP || id == B_WEAKSET { vm.heap.objs[o.index().to_u64()].b = 1 }
+            vm.fill_collection(o, a0, id == B_MAP || id == B_WEAKMAP)
+            if vm.has_exc { return Value.undefined() }
+            o
+        },
+        B_MAP_GET | B_WM_GET => {
+            let md = vm.this_map(this, K_MAP, if id == B_MAP_GET { "Map.prototype.get" } else { "WeakMap.prototype.get" })
+            if md < 0 { return Value.undefined() }
+            let i = vm.map_find(md.to_u64(), a0)
+            if i < 0 { Value.undefined() } else { vm.heap.maps[md.to_u64()].vals[i.to_u64()] }
+        },
+        B_MAP_SET | B_WM_SET => {
+            let md = vm.this_map(this, K_MAP, if id == B_MAP_SET { "Map.prototype.set" } else { "WeakMap.prototype.set" })
+            if md < 0 { return Value.undefined() }
+            if id == B_WM_SET && !vm.weak_key_ok(a0, "as weak map key") { return Value.undefined() }
+            vm.map_put(md.to_u64(), a0, a1)
+            this
+        },
+        B_MAP_HAS | B_WM_HAS | B_SET_HAS | B_WS_HAS => {
+            let k = if id == B_MAP_HAS || id == B_WM_HAS { K_MAP } else { K_SET }
+            let md = vm.this_map(this, k, "has")
+            if md < 0 { return Value.undefined() }
+            Value.of_bool(vm.map_find(md.to_u64(), a0) >= 0)
+        },
+        B_MAP_DELETE | B_WM_DELETE | B_SET_DELETE | B_WS_DELETE => {
+            let k = if id == B_MAP_DELETE || id == B_WM_DELETE { K_MAP } else { K_SET }
+            let md = vm.this_map(this, k, "delete")
+            if md < 0 { return Value.undefined() }
+            Value.of_bool(vm.map_remove(md.to_u64(), a0))
+        },
+        B_MAP_CLEAR | B_SET_CLEAR => {
+            let k = if id == B_MAP_CLEAR { K_MAP } else { K_SET }
+            let md = vm.this_map(this, k, "clear")
+            if md < 0 { return Value.undefined() }
+            vm.map_clear(md.to_u64())
+            Value.undefined()
+        },
+        B_SET_ADD | B_WS_ADD => {
+            let md = vm.this_map(this, K_SET, if id == B_SET_ADD { "Set.prototype.add" } else { "WeakSet.prototype.add" })
+            if md < 0 { return Value.undefined() }
+            if id == B_WS_ADD && !vm.weak_key_ok(a0, "in weak set") { return Value.undefined() }
+            vm.map_put(md.to_u64(), a0, a0)
+            this
+        },
+        B_MAP_SIZE | B_SET_SIZE => {
+            let k = if id == B_MAP_SIZE { K_MAP } else { K_SET }
+            let md = vm.this_map(this, k, if id == B_MAP_SIZE { "get Map.prototype.size" } else { "get Set.prototype.size" })
+            if md < 0 { return Value.undefined() }
+            Value.num(vm.heap.maps[md.to_u64()].size.to_f64())
+        },
+        B_MAP_FOREACH | B_SET_FOREACH => {
+            let k = if id == B_MAP_FOREACH { K_MAP } else { K_SET }
+            let md = vm.this_map(this, k, if id == B_MAP_FOREACH { "Map.prototype.forEach" } else { "Set.prototype.forEach" })
+            if md < 0 { return Value.undefined() }
+            if !a0.is_object() || !vm.is_callable_obj(a0.index()) { return vm.type_error("${vm.describe_short(a0)} is not a function") }
+            let m = md.to_u64()
+            let i: u64 = 0
+            while i < vm.heap.maps[m].keys.len() {
+                let key = vm.heap.maps[m].keys[i]
+                i += 1
+                if key.is_hole() { continue }
+                let val = vm.heap.maps[m].vals[i - 1]
+                let _ = vm.call_value(a0, a1, [val, key, this])
+                if vm.has_exc { return Value.undefined() }
+            }
+            Value.undefined()
+        },
+        B_MAP_KEYS | B_MAP_VALUES | B_MAP_ENTRIES => {
+            let md = vm.this_map(this, K_MAP, "Map.prototype.entries")
+            if md < 0 { return Value.undefined() }
+            let kind = if id == B_MAP_KEYS { IK_KEYS } else if id == B_MAP_VALUES { IK_VALUES } else { IK_ENTRIES }
+            vm.make_iter(this, PR_MAP_ITER, kind)
+        },
+        B_SET_VALUES | B_SET_ENTRIES => {
+            let md = vm.this_map(this, K_SET, "Set.prototype.values")
+            if md < 0 { return Value.undefined() }
+            vm.make_iter(this, PR_SET_ITER, if id == B_SET_VALUES { IK_VALUES } else { IK_ENTRIES })
+        },
+        B_MAPITER_NEXT | B_SETITER_NEXT => {
+            if !this.is_object() || vm.heap.objs[this.index().to_u64()].kind != K_ITER {
+                return vm.type_error("next method called on incompatible receiver ${vm.describe_short(this)}")
+            }
+            let oi = this.index().to_u64()
+            if vm.heap.objs[oi].elems.len() == 0 { return vm.iter_result(Value.undefined(), true) }
+            let target = vm.heap.objs[oi].elems[0]
+            let m = vm.heap.objs[target.index().to_u64()].a
+            let i = vm.heap.objs[oi].b
+            while i < vm.heap.maps[m].keys.len() && vm.heap.maps[m].keys[i].is_hole() { i += 1 }
+            if i >= vm.heap.maps[m].keys.len() {
+                vm.heap.objs[oi].elems = []
+                return vm.iter_result(Value.undefined(), true)
+            }
+            vm.heap.objs[oi].b = i + 1
+            let key = vm.heap.maps[m].keys[i]
+            let val = vm.heap.maps[m].vals[i]
+            let kind = vm.heap.objs[oi].c
+            let r = if kind == IK_KEYS { key } else if kind == IK_VALUES { val } else { vm.array_of([key, val]) }
+            vm.iter_result(r, false)
+        },
+        B_MAP_GROUPBY => {
+            if !a1.is_object() || !vm.is_callable_obj(a1.index()) { return vm.type_error("${vm.describe_short(a1)} is not a function") }
+            let o = vm.new_collection(K_MAP, PR_MAP)
+            let md = vm.heap.objs[o.index().to_u64()].a
+            let items = vm.list_from_array_like_iter(a0)
+            if vm.has_exc { return Value.undefined() }
+            let n = items.len()
+            for i in 0..n {
+                let k = vm.call_value(a1, Value.undefined(), [items[i], Value.num(i.to_f64())])
+                if vm.has_exc { return Value.undefined() }
+                let j = vm.map_find(md, k)
+                if j < 0 {
+                    let arr = vm.array_of([items[i]])
+                    vm.map_put(md, k, arr)
+                } else {
+                    let arr = vm.heap.maps[md].vals[j.to_u64()]
+                    vm.heap.objs[arr.index().to_u64()].elems.push(items[i])
+                }
+            }
+            o
+        },
+        B_SET_OPS | 531 | 532 | 533 | 534 | 535 | 536 => vm.set_op(id - B_SET_OPS, this, a0),
+        B_WEAKREF => {
+            if vm.nt.is_undefined() { return vm.type_error("Constructor WeakRef requires 'new'") }
+            if !vm.weak_key_ok(a0, "as WeakRef target") { return Value.undefined() }
+            let proto = vm.nt_proto(PR_WEAKREF)
+            let o = vm.new_object_with_proto(proto)
+            vm.heap.objs[o.index().to_u64()].elems = [a0]
+            o
+        },
+        B_WEAKREF_DEREF => {
+            if !this.is_object() || vm.heap.objs[this.index().to_u64()].elems.len() == 0 { return Value.undefined() }
+            vm.heap.objs[this.index().to_u64()].elems[0]
+        },
+        _ => vm.type_error("unknown builtin $id"),
+    }
+}
+
+/// Values of the live entries of a map data.
+fn Vm.map_values<H>(vm: Vm<H>, md: u64, vals: bool) -> Vec<Value> {
+    let out: Vec<Value> = []
+    let n = vm.heap.maps[md].keys.len()
+    for i in 0..n {
+        let k = vm.heap.maps[md].keys[i]
+        if k.is_hole() { continue }
+        out.push(if vals { vm.heap.maps[md].vals[i] } else { k })
+    }
+    out
+}
+
+/// The set operations of ES2025 (Set.prototype.union and friends) with a set-like argument.
+fn Vm.set_op<H>(mut vm: Vm<H>, k: u64, this: Value, other: Value) -> Value {
+    let md = vm.this_map(this, K_SET, "Set.prototype.${SET_OPS[k]}")
+    if md < 0 { return Value.undefined() }
+    let m = md.to_u64()
+    if !other.is_object() { return vm.type_error("The 'other' argument must be an object") }
+    let szv = vm.get_prop(other, AT_SIZE, other)
+    let sz = vm.to_number(szv)
+    if vm.has_exc { return Value.undefined() }
+    if sz != sz { return vm.type_error("The 'size' property must be a number") }
+    let has = vm.get_prop(other, AT_HAS, other)
+    if vm.has_exc { return Value.undefined() }
+    if !has.is_object() || !vm.is_callable_obj(has.index()) { return vm.type_error("The 'has' property must be a function") }
+    let keysf = vm.get_prop(other, AT_KEYS, other)
+    if vm.has_exc { return Value.undefined() }
+    if !keysf.is_object() || !vm.is_callable_obj(keysf.index()) { return vm.type_error("The 'keys' property must be a function") }
+    let mine = vm.map_values(m, false)
+    let this_size = vm.heap.maps[m].size.to_f64()
+    let res = vm.new_collection(K_SET, PR_SET)
+    let rm = vm.heap.objs[res.index().to_u64()].a
+    if k == 0 {
+        for v in mine { vm.map_put(rm, v, v) }
+        let ks = vm.setlike_keys(keysf, other)
+        for v in ks { vm.map_put(rm, v, v) }
+        return res
+    }
+    if k == 1 || k == 2 {
+        let keep_in = k == 1
+        if this_size <= sz {
+            for v in mine {
+                let h = vm.call_value(has, other, [v])
+                if vm.has_exc { return Value.undefined() }
+                if vm.truthy(h) == keep_in { vm.map_put(rm, v, v) }
+            }
+        } else {
+            let ks = vm.setlike_keys(keysf, other)
+            if k == 1 {
+                for v in ks { if vm.map_find(m, v) >= 0 { vm.map_put(rm, v, v) } }
+            } else {
+                for v in mine { vm.map_put(rm, v, v) }
+                for v in ks { let _ = vm.map_remove(rm, v) }
+            }
+        }
+        return res
+    }
+    if k == 3 {
+        for v in mine { vm.map_put(rm, v, v) }
+        let ks = vm.setlike_keys(keysf, other)
+        for v in ks {
+            if vm.map_find(m, v) >= 0 { let _ = vm.map_remove(rm, v) } else { vm.map_put(rm, v, v) }
+        }
+        return res
+    }
+    if k == 4 {
+        if this_size > sz { return Value.of_bool(false) }
+        for v in mine {
+            let h = vm.call_value(has, other, [v])
+            if vm.has_exc { return Value.undefined() }
+            if !vm.truthy(h) { return Value.of_bool(false) }
+        }
+        return Value.of_bool(true)
+    }
+    if k == 5 {
+        if this_size < sz { return Value.of_bool(false) }
+        let ks = vm.setlike_keys(keysf, other)
+        for v in ks { if vm.map_find(m, v) < 0 { return Value.of_bool(false) } }
+        return Value.of_bool(true)
+    }
+    if this_size <= sz {
+        for v in mine {
+            let h = vm.call_value(has, other, [v])
+            if vm.has_exc { return Value.undefined() }
+            if vm.truthy(h) { return Value.of_bool(false) }
+        }
+    } else {
+        let ks = vm.setlike_keys(keysf, other)
+        for v in ks { if vm.map_find(m, v) >= 0 { return Value.of_bool(false) } }
+    }
+    Value.of_bool(true)
+}
+
+fn Vm.setlike_keys<H>(mut vm: Vm<H>, keysf: Value, other: Value) -> Vec<Value> {
+    let out: Vec<Value> = []
+    let it = vm.call_value(keysf, other, [])
+    if vm.has_exc { return out }
+    let nx = vm.get_prop(it, AT_NEXT, it)
+    loop {
+        let r = vm.call_value(nx, it, [])
+        if vm.has_exc || !r.is_object() { break }
+        let d = vm.get_prop(r, AT_DONE, r)
+        if vm.truthy(d) { break }
+        out.push(vm.get_prop(r, AT_VALUE, r))
+    }
+    out
+}

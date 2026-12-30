@@ -1,0 +1,672 @@
+namespace js
+
+// RegExp objects over js-lib's matcher (regex.blood). A RegExp is K_REGEXP with a = index in
+// vm.regexes and lastIndex as its first own slot. Literal patterns are compiled once and cloned.
+
+pub const B_REGEXP: u64 = 800
+pub const B_RX_EXEC: u64 = 801
+pub const B_RX_TEST: u64 = 802
+pub const B_RX_TOSTRING: u64 = 803
+pub const B_RX_COMPILE: u64 = 804
+pub const B_RX_MATCH: u64 = 805
+pub const B_RX_MATCHALL: u64 = 806
+pub const B_RX_REPLACE: u64 = 807
+pub const B_RX_SEARCH: u64 = 808
+pub const B_RX_SPLIT: u64 = 809
+pub const B_RX_GET: u64 = 810
+pub const RX_GETTERS: [str; 11] = ["source", "flags", "global", "ignoreCase", "multiline", "dotAll", "unicode", "sticky", "hasIndices", "unicodeSets", "lastIndex"]
+pub const B_RXITER_NEXT: u64 = 830
+pub const B_RX_SPECIES: u64 = 831
+
+pub fn Vm.init_regexp_builtins<H>(mut vm: Vm<H>) {
+    let c = vm.def_ctor("RegExp", 2, B_REGEXP, PR_REGEXP)
+    let sp = vm.bfn("get [Symbol.species]", 0, B_RX_SPECIES)
+    vm.define_accessor_atom(c, SYM_SPECIES, sp, Value.undefined(), A_C)
+    let p = Value { bits: vm.protos[PR_REGEXP].bits }
+    let ex = vm.def_fn(p, "exec", 1, B_RX_EXEC)
+    vm.orig_regexp_exec = ex
+    vm.def_fn(p, "test", 1, B_RX_TEST)
+    vm.def_fn(p, "toString", 0, B_RX_TOSTRING)
+    vm.def_fn(p, "compile", 2, B_RX_COMPILE)
+    vm.def_sym_fn(p, SYM_MATCH, "[Symbol.match]", 1, B_RX_MATCH)
+    vm.def_sym_fn(p, SYM_MATCH_ALL, "[Symbol.matchAll]", 1, B_RX_MATCHALL)
+    vm.def_sym_fn(p, SYM_REPLACE, "[Symbol.replace]", 2, B_RX_REPLACE)
+    vm.def_sym_fn(p, SYM_SEARCH, "[Symbol.search]", 1, B_RX_SEARCH)
+    vm.def_sym_fn(p, SYM_SPLIT, "[Symbol.split]", 2, B_RX_SPLIT)
+    for i in 0..10 { vm.def_getter_id(p, RX_GETTERS[i], B_RX_GET + i) }
+    let it = Value { bits: vm.protos[PR_REGEXP_ITER].bits }
+    vm.def_fn(it, "next", 0, B_RXITER_NEXT)
+    vm.set_tag_name(it, "RegExp String Iterator")
+    let rs = vm.heap.root_shape(p)
+    vm.regexp_shape = vm.heap.shape_add(rs, AT_LASTINDEX, A_W)
+}
+
+pub fn units_vec(s: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(s.len())
+    for c in s { out.push(c) }
+    out
+}
+
+fn Vm.regex_syntax_error<H>(mut vm: Vm<H>, src: [u16], flags: [u16], msg: str) -> Value {
+    vm.throw_error(.Syntax, "Invalid regular expression: /${units_utf8(src)}/${units_utf8(flags)}: $msg")
+}
+
+/// A new RegExp object around a compiled pattern.
+fn Vm.regexp_object<H>(mut vm: Vm<H>, move re: Regex, proto: Value) -> Value {
+    let ri: u32 = if (try vm.regex_free.pop()).ok() is .Some(i) {
+        vm.regexes[i.to_u64()] = re
+        i
+    } else {
+        vm.regexes.push(re)
+        (vm.regexes.len() - 1).to_u32()
+    }
+    let s = if proto.bits == vm.protos[PR_REGEXP].bits { vm.regexp_shape } else {
+        let r = vm.heap.root_shape(proto)
+        vm.heap.shape_add(r, AT_LASTINDEX, A_W)
+    }
+    let o = vm.heap.alloc(K_REGEXP, s)
+    let oi = o.to_u64()
+    vm.heap.objs[oi].a = ri.to_u64()
+    vm.heap.objs[oi].slots.clear()
+    vm.heap.objs[oi].slots.push(Value.num(0.0))
+    Value.obj_ref(o)
+}
+
+/// Compiles pattern/flags (with a cache) and makes the object; throws SyntaxError.
+pub fn Vm.regexp_from_units<H>(mut vm: Vm<H>, pat: [u16], flags: [u16], proto: Value) -> Value {
+    let pa = vm.heap.intern(pat)
+    let fa = vm.heap.intern(flags)
+    let key = (pa.to_u64() << 32) | fa.to_u64()
+    if vm.regex_cache.lookup(key) is .Some(t) {
+        let re = vm.regex_templates[t].clone()
+        return vm.regexp_object(move re, proto)
+    }
+    let re = regex_compile(pat, flags) catch { RegexError { msg, .. } => {
+        // invalid flags have their own message
+        for c in flags {
+            let ok = c == 'd' || c == 'g' || c == 'i' || c == 'm' || c == 's' || c == 'u' || c == 'y'
+            if !ok {
+                return vm.throw_error(.Syntax, "Invalid flags supplied to RegExp constructor '${units_utf8(flags)}'")
+            }
+        }
+        return vm.regex_syntax_error(pat, flags, msg)
+    } }
+    vm.regex_templates.push(re.clone())
+    vm.regex_cache.insert(key, vm.regex_templates.len() - 1)
+    vm.regexp_object(move re, proto)
+}
+
+pub fn Vm.new_regexp_atoms<H>(mut vm: Vm<H>, p: u32, f: u32) -> Value {
+    let pu = vm.heap.atom_units(p).to_owned()
+    let fu = vm.heap.atom_units(f).to_owned()
+    let proto = Value { bits: vm.protos[PR_REGEXP].bits }
+    vm.regexp_from_units(pu.view_of(), fu.view_of(), proto)
+}
+
+/// RegExpCreate(pattern, flags) for String methods.
+pub fn Vm.regexp_create<H>(mut vm: Vm<H>, p: Value, f: Value) -> Value {
+    let ps = if p.is_undefined() { Value.str_ref(0) } else { vm.to_string_val(p) }
+    if vm.has_exc { return Value.undefined() }
+    let fs = if f.is_undefined() { Value.str_ref(0) } else { vm.to_string_val(f) }
+    if vm.has_exc { return Value.undefined() }
+    let pu = vm.units_of(ps).to_owned()
+    let fu = vm.units_of(fs).to_owned()
+    let proto = Value { bits: vm.protos[PR_REGEXP].bits }
+    vm.regexp_from_units(pu.view_of(), fu.view_of(), proto)
+}
+
+fn Vm.is_rx<H>(vm: Vm<H>, v: Value) -> bool {
+    v.is_object() && vm.heap.objs[v.index().to_u64()].kind == K_REGEXP
+}
+
+fn Vm.rx_index<H>(vm: Vm<H>, v: Value) -> u64 { vm.heap.objs[v.index().to_u64()].a }
+
+fn Vm.get_last_index<H>(mut vm: Vm<H>, rx: Value) -> u64 {
+    if vm.is_rx(rx) && vm.heap.objs[rx.index().to_u64()].shape == vm.regexp_shape {
+        let v = vm.heap.objs[rx.index().to_u64()].slots[0]
+        if v.is_number() {
+            let x = v.as_num()
+            if x >= 0.0 && x < 9007199254740991.0 { return std.f64.trunc(x).to_u64() }
+            return 0
+        }
+    }
+    let v = vm.get_prop(rx, AT_LASTINDEX, rx)
+    if vm.has_exc { return 0 }
+    vm.to_length(v)
+}
+
+fn Vm.set_last_index<H>(mut vm: Vm<H>, rx: Value, i: u64) {
+    if vm.is_rx(rx) && vm.heap.objs[rx.index().to_u64()].shape == vm.regexp_shape {
+        vm.heap.objs[rx.index().to_u64()].slots[0] = Value.num(i.to_f64())
+        return
+    }
+    vm.put_prop(rx, AT_LASTINDEX, Value.num(i.to_f64()), rx, true)
+}
+
+/// Runs the matcher of rx on string s from `at`; captures land in vm.rx_caps.
+fn Vm.rx_raw<H>(mut vm: Vm<H>, rx: Value, s: Value, at: u64) -> bool {
+    let ri = vm.rx_index(rx)
+    let si = s.index().to_u64()
+    let caps = std.mem.take(mut vm.rx_caps)
+    let input = std.mem.take(mut vm.heap.strs[si].units)
+    let ok = vm.regexes[ri].exec(input.view_of(), at, mut caps)
+    vm.heap.strs[si].units = input
+    vm.rx_caps = caps
+    ok
+}
+
+/// RegExpBuiltinExec; returns the match array or null.
+fn Vm.rx_builtin_exec<H>(mut vm: Vm<H>, rx: Value, s: Value) -> Value {
+    let ri = vm.rx_index(rx)
+    let g = vm.regexes[ri].global
+    let y = vm.regexes[ri].sticky
+    let li = vm.get_last_index(rx)
+    if vm.has_exc { return Value.undefined() }
+    if !g && !y { li = 0 }
+    let n = vm.str_len(s)
+    if li > n {
+        if g || y { vm.set_last_index(rx, 0) }
+        return Value.null()
+    }
+    if !vm.rx_raw(rx, s, li) {
+        if g || y { vm.set_last_index(rx, 0) }
+        if vm.has_exc { return Value.undefined() }
+        return Value.null()
+    }
+    let e = vm.rx_caps[1].to_u64()
+    if g || y {
+        vm.set_last_index(rx, e)
+        if vm.has_exc { return Value.undefined() }
+    }
+    vm.match_array(rx, s)
+}
+
+/// The exec() result array from vm.rx_caps.
+fn Vm.match_array<H>(mut vm: Vm<H>, rx: Value, s: Value) -> Value {
+    let ri = vm.rx_index(rx)
+    let caps = vm.rx_caps.clone()
+    let ng = caps.len() / 2
+    let items: Vec<Value> = Vec.with_capacity(ng)
+    for k in 0..ng {
+        let a = caps[2 * k]
+        let b = caps[2 * k + 1]
+        if a < 0 { items.push(Value.undefined()) } else { items.push(vm.substring(s, a.to_u64(), b.to_u64())) }
+    }
+    let arr = vm.array_of(move items)
+    vm.def_val(arr, "index", Value.num(caps[0].to_f64()), A_DATA)
+    vm.def_val(arr, "input", s, A_DATA)
+    let groups = Value.undefined()
+    let nn = vm.regexes[ri].names.len()
+    if nn > 0 {
+        groups = vm.new_object_with_proto(Value.null())
+        for j in 0..nn {
+            let name = vm.regexes[ri].names[j].name.clone()
+            let gk = vm.regexes[ri].names[j].group
+            let key = vm.heap.intern(name)
+            let gv = Value { bits: vm.heap.objs[arr.index().to_u64()].elems[gk].bits }
+            vm.define_own(groups, key, gv, A_DATA)
+        }
+    }
+    vm.define_own(arr, AT_GROUPS, groups, A_DATA)
+    if vm.regexes[ri].has_indices {
+        let ind: Vec<Value> = []
+        for k in 0..ng {
+            let a = caps[2 * k]
+            let b = caps[2 * k + 1]
+            if a < 0 { ind.push(Value.undefined()) } else { ind.push(vm.array_of([Value.num(a.to_f64()), Value.num(b.to_f64())])) }
+        }
+        let ia = vm.array_of(move ind)
+        vm.def_val(arr, "indices", ia, A_DATA)
+    }
+    arr
+}
+
+/// Is exec on rx the built-in one (so internal shortcuts are unobservable)?
+fn Vm.rx_pristine<H>(mut vm: Vm<H>, rx: Value) -> bool {
+    if !vm.is_rx(rx) { return false }
+    let ex = vm.get_prop(rx, vm.heap.intern_str("exec"), rx)
+    if vm.has_exc { return false }
+    ex.bits == vm.orig_regexp_exec.bits
+}
+
+/// RegExpExec(R, S).
+fn Vm.rx_exec<H>(mut vm: Vm<H>, rx: Value, s: Value) -> Value {
+    let ex = vm.get_prop(rx, vm.heap.intern_str("exec"), rx)
+    if vm.has_exc { return Value.undefined() }
+    if ex.bits != vm.orig_regexp_exec.bits && ex.is_object() && vm.is_callable_obj(ex.index()) {
+        let r = vm.call_value(ex, rx, [s])
+        if vm.has_exc { return Value.undefined() }
+        if !r.is_object() && !r.is_null() { return vm.type_error("object or null expected") }
+        return r
+    }
+    if !vm.is_rx(rx) { return vm.type_error("RegExp.prototype.exec called on incompatible receiver") }
+    vm.rx_builtin_exec(rx, s)
+}
+
+fn Vm.advance_index<H>(vm: Vm<H>, s: Value, i: u64, unicode: bool) -> u64 {
+    if !unicode { return i + 1 }
+    let u = vm.heap.strs[s.index().to_u64()].units.view_of()
+    if i + 1 < u.len() && u[i] >= 0xD800 && u[i] < 0xDC00 && u[i + 1] >= 0xDC00 && u[i + 1] < 0xE000 { return i + 2 }
+    i + 1
+}
+
+fn Vm.rx_flag<H>(mut vm: Vm<H>, rx: Value, name: str) -> bool {
+    if vm.is_rx(rx) {
+        let ri = vm.rx_index(rx)
+        if name == "global" { return vm.regexes[ri].global }
+        if name == "unicode" { return vm.regexes[ri].unicode }
+    }
+    let v = vm.get_prop(rx, vm.heap.intern_str(name), rx)
+    vm.truthy(v)
+}
+
+fn Vm.this_rx<H>(mut vm: Vm<H>, this: Value, what: str) -> bool {
+    if this.is_object() { return true }
+    let _ = vm.type_error("RegExp.prototype.$what called on incompatible receiver ${vm.describe_short(this)}")
+    false
+}
+
+fn Vm.rx_replace<H>(mut vm: Vm<H>, rx: Value, s: Value, repl: Value) -> Value {
+    let functional = repl.is_object() && vm.is_callable_obj(repl.index())
+    let rs = if functional { Value.str_ref(0) } else { vm.to_string_val(repl) }
+    if vm.has_exc { return Value.undefined() }
+    let global = vm.rx_flag(rx, "global")
+    let unicode = false
+    if global {
+        unicode = vm.rx_flag(rx, "unicode")
+        vm.set_last_index(rx, 0)
+        if vm.has_exc { return Value.undefined() }
+    }
+    let su = vm.units_of(s).to_owned()
+    let ru = vm.units_of(rs).to_owned()
+    let out: Vec<u16> = []
+    let next: u64 = 0
+    let fast = vm.rx_pristine(rx)
+    if fast {
+        // results straight from the matcher: no arrays unless the replacer needs them
+        let ri = vm.rx_index(rx)
+        let sticky = vm.regexes[ri].sticky
+        let li: u64 = if global { 0 } else if sticky { vm.get_last_index(rx) } else { 0 }
+        let has_names = vm.regexes[ri].names.len() > 0
+        loop {
+            if li > su.len() {
+                if global || sticky { vm.set_last_index(rx, 0) }
+                break
+            }
+            if !vm.rx_raw(rx, s, li) {
+                if global || sticky { vm.set_last_index(rx, 0) }
+                break
+            }
+            let caps = vm.rx_caps.clone()
+            let ms = caps[0].to_u64()
+            let me = caps[1].to_u64()
+            if !global && sticky { vm.set_last_index(rx, me) }
+            let groups = Value.undefined()
+            if has_names {
+                let arr = vm.match_array(rx, s)
+                groups = vm.get_prop(arr, AT_GROUPS, arr)
+            }
+            for k in next..ms { out.push(su[k]) }
+            if functional {
+                let cargs: Vec<Value> = []
+                let ng = caps.len() / 2
+                for k in 0..ng {
+                    let a = caps[2 * k]
+                    cargs.push(if a < 0 { Value.undefined() } else { vm.substring(s, a.to_u64(), caps[2 * k + 1].to_u64()) })
+                }
+                cargs.push(Value.num(ms.to_f64()))
+                cargs.push(s)
+                if has_names { cargs.push(groups) }
+                let r = vm.call_value(repl, Value.undefined(), cargs.view_of())
+                if vm.has_exc { return Value.undefined() }
+                if !vm.push_str_of(mut out, r) { return Value.undefined() }
+            } else {
+                let cv: Vec<Value> = []
+                let ng = caps.len() / 2
+                for k in 1..ng {
+                    let a = caps[2 * k]
+                    cv.push(if a < 0 { Value.undefined() } else { vm.substring(s, a.to_u64(), caps[2 * k + 1].to_u64()) })
+                }
+                let matched: Vec<u16> = []
+                for k in ms..me { matched.push(su[k]) }
+                vm.substitution(mut out, matched.view_of(), su.view_of(), ms, cv.view_of(), groups, ru.view_of())
+                if vm.has_exc { return Value.undefined() }
+            }
+            next = me
+            if !global { break }
+            li = if me == ms { vm.advance_index(s, me, vm.regexes[ri].unicode) } else { me }
+        }
+        for k in next..su.len() { out.push(su[k]) }
+        return vm.str_val(move out)
+    }
+    // generic path through exec
+    let results: Vec<Value> = []
+    loop {
+        let r = vm.rx_exec(rx, s)
+        if vm.has_exc { return Value.undefined() }
+        if r.is_null() { break }
+        results.push(r)
+        if !global { break }
+        let m0 = vm.get_i(r, 0)
+        let ms = vm.to_string_val(m0)
+        if vm.has_exc { return Value.undefined() }
+        if vm.str_len(ms) == 0 {
+            let li = vm.get_last_index(rx)
+            vm.set_last_index(rx, vm.advance_index(s, li, unicode))
+        }
+    }
+    for r in results {
+        let nc = vm.len_of(r)
+        let m0 = vm.get_i(r, 0)
+        let matched = vm.to_string_val(m0)
+        if vm.has_exc { return Value.undefined() }
+        let mlen = vm.str_len(matched)
+        let iv = vm.get_prop(r, AT_INDEX, r)
+        let pos0 = vm.to_integer(iv)
+        let pos = if pos0 < 0.0 { 0 } else if pos0 > su.len().to_f64() { su.len() } else { pos0.to_u64() }
+        let caps: Vec<Value> = []
+        for k in 1..nc {
+            let c = vm.get_i(r, k)
+            caps.push(if c.is_undefined() { c } else { vm.to_string_val(c) })
+        }
+        let groups = vm.get_prop(r, AT_GROUPS, r)
+        if vm.has_exc { return Value.undefined() }
+        let rep: Vec<u16> = []
+        if functional {
+            let cargs: Vec<Value> = [matched]
+            for c in caps { cargs.push(c) }
+            cargs.push(Value.num(pos.to_f64()))
+            cargs.push(s)
+            if !groups.is_undefined() { cargs.push(groups) }
+            let rv = vm.call_value(repl, Value.undefined(), cargs.view_of())
+            if vm.has_exc || !vm.push_str_of(mut rep, rv) { return Value.undefined() }
+        } else {
+            let g = if groups.is_undefined() { groups } else { vm.to_object(groups) }
+            let mu = vm.units_of(matched).to_owned()
+            vm.substitution(mut rep, mu.view_of(), su.view_of(), pos, caps.view_of(), g, ru.view_of())
+            if vm.has_exc { return Value.undefined() }
+        }
+        if pos >= next {
+            for k in next..pos { out.push(su[k]) }
+            for c in rep { out.push(c) }
+            next = pos + mlen
+        }
+    }
+    if next < su.len() { for k in next..su.len() { out.push(su[k]) } }
+    vm.str_val(move out)
+}
+
+fn Vm.rx_split<H>(mut vm: Vm<H>, rx: Value, s: Value, limit: Value) -> Value {
+    let lim: u64 = if limit.is_undefined() { 4294967295 } else { vm.to_uint32(limit).to_u64() }
+    if vm.has_exc { return Value.undefined() }
+    let items: Vec<Value> = []
+    if lim == 0 { return vm.array_of(move items) }
+    // a fresh splitter, like the spec's species copy, so lastIndex of rx is untouched
+    let src = vm.regexes[vm.rx_index(rx)].source.clone()
+    let fl = vm.regexes[vm.rx_index(rx)].flags.clone()
+    let nf: Vec<u16> = []
+    for c in fl { if c != 'g' && c != 'y' { nf.push(c) } }
+    let proto = Value { bits: vm.protos[PR_REGEXP].bits }
+    let sp = vm.regexp_from_units(src.view_of(), nf.view_of(), proto)
+    if vm.has_exc { return Value.undefined() }
+    let unicode = vm.regexes[vm.rx_index(sp)].unicode
+    let size = vm.str_len(s)
+    if size == 0 {
+        if vm.rx_raw(sp, s, 0) { return vm.array_of(move items) }
+        items.push(s)
+        return vm.array_of(move items)
+    }
+    let p: u64 = 0
+    let q: u64 = 0
+    while q < size {
+        if !vm.rx_raw(sp, s, q) { break }
+        let caps = vm.rx_caps.clone()
+        let qs = caps[0].to_u64()
+        if qs >= size { break }
+        let e = if caps[1].to_u64() > size { size } else { caps[1].to_u64() }
+        if e == p {
+            q = vm.advance_index(s, qs, unicode)
+            continue
+        }
+        items.push(vm.substring(s, p, qs))
+        if items.len() >= lim { return vm.array_of(move items) }
+        p = e
+        let ng = caps.len() / 2
+        for k in 1..ng {
+            let a = caps[2 * k]
+            items.push(if a < 0 { Value.undefined() } else { vm.substring(s, a.to_u64(), caps[2 * k + 1].to_u64()) })
+            if items.len() >= lim { return vm.array_of(move items) }
+        }
+        q = p
+    }
+    items.push(vm.substring(s, p, size))
+    vm.array_of(move items)
+}
+
+pub fn Vm.bi_regexp<H>(mut vm: Vm<H>, id: u64, this: Value, args: Args) -> Value {
+    let a0 = vm.arg(args, 0)
+    let a1 = vm.arg(args, 1)
+    match id {
+        B_REGEXP => {
+            let pat_is_rx = vm.is_regexp(a0)
+            if vm.has_exc { return Value.undefined() }
+            if vm.nt.is_undefined() && pat_is_rx && a1.is_undefined() {
+                let c = vm.get_prop(a0, AT_CONSTRUCTOR, a0)
+                if c.bits == vm.callee.bits { return a0 }
+            }
+            let pu: Vec<u16> = []
+            let fu: Vec<u16> = []
+            if vm.is_rx(a0) {
+                let ri = vm.rx_index(a0)
+                pu = vm.regexes[ri].source.clone()
+                fu = vm.regexes[ri].flags.clone()
+            } else if pat_is_rx {
+                let sv = vm.get_prop(a0, vm.heap.intern_str("source"), a0)
+                let ss = vm.to_string_val(sv)
+                if vm.has_exc { return Value.undefined() }
+                pu = vm.units_of(ss).to_owned()
+                let fv = vm.get_prop(a0, vm.heap.intern_str("flags"), a0)
+                let fs = vm.to_string_val(fv)
+                if vm.has_exc { return Value.undefined() }
+                fu = vm.units_of(fs).to_owned()
+            } else if !a0.is_undefined() {
+                let ss = vm.to_string_val(a0)
+                if vm.has_exc { return Value.undefined() }
+                pu = vm.units_of(ss).to_owned()
+            }
+            if !a1.is_undefined() {
+                let fs = vm.to_string_val(a1)
+                if vm.has_exc { return Value.undefined() }
+                fu = vm.units_of(fs).to_owned()
+            }
+            let proto = if vm.nt.is_undefined() { Value { bits: vm.protos[PR_REGEXP].bits } } else { vm.nt_proto(PR_REGEXP) }
+            vm.regexp_from_units(pu.view_of(), fu.view_of(), proto)
+        },
+        B_RX_SPECIES => this,
+        B_RX_EXEC => {
+            if !vm.is_rx(this) { return vm.type_error("Method RegExp.prototype.exec called on incompatible receiver ${vm.describe_short(this)}") }
+            let s = vm.to_string_val(a0)
+            if vm.has_exc { return Value.undefined() }
+            vm.rx_builtin_exec(this, s)
+        },
+        B_RX_TEST => {
+            if !vm.this_rx(this, "test") { return Value.undefined() }
+            let s = vm.to_string_val(a0)
+            if vm.has_exc { return Value.undefined() }
+            if vm.rx_pristine(this) {
+                let ri = vm.rx_index(this)
+                let g = vm.regexes[ri].global || vm.regexes[ri].sticky
+                let li = if g { vm.get_last_index(this) } else { 0 }
+                if li > vm.str_len(s) {
+                    if g { vm.set_last_index(this, 0) }
+                    return Value.of_bool(false)
+                }
+                let ok = vm.rx_raw(this, s, li)
+                if g { vm.set_last_index(this, if ok { vm.rx_caps[1].to_u64() } else { 0 }) }
+                return Value.of_bool(ok)
+            }
+            let r = vm.rx_exec(this, s)
+            if vm.has_exc { return Value.undefined() }
+            Value.of_bool(!r.is_null())
+        },
+        B_RX_TOSTRING => {
+            if !vm.this_rx(this, "toString") { return Value.undefined() }
+            let sv = vm.get_prop(this, vm.heap.intern_str("source"), this)
+            let ss = vm.to_string_val(sv)
+            if vm.has_exc { return Value.undefined() }
+            let fv = vm.get_prop(this, vm.heap.intern_str("flags"), this)
+            let fs = vm.to_string_val(fv)
+            if vm.has_exc { return Value.undefined() }
+            let out: Vec<u16> = ['/']
+            for c in vm.units_of(ss).view_of() { out.push(c) }
+            out.push('/')
+            for c in vm.units_of(fs).view_of() { out.push(c) }
+            vm.str_val(move out)
+        },
+        B_RX_COMPILE => vm.type_error("RegExp.prototype.compile is not supported"),
+        B_RX_MATCH => {
+            if !vm.this_rx(this, "[Symbol.match]") { return Value.undefined() }
+            let s = vm.to_string_val(a0)
+            if vm.has_exc { return Value.undefined() }
+            if !vm.rx_flag(this, "global") { return vm.rx_exec(this, s) }
+            let unicode = vm.rx_flag(this, "unicode")
+            vm.set_last_index(this, 0)
+            let items: Vec<Value> = []
+            loop {
+                let r = vm.rx_exec(this, s)
+                if vm.has_exc { return Value.undefined() }
+                if r.is_null() { break }
+                let m0 = vm.get_i(r, 0)
+                let ms = vm.to_string_val(m0)
+                if vm.has_exc { return Value.undefined() }
+                items.push(ms)
+                if vm.str_len(ms) == 0 {
+                    let li = vm.get_last_index(this)
+                    vm.set_last_index(this, vm.advance_index(s, li, unicode))
+                }
+            }
+            if items.len() == 0 { return Value.null() }
+            vm.array_of(move items)
+        },
+        B_RX_MATCHALL => {
+            if !vm.this_rx(this, "[Symbol.matchAll]") { return Value.undefined() }
+            let s = vm.to_string_val(a0)
+            if vm.has_exc { return Value.undefined() }
+            let fv = vm.get_prop(this, vm.heap.intern_str("flags"), this)
+            let fs = vm.to_string_val(fv)
+            if vm.has_exc { return Value.undefined() }
+            let src = if vm.is_rx(this) { vm.regexes[vm.rx_index(this)].source.clone() } else {
+                let sv = vm.get_prop(this, vm.heap.intern_str("source"), this)
+                let ss = vm.to_string_val(sv)
+                let u: Vec<u16> = vm.units_of(ss).to_owned()
+                u
+            }
+            let fu = vm.units_of(fs).to_owned()
+            let proto = Value { bits: vm.protos[PR_REGEXP].bits }
+            let m = vm.regexp_from_units(src.view_of(), fu.view_of(), proto)
+            if vm.has_exc { return Value.undefined() }
+            let li = vm.get_last_index(this)
+            vm.set_last_index(m, li)
+            let ip = Value { bits: vm.protos[PR_REGEXP_ITER].bits }
+            let it = vm.new_object_with_proto(ip)
+            let ii = it.index().to_u64()
+            vm.heap.objs[ii].kind = K_ITER
+            vm.heap.objs[ii].elems = [m, s]
+            let g = fu.contains('g')
+            let u = fu.contains('u')
+            vm.heap.objs[ii].c = (if g { 1 } else { 0 }) | (if u { 2 } else { 0 })
+            it
+        },
+        B_RXITER_NEXT => {
+            if !this.is_object() || vm.heap.objs[this.index().to_u64()].kind != K_ITER {
+                return vm.type_error("next method called on incompatible receiver ${vm.describe_short(this)}")
+            }
+            let ii = this.index().to_u64()
+            if vm.heap.objs[ii].elems.len() < 2 { return vm.iter_result(Value.undefined(), true) }
+            let rx = vm.heap.objs[ii].elems[0]
+            let s = vm.heap.objs[ii].elems[1]
+            let fl = vm.heap.objs[ii].c
+            let r = vm.rx_exec(rx, s)
+            if vm.has_exc { return Value.undefined() }
+            if r.is_null() {
+                vm.heap.objs[ii].elems = []
+                return vm.iter_result(Value.undefined(), true)
+            }
+            if (fl & 1) == 0 {
+                vm.heap.objs[ii].elems = []
+                return vm.iter_result(r, false)
+            }
+            let m0 = vm.get_i(r, 0)
+            let ms = vm.to_string_val(m0)
+            if vm.has_exc { return Value.undefined() }
+            if vm.str_len(ms) == 0 {
+                let li = vm.get_last_index(rx)
+                vm.set_last_index(rx, vm.advance_index(s, li, (fl & 2) != 0))
+            }
+            vm.iter_result(r, false)
+        },
+        B_RX_REPLACE => {
+            if !vm.this_rx(this, "[Symbol.replace]") { return Value.undefined() }
+            let s = vm.to_string_val(a0)
+            if vm.has_exc { return Value.undefined() }
+            vm.rx_replace(this, s, a1)
+        },
+        B_RX_SEARCH => {
+            if !vm.this_rx(this, "[Symbol.search]") { return Value.undefined() }
+            let s = vm.to_string_val(a0)
+            if vm.has_exc { return Value.undefined() }
+            let prev = vm.get_prop(this, AT_LASTINDEX, this)
+            if !vm.same_value(prev, Value.num(0.0)) { vm.set_last_index(this, 0) }
+            let r = vm.rx_exec(this, s)
+            if vm.has_exc { return Value.undefined() }
+            let cur = vm.get_prop(this, AT_LASTINDEX, this)
+            if !vm.same_value(cur, prev) { vm.put_prop(this, AT_LASTINDEX, prev, this, true) }
+            if r.is_null() { return Value.num(-1.0) }
+            vm.get_prop(r, AT_INDEX, r)
+        },
+        B_RX_SPLIT => {
+            if !vm.this_rx(this, "[Symbol.split]") { return Value.undefined() }
+            let s = vm.to_string_val(a0)
+            if vm.has_exc { return Value.undefined() }
+            if !vm.is_rx(this) { return vm.type_error("RegExp.prototype[Symbol.split] on a non-RegExp is not supported") }
+            vm.rx_split(this, s, a1)
+        },
+        _ => {
+            let k = id - B_RX_GET
+            let name = RX_GETTERS[k]
+            if !this.is_object() { return vm.type_error("RegExp.prototype.$name getter called on non-object ${vm.describe_short(this)}") }
+            if name == "flags" {
+                let out: Vec<u16> = []
+                let order = ["hasIndices", "global", "ignoreCase", "multiline", "dotAll", "unicode", "unicodeSets", "sticky"]
+                let chars = "dgimsuvy"
+                for i in 0..8 {
+                    let v = vm.get_prop(this, vm.heap.intern_str(order[i]), this)
+                    if vm.has_exc { return Value.undefined() }
+                    if vm.truthy(v) { out.push(chars.byte(i).to_u16()) }
+                }
+                return vm.str_val(move out)
+            }
+            if !vm.is_rx(this) {
+                if this.bits == vm.protos[PR_REGEXP].bits {
+                    return if name == "source" { vm.new_string("(?:)") } else { Value.undefined() }
+                }
+                return vm.type_error("RegExp.prototype.$name getter called on non-RegExp object")
+            }
+            let ri = vm.rx_index(this)
+            match name {
+                "source" => {
+                    let u = regex_source_text(vm.regexes[ri].source.view_of())
+                    vm.str_val(move u)
+                },
+                "global" => Value.of_bool(vm.regexes[ri].global),
+                "ignoreCase" => Value.of_bool(vm.regexes[ri].ignore_case),
+                "multiline" => Value.of_bool(vm.regexes[ri].multiline),
+                "dotAll" => Value.of_bool(vm.regexes[ri].dot_all),
+                "unicode" => Value.of_bool(vm.regexes[ri].unicode),
+                "sticky" => Value.of_bool(vm.regexes[ri].sticky),
+                "hasIndices" => Value.of_bool(vm.regexes[ri].has_indices),
+                _ => Value.of_bool(false),
+            }
+        },
+    }
+}

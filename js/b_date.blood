@@ -1,0 +1,527 @@
+namespace js
+
+// Date. Local time is UTC (offset 0). Date.now() and new Date() read vm.clock_ms, which the
+// host sets (natives cannot read the system clock).
+
+pub const B_DATE: u64 = 1000
+pub const B_DATE_NOW: u64 = 1001
+pub const B_DATE_PARSE: u64 = 1002
+pub const B_DATE_UTC: u64 = 1003
+pub const B_DP: u64 = 1010
+pub const DP_NAMES: [str; 44] = ["getTime", "valueOf", "getFullYear", "getMonth", "getDate", "getDay", "getHours", "getMinutes", "getSeconds", "getMilliseconds", "getUTCFullYear", "getUTCMonth", "getUTCDate", "getUTCDay", "getUTCHours", "getUTCMinutes", "getUTCSeconds", "getUTCMilliseconds", "getTimezoneOffset", "setTime", "setMilliseconds", "setUTCMilliseconds", "setSeconds", "setUTCSeconds", "setMinutes", "setUTCMinutes", "setHours", "setUTCHours", "setDate", "setUTCDate", "setMonth", "setUTCMonth", "setFullYear", "setUTCFullYear", "toISOString", "toJSON", "toString", "toDateString", "toTimeString", "toUTCString", "toLocaleString", "toLocaleDateString", "toLocaleTimeString", "getYear"]
+pub const DP_LENGTHS: [u64; 44] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 3, 3, 4, 4, 1, 1, 2, 2, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+pub const B_DP_TOPRIM: u64 = 1060
+
+pub const MS_PER_DAY: f64 = 86400000.0
+pub const DAY_NAMES: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+pub const MONTH_NAMES: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+pub fn Vm.init_date_builtins<H>(mut vm: Vm<H>) {
+    let c = vm.def_ctor("Date", 7, B_DATE, PR_DATE)
+    vm.def_fn(c, "now", 0, B_DATE_NOW)
+    vm.def_fn(c, "parse", 1, B_DATE_PARSE)
+    vm.def_fn(c, "UTC", 7, B_DATE_UTC)
+    let p = Value { bits: vm.protos[PR_DATE].bits }
+    for i in 0..44 {
+        let f = vm.def_fn(p, DP_NAMES[i], DP_LENGTHS[i], B_DP + i)
+        if DP_NAMES[i] == "toUTCString" { vm.def_val(p, "toGMTString", f, A_W | A_C) }
+    }
+    let tp = vm.bfn("[Symbol.toPrimitive]", 1, B_DP_TOPRIM)
+    vm.define_own(p, SYM_TO_PRIMITIVE, tp, A_C)
+}
+
+fn floor_div(a: f64, b: f64) -> f64 { std.f64.floor(a / b) }
+
+pub fn days_from_civil(y: f64, m: f64, d: f64) -> f64 {
+    // m 1..12
+    let yy = if m <= 2.0 { y - 1.0 } else { y }
+    let era = floor_div(yy, 400.0)
+    let yoe = yy - era * 400.0
+    let mp = if m > 2.0 { m - 3.0 } else { m + 9.0 }
+    let doy = std.f64.floor((153.0 * mp + 2.0) / 5.0) + d - 1.0
+    let doe = yoe * 365.0 + std.f64.floor(yoe / 4.0) - std.f64.floor(yoe / 100.0) + doy
+    era * 146097.0 + doe - 719468.0
+}
+
+/// (year, month 0..11, day 1..31) of a day number.
+pub fn civil_from_days(z0: f64) -> (f64, f64, f64) {
+    let z = z0 + 719468.0
+    let era = floor_div(z, 146097.0)
+    let doe = z - era * 146097.0
+    let yoe = std.f64.floor((doe - std.f64.floor(doe / 1460.0) + std.f64.floor(doe / 36524.0) - std.f64.floor(doe / 146096.0)) / 365.0)
+    let y = yoe + era * 400.0
+    let doy = doe - (365.0 * yoe + std.f64.floor(yoe / 4.0) - std.f64.floor(yoe / 100.0))
+    let mp = std.f64.floor((5.0 * doy + 2.0) / 153.0)
+    let d = doy - std.f64.floor((153.0 * mp + 2.0) / 5.0) + 1.0
+    let m = if mp < 10.0 { mp + 3.0 } else { mp - 9.0 }
+    (if m <= 2.0 { y + 1.0 } else { y }, m - 1.0, d)
+}
+
+fn finite(x: f64) -> bool { x == x && !std.f64.is_infinite(x) }
+
+/// MakeDay(year, month, date).
+pub fn make_day(y: f64, m: f64, d: f64) -> f64 {
+    if !finite(y) || !finite(m) || !finite(d) { return std.f64.NAN }
+    let yi = std.f64.trunc(y)
+    let mi = std.f64.trunc(m)
+    let di = std.f64.trunc(d)
+    let ym = yi + floor_div(mi, 12.0)
+    let mn = mi - floor_div(mi, 12.0) * 12.0
+    if std.f64.abs(ym) > 400000.0 { return std.f64.NAN }
+    days_from_civil(ym, mn + 1.0, 1.0) + di - 1.0
+}
+
+pub fn make_time(h: f64, m: f64, s: f64, ms: f64) -> f64 {
+    if !finite(h) || !finite(m) || !finite(s) || !finite(ms) { return std.f64.NAN }
+    std.f64.trunc(h) * 3600000.0 + std.f64.trunc(m) * 60000.0 + std.f64.trunc(s) * 1000.0 + std.f64.trunc(ms)
+}
+
+pub fn make_date(day: f64, time: f64) -> f64 {
+    if !finite(day) || !finite(time) { return std.f64.NAN }
+    let tv = day * MS_PER_DAY + time
+    if !finite(tv) { return std.f64.NAN }
+    tv
+}
+
+pub fn time_clip(t: f64) -> f64 {
+    if !finite(t) || std.f64.abs(t) > 8.64e15 { return std.f64.NAN }
+    std.f64.trunc(t) + 0.0
+}
+
+/// Fields of a time value: year, month, date, hours, minutes, seconds, ms, weekday.
+pub struct DateFields {
+    pub y: f64
+    pub mo: f64
+    pub d: f64
+    pub h: f64
+    pub mi: f64
+    pub s: f64
+    pub ms: f64
+    pub wd: f64
+}
+
+pub fn date_fields(t: f64) -> DateFields {
+    let day = std.f64.floor(t / MS_PER_DAY)
+    let tod = t - day * MS_PER_DAY
+    let c = civil_from_days(day)
+    let wd0 = (day + 4.0) - floor_div(day + 4.0, 7.0) * 7.0
+    DateFields {
+        y: c.0,
+        mo: c.1,
+        d: c.2,
+        h: std.f64.floor(tod / 3600000.0),
+        mi: std.f64.floor(tod / 60000.0) - std.f64.floor(tod / 3600000.0) * 60.0,
+        s: std.f64.floor(tod / 1000.0) - std.f64.floor(tod / 60000.0) * 60.0,
+        ms: tod - std.f64.floor(tod / 1000.0) * 1000.0,
+        wd: wd0,
+    }
+}
+
+fn pad_num(mut out: str, x: f64, width: u64) {
+    let v = std.f64.abs(x).to_u64()
+    let s = ""
+    std.text.push_u64(mut s, v)
+    let k = s.len()
+    while k < width {
+        out.push("0")
+        k += 1
+    }
+    out.push(s)
+}
+
+fn year_text(mut out: str, y: f64) {
+    if y < 0.0 {
+        out.push("-")
+        pad_num(mut out, y, 6)
+    } else if y > 9999.0 {
+        out.push("+")
+        pad_num(mut out, y, 6)
+    } else {
+        pad_num(mut out, y, 4)
+    }
+}
+
+pub fn iso_string(t: f64) -> str {
+    let f = date_fields(t)
+    let out = ""
+    year_text(mut out, f.y)
+    out.push("-")
+    pad_num(mut out, f.mo + 1.0, 2)
+    out.push("-")
+    pad_num(mut out, f.d, 2)
+    out.push("T")
+    pad_num(mut out, f.h, 2)
+    out.push(":")
+    pad_num(mut out, f.mi, 2)
+    out.push(":")
+    pad_num(mut out, f.s, 2)
+    out.push(".")
+    pad_num(mut out, f.ms, 3)
+    out.push("Z")
+    out
+}
+
+fn date_part(f: DateFields, utc_style: bool) -> str {
+    let out = ""
+    out.push(DAY_NAMES[f.wd.to_u64()])
+    if utc_style {
+        out.push(", ")
+        pad_num(mut out, f.d, 2)
+        out.push(" ")
+        out.push(MONTH_NAMES[f.mo.to_u64()])
+        out.push(" ")
+    } else {
+        out.push(" ")
+        out.push(MONTH_NAMES[f.mo.to_u64()])
+        out.push(" ")
+        pad_num(mut out, f.d, 2)
+        out.push(" ")
+    }
+    if f.y < 0.0 { out.push("-") }
+    pad_num(mut out, f.y, 4)
+    out
+}
+
+fn time_part(f: DateFields) -> str {
+    let out = ""
+    pad_num(mut out, f.h, 2)
+    out.push(":")
+    pad_num(mut out, f.mi, 2)
+    out.push(":")
+    pad_num(mut out, f.s, 2)
+    out
+}
+
+/// Parses the ISO format and the toString/toUTCString formats; NaN otherwise.
+pub fn date_parse(u: [u16]) -> f64 {
+    let s = units_utf8(u).trim()
+    let n = s.len()
+    if n == 0 { return std.f64.NAN }
+    let pos: u64 = 0
+    let c0 = s.byte(0)
+    if (c0 >= '0' && c0 <= '9') || c0 == '+' || c0 == '-' {
+        return iso_parse(s)
+    }
+    // "Thu Jan 01 1970 00:00:00 GMT+0000 (...)" or "Thu, 01 Jan 1970 00:00:00 GMT"
+    let words: Vec<str> = []
+    let cur = ""
+    for ch in s.chars() {
+        if ch == ' ' || ch == ',' {
+            if cur.len() > 0 { words.push(std.mem.take(mut cur)) }
+            if ch == ' ' && words.len() > 0 && words[words.len() - 1].starts_with("(") { break }
+            continue
+        }
+        if ch == '(' { break }
+        std.text.push_char(mut cur, ch)
+    }
+    if cur.len() > 0 { words.push(cur) }
+    let y = std.f64.NAN
+    let m = std.f64.NAN
+    let d = std.f64.NAN
+    let tm = 0.0
+    let off = 0.0
+    for w in words {
+        let mi = month_index(w)
+        if mi >= 0 {
+            m = mi.to_f64()
+            continue
+        }
+        if w.contains(":") {
+            let parts = w.split(":")
+            let hh = std.num.parse_f64(parts[0]) ?? std.f64.NAN
+            let mm = if parts.len() > 1 { std.num.parse_f64(parts[1]) ?? std.f64.NAN } else { 0.0 }
+            let ss = if parts.len() > 2 { std.num.parse_f64(parts[2]) ?? std.f64.NAN } else { 0.0 }
+            tm = make_time(hh, mm, ss, 0.0)
+            continue
+        }
+        if w.starts_with("GMT") || w.starts_with("UTC") || w == "Z" {
+            if w.len() >= 8 {
+                let sign = if w.byte(3) == '-' { -1.0 } else { 1.0 }
+                let hh = std.num.parse_f64(w[4..6]) ?? 0.0
+                let mm = std.num.parse_f64(w[6..8]) ?? 0.0
+                off = sign * (hh * 60.0 + mm)
+            }
+            continue
+        }
+        let x = std.num.parse_f64(w) ?? std.f64.NAN
+        if x != x { continue }
+        if d != d && x <= 31.0 && w.len() <= 2 { d = x } else { y = x }
+    }
+    if y != y || m != m { return std.f64.NAN }
+    if d != d { d = 1.0 }
+    time_clip(make_date(make_day(y, m, d), tm) - off * 60000.0)
+}
+
+fn month_index(w: str) -> i64 {
+    if w.len() < 3 { return -1 }
+    let p = w[0..3]
+    for i in 0..12 { if MONTH_NAMES[i] == p { return i.to_i64() } }
+    -1
+}
+
+fn digits_at(s: str, at: u64, n: u64) -> f64 {
+    if at + n > s.len() { return -1.0 }
+    let v = 0.0
+    for i in 0..n {
+        let c = s.byte(at + i)
+        if c < '0' || c > '9' { return -1.0 }
+        v = v * 10.0 + (c - '0').to_f64()
+    }
+    v
+}
+
+fn iso_parse(s: str) -> f64 {
+    let n = s.len()
+    let pos: u64 = 0
+    let y = 0.0
+    let c0 = s.byte(0)
+    if c0 == '+' || c0 == '-' {
+        y = digits_at(s, 1, 6)
+        if y < 0.0 { return std.f64.NAN }
+        if c0 == '-' {
+            if y == 0.0 { return std.f64.NAN }
+            y = -y
+        }
+        pos = 7
+    } else {
+        y = digits_at(s, 0, 4)
+        if y < 0.0 { return std.f64.NAN }
+        pos = 4
+    }
+    let mo = 1.0
+    let d = 1.0
+    if pos < n && s.byte(pos) == '-' {
+        mo = digits_at(s, pos + 1, 2)
+        if mo < 1.0 || mo > 12.0 { return std.f64.NAN }
+        pos += 3
+        if pos < n && s.byte(pos) == '-' {
+            d = digits_at(s, pos + 1, 2)
+            if d < 1.0 || d > 31.0 { return std.f64.NAN }
+            pos += 3
+        }
+    }
+    let h = 0.0
+    let mi = 0.0
+    let sec = 0.0
+    let ms = 0.0
+    let has_time = false
+    let off = 0.0
+    if pos < n && (s.byte(pos) == 'T' || s.byte(pos) == 't' || s.byte(pos) == ' ') {
+        has_time = true
+        h = digits_at(s, pos + 1, 2)
+        if h < 0.0 || pos + 3 >= n || s.byte(pos + 3) != ':' { return std.f64.NAN }
+        mi = digits_at(s, pos + 4, 2)
+        if mi < 0.0 { return std.f64.NAN }
+        pos += 6
+        if pos < n && s.byte(pos) == ':' {
+            sec = digits_at(s, pos + 1, 2)
+            if sec < 0.0 { return std.f64.NAN }
+            pos += 3
+            if pos < n && s.byte(pos) == '.' {
+                pos += 1
+                let k: u64 = 0
+                let scale = 100.0
+                while pos < n && s.byte(pos) >= '0' && s.byte(pos) <= '9' {
+                    if k < 3 {
+                        ms += (s.byte(pos) - '0').to_f64() * scale
+                        scale = scale / 10.0
+                    }
+                    k += 1
+                    pos += 1
+                }
+                if k == 0 { return std.f64.NAN }
+            }
+        }
+        if h > 24.0 || mi > 59.0 || sec > 59.0 || (h == 24.0 && (mi > 0.0 || sec > 0.0 || ms > 0.0)) { return std.f64.NAN }
+    }
+    if pos < n {
+        let c = s.byte(pos)
+        if c == 'Z' || c == 'z' {
+            pos += 1
+        } else if c == '+' || c == '-' {
+            let oh = digits_at(s, pos + 1, 2)
+            if oh < 0.0 { return std.f64.NAN }
+            let om = 0.0
+            if pos + 3 < n && s.byte(pos + 3) == ':' {
+                om = digits_at(s, pos + 4, 2)
+                pos += 6
+            } else {
+                om = digits_at(s, pos + 3, 2)
+                pos += 5
+            }
+            if om < 0.0 { return std.f64.NAN }
+            off = (oh * 60.0 + om) * (if c == '+' { 1.0 } else { -1.0 })
+        }
+    }
+    if pos != n { return std.f64.NAN }
+    let _ = has_time
+    time_clip(make_date(make_day(y, mo - 1.0, d), make_time(h, mi, sec, ms)) - off * 60000.0)
+}
+
+fn Vm.this_time<H>(mut vm: Vm<H>, this: Value) -> f64 {
+    if this.is_object() && vm.heap.objs[this.index().to_u64()].kind == K_DATE {
+        return std.f64.from_bits(vm.heap.objs[this.index().to_u64()].a)
+    }
+    let _ = vm.type_error("this is not a Date object.")
+    std.f64.NAN
+}
+
+fn Vm.args_f64<H>(mut vm: Vm<H>, args: Args) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..args.count {
+        out.push(vm.arg_f64(args, i))
+        if vm.has_exc { return out }
+    }
+    out
+}
+
+/// Time value from constructor-style components (year, month[, day, h, m, s, ms]).
+fn components_time(xs: [f64]) -> f64 {
+    let y = xs[0]
+    let m = if xs.len() > 1 { xs[1] } else { 0.0 }
+    let d = if xs.len() > 2 { xs[2] } else { 1.0 }
+    let h = if xs.len() > 3 { xs[3] } else { 0.0 }
+    let mi = if xs.len() > 4 { xs[4] } else { 0.0 }
+    let s = if xs.len() > 5 { xs[5] } else { 0.0 }
+    let ms = if xs.len() > 6 { xs[6] } else { 0.0 }
+    let yy = if finite(y) {
+        let yi = std.f64.trunc(y)
+        if yi >= 0.0 && yi <= 99.0 { 1900.0 + yi } else { y }
+    } else { y }
+    make_date(make_day(yy, m, d), make_time(h, mi, s, ms))
+}
+
+fn Vm.date_set<H>(mut vm: Vm<H>, this: Value, t: f64) -> Value {
+    let v = time_clip(t)
+    vm.heap.objs[this.index().to_u64()].a = std.f64.to_bits(v)
+    Value.num(v)
+}
+
+pub fn Vm.bi_date<H>(mut vm: Vm<H>, id: u64, this: Value, args: Args) -> Value {
+    let a0 = vm.arg(args, 0)
+    if id == B_DATE {
+        if vm.nt.is_undefined() {
+            let f = date_fields(vm.clock_ms)
+            let s = "${date_part(f, false)} ${time_part(f)} GMT+0000 (Coordinated Universal Time)"
+            return vm.new_string(s)
+        }
+        let t = if args.count == 0 { vm.clock_ms } else if args.count == 1 {
+            let v = a0
+            if v.is_object() && vm.heap.objs[v.index().to_u64()].kind == K_DATE {
+                std.f64.from_bits(vm.heap.objs[v.index().to_u64()].a)
+            } else {
+                let p = vm.to_primitive(v, HINT_DEFAULT)
+                if vm.has_exc { return Value.undefined() }
+                if p.is_string() { date_parse(vm.units_of(p).view_of()) } else { vm.to_number(p) }
+            }
+        } else {
+            let xs = vm.args_f64(args)
+            if vm.has_exc { return Value.undefined() }
+            components_time(xs.view_of())
+        }
+        if vm.has_exc { return Value.undefined() }
+        let proto = vm.nt_proto(PR_DATE)
+        let o = vm.new_object_with_proto(proto)
+        vm.heap.objs[o.index().to_u64()].kind = K_DATE
+        vm.heap.objs[o.index().to_u64()].a = std.f64.to_bits(time_clip(t))
+        return o
+    }
+    if id == B_DATE_NOW { return Value.num(std.f64.floor(vm.clock_ms)) }
+    if id == B_DATE_PARSE {
+        let s = vm.to_string_val(a0)
+        if vm.has_exc { return Value.undefined() }
+        return Value.num(date_parse(vm.units_of(s).view_of()))
+    }
+    if id == B_DATE_UTC {
+        let xs = vm.args_f64(args)
+        if vm.has_exc { return Value.undefined() }
+        if xs.len() == 0 { return Value.num(std.f64.NAN) }
+        return Value.num(time_clip(components_time(xs.view_of())))
+    }
+    if id == B_DP_TOPRIM {
+        if !this.is_object() { return vm.type_error("Date.prototype [ @@toPrimitive ] called on non-object") }
+        let h = vm.to_str(a0)
+        let hint = if h == "number" { HINT_NUMBER } else if h == "string" || h == "default" { HINT_STRING } else {
+            return vm.type_error("Invalid hint: $h")
+        }
+        return vm.ordinary_to_primitive(this, hint)
+    }
+    let k = id - B_DP
+    let name = DP_NAMES[k]
+    let t = vm.this_time(this)
+    if vm.has_exc { return Value.undefined() }
+    if name == "toJSON" {
+        if !finite(t) { return Value.null() }
+        return vm.new_string(iso_string(t))
+    }
+    if name == "getTimezoneOffset" { return Value.num(if finite(t) { 0.0 } else { std.f64.NAN }) }
+    if name == "getTime" || name == "valueOf" { return Value.num(t) }
+    if name == "setTime" {
+        let x = vm.to_number(a0)
+        if vm.has_exc { return Value.undefined() }
+        return vm.date_set(this, x)
+    }
+    if name.starts_with("get") {
+        if !finite(t) { return Value.num(std.f64.NAN) }
+        let f = date_fields(t)
+        let field = if name.starts_with("getUTC") { name[6..name.len()].clone() } else { name[3..name.len()].clone() }
+        let r = if field == "FullYear" { f.y } else if field == "Year" { f.y - 1900.0 } else if field == "Month" { f.mo } else if field == "Date" { f.d } else if field == "Day" { f.wd } else if field == "Hours" { f.h } else if field == "Minutes" { f.mi } else if field == "Seconds" { f.s } else { f.ms }
+        return Value.num(r)
+    }
+    if name.starts_with("set") {
+        let xs = vm.args_f64(args)
+        if vm.has_exc { return Value.undefined() }
+        let field = if name.starts_with("setUTC") { name[6..name.len()].clone() } else { name[3..name.len()].clone() }
+        let base = if finite(t) { t } else if field == "FullYear" { 0.0 } else { return Value.num(std.f64.NAN) }
+        let f = date_fields(base)
+        if xs.len() == 0 { return vm.date_set(this, std.f64.NAN) }
+        let nt = if field == "Milliseconds" {
+            make_date(make_day(f.y, f.mo, f.d), make_time(f.h, f.mi, f.s, xs[0]))
+        } else if field == "Seconds" {
+            make_date(make_day(f.y, f.mo, f.d), make_time(f.h, f.mi, xs[0], if xs.len() > 1 { xs[1] } else { f.ms }))
+        } else if field == "Minutes" {
+            make_date(make_day(f.y, f.mo, f.d), make_time(f.h, xs[0], if xs.len() > 1 { xs[1] } else { f.s }, if xs.len() > 2 { xs[2] } else { f.ms }))
+        } else if field == "Hours" {
+            make_date(make_day(f.y, f.mo, f.d), make_time(xs[0], if xs.len() > 1 { xs[1] } else { f.mi }, if xs.len() > 2 { xs[2] } else { f.s }, if xs.len() > 3 { xs[3] } else { f.ms }))
+        } else if field == "Date" {
+            make_date(make_day(f.y, f.mo, xs[0]), make_time(f.h, f.mi, f.s, f.ms))
+        } else if field == "Month" {
+            make_date(make_day(f.y, xs[0], if xs.len() > 1 { xs[1] } else { f.d }), make_time(f.h, f.mi, f.s, f.ms))
+        } else {
+            make_date(make_day(xs[0], if xs.len() > 1 { xs[1] } else { f.mo }, if xs.len() > 2 { xs[2] } else { f.d }), make_time(f.h, f.mi, f.s, f.ms))
+        }
+        return vm.date_set(this, nt)
+    }
+    if !finite(t) {
+        if name == "toISOString" { return vm.range_error("Invalid time value") }
+        return vm.new_string("Invalid Date")
+    }
+    let f = date_fields(t)
+    let s = match name {
+        "toISOString" => iso_string(t),
+        "toString" => "${date_part(f, false)} ${time_part(f)} GMT+0000 (Coordinated Universal Time)",
+        "toDateString" => date_part(f, false),
+        "toTimeString" => "${time_part(f)} GMT+0000 (Coordinated Universal Time)",
+        "toUTCString" => "${date_part(f, true)} ${time_part(f)} GMT",
+        _ => {
+            // en-US: 1/2/2024, 3:04:05 PM
+            let hh = f.h - std.f64.floor(f.h / 12.0) * 12.0
+            let h12 = if hh == 0.0 { 12.0 } else { hh }
+            let tm = ""
+            pad_num(mut tm, h12, 1)
+            tm.push(":")
+            pad_num(mut tm, f.mi, 2)
+            tm.push(":")
+            pad_num(mut tm, f.s, 2)
+            tm.push(if f.h >= 12.0 { " PM" } else { " AM" })
+            let dt = ""
+            pad_num(mut dt, f.mo + 1.0, 1)
+            dt.push("/")
+            pad_num(mut dt, f.d, 1)
+            dt.push("/")
+            pad_num(mut dt, f.y, 1)
+            if name == "toLocaleDateString" { dt } else if name == "toLocaleTimeString" { tm } else { "$dt, $tm" }
+        },
+    }
+    vm.new_string(s)
+}

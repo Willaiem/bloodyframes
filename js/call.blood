@@ -1,0 +1,329 @@
+namespace js
+
+// Calls: entering closures, natives, bound functions, construction, errors with stack text.
+
+pub const MAX_FRAMES: u64 = 9000
+
+/// A closure over function fid with environment env.
+pub fn Vm.new_closure<H>(mut vm: Vm<H>, fid: u32, env: u32) -> Value {
+    let fl = vm.prog.funcs[fid.to_u64()].flags
+    let k: u64 = (if (fl & FN_GEN) != 0 { 1 } else { 0 }) + (if (fl & FN_ASYNC) != 0 { 2 } else { 0 })
+    let s = vm.fn_shapes[k]
+    let o = vm.heap.alloc(K_CLOSURE, s)
+    let oi = o.to_u64()
+    vm.heap.objs[oi].a = fid.to_u64()
+    vm.heap.objs[oi].b = env.to_u64()
+    Value.obj_ref(o)
+}
+
+/// Throws a RangeError for a too deep stack. Always false.
+pub fn Vm.stack_overflow<H>(mut vm: Vm<H>) -> bool {
+    let _ = vm.range_error("Maximum call stack size exceeded")
+    false
+}
+
+/// Pushes a frame for closure f. The callee is at stack[nb - 1], this at stack[nb],
+/// arguments from stack[nb + 1]. False when an exception was thrown.
+pub fn Vm.enter<H>(mut vm: Vm<H>, f: Value, nb: u64, argc: u64, dst: u64, flags: u32, nt: Value) -> bool {
+    let fo = f.index().to_u64()
+    let fid = vm.heap.objs[fo].a
+    let nregs = vm.prog.funcs[fid].nregs.to_u64()
+    let np = vm.prog.funcs[fid].nparams.to_u64()
+    let ff = vm.prog.funcs[fid].flags
+    if nb + nregs + 8 >= STACK_SIZE || vm.frames.len() >= MAX_FRAMES { return vm.stack_overflow() }
+    let argsreg = vm.prog.funcs[fid].argsreg
+    let argsobj = Value.undefined()
+    if (ff & RF_ARGS) != 0 {
+        argsobj = vm.new_kind(K_ARGS, PR_ARGUMENTS)
+        let ai = argsobj.index().to_u64()
+        for i in 0..argc { vm.heap.objs[ai].elems.push(vm.stack[nb + 1 + i]) }
+        vm.heap.add_prop(argsobj.index(), AT_LENGTH, Value.num(argc.to_f64()), A_W | A_C)
+    }
+    let i = if argc < np { argc } else { np }
+    while i < nregs - 1 {
+        vm.stack[nb + 1 + i] = Value.undefined()
+        i += 1
+    }
+    if argsreg != NONE { vm.stack[nb + argsreg.to_u64()] = argsobj }
+    if (ff & (FN_STRICT | FN_ARROW)) == 0 {
+        let t = vm.stack[nb]
+        if t.is_nullish() || t.is_hole() {
+            vm.stack[nb] = vm.global
+        } else if !t.is_object() {
+            vm.stack[nb] = vm.to_object(t)
+        }
+    }
+    vm.frames.push(Frame {
+        func: fid.to_u32(),
+        pc: vm.prog.funcs[fid].code_start,
+        base: nb,
+        env: vm.heap.objs[fo].b.to_u32(),
+        argc: argc.to_u32(),
+        dst,
+        flags,
+        new_target: nt,
+        handlers: vm.handlers.len().to_u32(),
+    })
+    vm.sp = nb + nregs
+    true
+}
+
+/// Calls a value from Blood code (natives, conversions, the host).
+pub fn Vm.call_value<H>(mut vm: Vm<H>, f: Value, this: Value, args: [Value]) -> Value {
+    if !f.is_object() || !vm.is_callable_obj(f.index()) {
+        let _ = vm.type_error("${vm.describe_short(f)} is not a function")
+        return Value.undefined()
+    }
+    let sp0 = vm.sp
+    if sp0 + args.len() + 8 >= STACK_SIZE { vm.stack_overflow(); return Value.undefined() }
+    vm.stack[sp0] = f
+    vm.stack[sp0 + 1] = this
+    for i in 0..args.len() { vm.stack[sp0 + 2 + i] = args[i] }
+    vm.sp = sp0 + 2 + args.len()
+    let r = vm.call_at(sp0, args.len(), Value.undefined())
+    vm.sp = sp0
+    r
+}
+
+/// Calls the callee at stack[at] with this at stack[at + 1] and argc arguments after it.
+/// nt is new.target for a construct call, else undefined. Runs to completion.
+pub fn Vm.call_at<H>(mut vm: Vm<H>, at: u64, argc: u64, nt: Value) -> Value {
+    let f = Value { bits: vm.stack[at].bits }
+    let fo = f.index().to_u64()
+    let kind = vm.heap.objs[fo].kind
+    if kind == K_CLOSURE {
+        let fid = vm.heap.objs[fo].a
+        let ff = vm.prog.funcs[fid].flags
+        if (ff & (FN_GEN | FN_ASYNC)) != 0 {
+            return vm.start_coroutine(f, at + 1, argc)
+        }
+        if (ff & FN_CTOR) != 0 && nt.is_undefined() {
+            let _ = vm.type_error("Class constructor ${vm.heap.atom_text(vm.prog.funcs[fid].name)} cannot be invoked without 'new'")
+            return Value.undefined()
+        }
+        if vm.frames.len() > 0 {
+            let top = vm.frames.len() - 1
+            vm.frames[top].pc = vm.cur_pc
+        }
+        let flags = FR_BOUNDARY | (if nt.is_undefined() { 0 } else { FR_CONSTRUCT })
+        if !vm.enter(f, at + 1, argc, 0, flags, nt) { return Value.undefined() }
+        vm.exec_depth += 1
+        let r = vm.exec(vm.frames.len() - 1)
+        vm.exec_depth -= 1
+        return r
+    }
+    if kind == K_NATIVE {
+        let this = Value { bits: vm.stack[at + 1].bits }
+        let r = vm.call_native(f, this, Args { base: at + 2, count: argc }, nt)
+        return Value { bits: r.bits }
+    }
+    // bound function: target, this, bound args then the given ones
+    let target = Value { bits: vm.heap.objs[fo].a }
+    let bthis = Value { bits: vm.heap.objs[fo].b }
+    let nb = vm.heap.objs[fo].elems.len()
+    if at + 2 + argc + nb + 8 >= STACK_SIZE { vm.stack_overflow(); return Value.undefined() }
+    let i = argc
+    while i > 0 {
+        i -= 1
+        vm.stack[at + 2 + nb + i] = vm.stack[at + 2 + i]
+    }
+    for j in 0..nb { vm.stack[at + 2 + j] = vm.heap.objs[fo].elems[j] }
+    vm.stack[at] = target
+    vm.stack[at + 1] = bthis
+    let sp0 = vm.sp
+    if vm.sp < at + 2 + argc + nb { vm.sp = at + 2 + argc + nb }
+    let nt2 = if nt.bits == f.bits { target } else { nt }
+    let r = vm.call_at(at, argc + nb, nt2)
+    vm.sp = sp0
+    r
+}
+
+/// Calls a native function object.
+pub fn Vm.call_native<H>(mut vm: Vm<H>, f: Value, this: Value, args: Args, nt: Value) -> Value {
+    let id = vm.heap.objs[f.index().to_u64()].a
+    let sp0 = vm.sp
+    let top = args.base + args.count
+    if vm.sp < top { vm.sp = top }
+    let nt0 = Value { bits: vm.nt.bits }
+    let callee0 = Value { bits: vm.callee.bits }
+    vm.nt = Value { bits: nt.bits }
+    vm.callee = Value { bits: f.bits }
+    vm.native_depth += 1
+    if vm.native_depth > 2000 {
+        vm.native_depth -= 1
+        vm.sp = sp0
+        vm.nt = nt0
+        vm.callee = callee0
+        let _ = vm.stack_overflow()
+        return Value.undefined()
+    }
+    let pt0 = if VM_PROF { std.perf.now_ns() } else { 0 }
+    let r = if id >= HOST_NATIVE {
+        let x = vm.call_host(id - HOST_NATIVE, this, args)
+        if !nt.is_undefined() && !x.is_object() { Value { bits: this.bits } } else { x }
+    } else {
+        vm.builtin(id, this, args)
+    }
+    if VM_PROF { vm.prof_native(f, id, std.perf.now_ns() - pt0) }
+    vm.native_depth -= 1
+    vm.nt = nt0
+    vm.callee = callee0
+    vm.sp = sp0
+    r
+}
+
+pub fn Vm.is_constructor<H>(vm: Vm<H>, f: Value) -> bool {
+    if !f.is_object() { return false }
+    let fo = f.index().to_u64()
+    let kind = vm.heap.objs[fo].kind
+    if kind == K_CLOSURE {
+        let fl = vm.prog.funcs[vm.heap.objs[fo].a].flags
+        if (fl & FN_CTOR) != 0 { return true }
+        return (fl & (FN_ARROW | FN_METHOD | FN_GETTER | FN_SETTER | FN_ASYNC | FN_GEN)) == 0
+    }
+    if kind == K_NATIVE { return (vm.heap.objs[fo].flags & F_CTOR) != 0 }
+    if kind == K_BOUND { return vm.is_constructor(Value { bits: vm.heap.objs[fo].a }) }
+    false
+}
+
+/// The prototype for an object made by new with this new.target.
+pub fn Vm.proto_from_nt<H>(mut vm: Vm<H>, nt: Value, dflt: u64) -> Value {
+    if nt.is_object() {
+        let p = vm.get_prop(nt, AT_PROTOTYPE, nt)
+        if vm.has_exc { return vm.protos[dflt] }
+        if p.is_object() { return p }
+    }
+    vm.protos[dflt]
+}
+
+/// new f(...args) with new.target nt.
+pub fn Vm.construct_value<H>(mut vm: Vm<H>, f: Value, args: [Value], nt: Value) -> Value {
+    if !vm.is_constructor(f) {
+        let _ = vm.type_error("${vm.describe_short(f)} is not a constructor")
+        return Value.undefined()
+    }
+    let sp0 = vm.sp
+    if sp0 + args.len() + 8 >= STACK_SIZE { vm.stack_overflow(); return Value.undefined() }
+    vm.stack[sp0] = f
+    vm.stack[sp0 + 1] = Value.undefined()
+    for i in 0..args.len() { vm.stack[sp0 + 2 + i] = args[i] }
+    vm.sp = sp0 + 2 + args.len()
+    let r = vm.construct_at(sp0, args.len(), nt)
+    vm.sp = sp0
+    r
+}
+
+/// Construct with the callee at stack[at]; prepares this for base constructors.
+pub fn Vm.construct_at<H>(mut vm: Vm<H>, at: u64, argc: u64, nt: Value) -> Value {
+    let f = Value { bits: vm.stack[at].bits }
+    let fo = f.index().to_u64()
+    let kind = vm.heap.objs[fo].kind
+    if kind == K_CLOSURE {
+        let fl = vm.prog.funcs[vm.heap.objs[fo].a].flags
+        if (fl & FN_DERIVED) != 0 {
+            vm.stack[at + 1] = Value.hole()
+        } else {
+            let p = vm.proto_from_nt(nt, PR_OBJECT)
+            if vm.has_exc { return Value.undefined() }
+            vm.stack[at + 1] = vm.new_object_with_proto(p)
+        }
+    } else if kind == K_NATIVE {
+        let id = vm.heap.objs[fo].a
+        if id >= HOST_NATIVE {
+            let p = vm.proto_from_nt(nt, PR_OBJECT)
+            if vm.has_exc { return Value.undefined() }
+            vm.stack[at + 1] = vm.new_object_with_proto(p)
+        }
+    }
+    vm.call_at(at, argc, nt)
+}
+
+// ---------------------------------------------------------------- errors
+
+/// An error object with the stack text of the current call stack.
+pub fn Vm.make_error<H>(mut vm: Vm<H>, proto: u64, msg: str) -> Value {
+    let p = vm.protos[proto]
+    let e = vm.new_object_with_proto(p)
+    let ei = e.index()
+    vm.heap.objs[ei.to_u64()].kind = K_ERROR
+    let m = vm.new_string(msg)
+    vm.heap.add_prop(ei, AT_MESSAGE, m, A_W | A_C)
+    vm.attach_stack(e)
+    e
+}
+
+/// Sets error.stack to "Name: message" and the frames.
+pub fn Vm.attach_stack<H>(mut vm: Vm<H>, e: Value) {
+    let name = vm.get_prop(e, AT_NAME, e)
+    let msg = vm.get_prop(e, AT_MESSAGE, e)
+    vm.has_exc = false
+    let text: Vec<u16> = []
+    if name.is_string() { for u in vm.units_of(name) { text.push(u) } } else { push_ascii(mut text, "Error") }
+    if msg.is_string() && vm.str_len(msg) > 0 {
+        push_ascii(mut text, ": ")
+        for u in vm.units_of(msg) { text.push(u) }
+    }
+    vm.push_trace(mut text)
+    let s = vm.str_val(move text)
+    vm.define_hidden(e, AT_STACK, s)
+}
+
+/// Appends "\n    at ..." lines for the active frames, innermost first.
+pub fn Vm.push_trace<H>(mut vm: Vm<H>, mut out: Vec<u16>) {
+    let n = vm.frames.len()
+    let shown: u64 = 0
+    let i = n
+    while i > 0 && shown < 10 {
+        i -= 1
+        let pc = if i + 1 == n { vm.cur_pc } else { vm.frames[i].pc }
+        let fid = vm.frames[i].func.to_u64()
+        let loc = vm.pc_location(fid, pc)
+        let name = vm.prog.funcs[fid].name
+        push_ascii(mut out, "\n    at ")
+        if name != 0 && (vm.prog.funcs[fid].flags & FN_PROGRAM) == 0 {
+            for u in vm.heap.atom_units(name) { out.push(u) }
+            push_ascii(mut out, " (")
+            push_ascii(mut out, loc)
+            out.push(')')
+        } else {
+            push_ascii(mut out, loc)
+        }
+        shown += 1
+    }
+}
+
+/// "file:line:col" for a code position in function fid.
+pub fn Vm.pc_location<H>(vm: Vm<H>, fid: u64, pc: u64) -> str {
+    let f = fid
+    let file = vm.prog.funcs[f].file.to_u64()
+    let rel = if pc >= vm.prog.funcs[f].code_start { pc - vm.prog.funcs[f].code_start } else { 0 }
+    let pos = vm.prog.funcs[f].pos
+    let lines = vm.prog.funcs[f].lines.len()
+    let j: u64 = 0
+    while j + 1 < lines {
+        if vm.prog.funcs[f].lines[j].to_u64() > rel { break }
+        pos = vm.prog.funcs[f].lines[j + 1]
+        j += 2
+    }
+    if file >= vm.prog.files.len() { return "<native>" }
+    let lc = line_col(vm.prog.files[file].src, pos.to_u64())
+    "${vm.prog.files[file].name}:${lc.0}:${lc.1}"
+}
+
+/// Location of the innermost frame, for messages.
+pub fn Vm.here<H>(vm: Vm<H>) -> str {
+    let n = vm.frames.len()
+    if n == 0 { return "" }
+    vm.pc_location(vm.frames[n - 1].func.to_u64(), vm.cur_pc)
+}
+
+fn Vm.call_host<H>(mut vm: Vm<H>, i: u64, this: Value, args: Args) -> Value {
+    let nf = vm.natives[i].clone()
+    nf(mut vm, this.clone(), args.clone())
+}
+
+/// Prototype for the object a native constructor makes, from the current new.target.
+pub fn Vm.nt_proto<H>(mut vm: Vm<H>, dflt: u64) -> Value {
+    let nt = Value { bits: vm.nt.bits }
+    vm.proto_from_nt(nt, dflt)
+}

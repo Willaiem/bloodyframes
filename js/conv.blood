@@ -1,0 +1,443 @@
+namespace js
+
+// Type conversions and operators on values.
+
+// typeof names, interned at realm creation into vm.names
+pub const NM_UNDEFINED: u64 = 0
+pub const NM_OBJECT: u64 = 1
+pub const NM_BOOLEAN: u64 = 2
+pub const NM_NUMBER: u64 = 3
+pub const NM_STRING: u64 = 4
+pub const NM_FUNCTION: u64 = 5
+pub const NM_SYMBOL: u64 = 6
+pub const NM_DEFAULT: u64 = 7
+pub const NM_NULL: u64 = 8
+pub const NM_TRUE: u64 = 9
+pub const NM_FALSE: u64 = 10
+pub const NM_OBJECT_OBJECT: u64 = 11
+pub const NM_COUNT: u64 = 12
+
+pub const NAME_TEXTS: [str; 12] = ["undefined", "object", "boolean", "number", "string", "function", "symbol", "default", "null", "true", "false", "[object Object]"]
+
+// ToPrimitive hints
+pub const HINT_DEFAULT: u8 = 0
+pub const HINT_NUMBER: u8 = 1
+pub const HINT_STRING: u8 = 2
+
+pub fn Vm.name_str<H>(vm: Vm<H>, n: u64) -> Value {
+    Value.str_ref(vm.heap.atoms[vm.names[n].to_u64()].str)
+}
+
+pub fn Vm.atom_str<H>(vm: Vm<H>, a: u32) -> Value {
+    Value.str_ref(vm.heap.atoms[a.to_u64()].str)
+}
+
+pub fn Vm.truthy<H>(vm: Vm<H>, v: Value) -> bool {
+    if v.is_number() {
+        let x = v.as_num()
+        return x == x && x != 0.0
+    }
+    if v.bits == V_TRUE { return true }
+    if v.bits == V_FALSE || v.bits == V_UNDEF || v.bits == V_NULL || v.bits == V_HOLE { return false }
+    if v.is_string() { return vm.heap.strs[v.index().to_u64()].units.len() > 0 }
+    true
+}
+
+pub fn Vm.is_callable_obj<H>(vm: Vm<H>, o: u32) -> bool {
+    let k = vm.heap.objs[o.to_u64()].kind
+    k == K_CLOSURE || k == K_NATIVE || k == K_BOUND
+}
+
+pub fn Vm.typeof_atom<H>(mut vm: Vm<H>, v: Value) -> u32 {
+    let n = if v.is_number() { NM_NUMBER }
+        else if v.is_string() { NM_STRING }
+        else if v.is_bool() { NM_BOOLEAN }
+        else if v.is_undefined() || v.is_hole() { NM_UNDEFINED }
+        else if v.is_null() { NM_OBJECT }
+        else if v.is_symbol() { NM_SYMBOL }
+        else if vm.is_callable_obj(v.index()) { NM_FUNCTION }
+        else { NM_OBJECT }
+    vm.names[n]
+}
+
+// ---------------------------------------------------------------- numbers
+
+/// String(x) for a number.
+pub fn Vm.num_to_str<H>(mut vm: Vm<H>, x: f64) -> Value {
+    if x >= 0.0 && x < 256.0 && x == std.f64.trunc(x) && x.to_bits() != 0x8000_0000_0000_0000 {
+        let i = x.to_u64()
+        let c = vm.small_strs[i]
+        if c.bits != 0 { return c }
+        let u: Vec<u16> = []
+        push_number(mut u, x)
+        let s = Value.str_ref(vm.heap.atoms[vm.heap.intern(u).to_u64()].str)
+        vm.small_strs[i] = s
+        return s
+    }
+    let u: Vec<u16> = []
+    push_number(mut u, x)
+    vm.str_val(move u)
+}
+
+/// ToNumber for a string.
+pub fn Vm.str_to_num<H>(vm: Vm<H>, s: u32) -> f64 {
+    num_from_text(vm.heap.strs[s.to_u64()].units)
+}
+
+pub fn Vm.to_number<H>(mut vm: Vm<H>, v: Value) -> f64 {
+    if v.is_number() { return v.as_num() }
+    if v.is_string() { return vm.str_to_num(v.index()) }
+    if v.bits == V_TRUE { return 1.0 }
+    if v.bits == V_FALSE || v.bits == V_NULL { return 0.0 }
+    if v.is_undefined() || v.is_hole() { return std.f64.NAN }
+    if v.is_symbol() {
+        let _ = vm.type_error("Cannot convert a Symbol value to a number")
+        return std.f64.NAN
+    }
+    let p = vm.to_primitive(v, HINT_NUMBER)
+    if vm.has_exc { return std.f64.NAN }
+    vm.to_number(p)
+}
+
+/// ToNumeric then a Value (for ++, unary +).
+pub fn Vm.to_num_val<H>(mut vm: Vm<H>, v: Value) -> Value {
+    if v.is_number() { return v }
+    Value.num(vm.to_number(v))
+}
+
+pub fn Vm.to_int32<H>(mut vm: Vm<H>, v: Value) -> i32 {
+    if v.is_number() { return num_to_int32(v.as_num()) }
+    num_to_int32(vm.to_number(v))
+}
+
+pub fn Vm.to_uint32<H>(mut vm: Vm<H>, v: Value) -> u32 {
+    if v.is_number() { return num_to_uint32(v.as_num()) }
+    num_to_uint32(vm.to_number(v))
+}
+
+/// ToIntegerOrInfinity.
+pub fn Vm.to_integer<H>(mut vm: Vm<H>, v: Value) -> f64 {
+    let x = vm.to_number(v)
+    if x != x { return 0.0 }
+    let t = std.f64.trunc(x)
+    if t == 0.0 { 0.0 } else { t }
+}
+
+/// A relative index argument clamped to [0, len].
+pub fn Vm.rel_index<H>(mut vm: Vm<H>, v: Value, len: u64, dflt: u64) -> u64 {
+    if v.is_undefined() { return dflt }
+    let x = vm.to_integer(v)
+    let n = len.to_f64()
+    if x < 0.0 {
+        let y = n + x
+        if y < 0.0 { 0 } else { y.to_u64() }
+    } else if x > n {
+        len
+    } else {
+        x.to_u64()
+    }
+}
+
+/// ToLength.
+pub fn Vm.to_length<H>(mut vm: Vm<H>, v: Value) -> u64 {
+    let x = vm.to_integer(v)
+    if x <= 0.0 { return 0 }
+    if x > 9007199254740991.0 { return 9007199254740991 }
+    x.to_u64()
+}
+
+// ---------------------------------------------------------------- strings
+
+pub fn Vm.to_string_val<H>(mut vm: Vm<H>, v: Value) -> Value {
+    if v.is_string() { return v }
+    if v.is_number() { return vm.num_to_str(v.as_num()) }
+    if v.is_undefined() || v.is_hole() { return vm.name_str(NM_UNDEFINED) }
+    if v.is_null() { return vm.name_str(NM_NULL) }
+    if v.bits == V_TRUE { return vm.name_str(NM_TRUE) }
+    if v.bits == V_FALSE { return vm.name_str(NM_FALSE) }
+    if v.is_symbol() {
+        let _ = vm.type_error("Cannot convert a Symbol value to a string")
+        return Value.str_ref(0)
+    }
+    let p = vm.to_primitive(v, HINT_STRING)
+    if vm.has_exc { return Value.str_ref(0) }
+    vm.to_string_val(p)
+}
+
+/// Appends ToString(v) to out. False when an exception was thrown.
+pub fn Vm.push_str_of<H>(mut vm: Vm<H>, mut out: Vec<u16>, v: Value) -> bool {
+    if v.is_number() {
+        push_number(mut out, v.as_num())
+        return true
+    }
+    let s = vm.to_string_val(v)
+    if vm.has_exc { return false }
+    for u in vm.heap.strs[s.index().to_u64()].units { out.push(u) }
+    true
+}
+
+pub fn Vm.units_of<H>(vm: Vm<H>, s: Value) -> view Vec<u16> {
+    vm.heap.strs[s.index().to_u64()].units
+}
+
+pub fn Vm.str_len<H>(vm: Vm<H>, s: Value) -> u64 {
+    vm.heap.strs[s.index().to_u64()].units.len()
+}
+
+pub fn Vm.concat<H>(mut vm: Vm<H>, a: Value, b: Value) -> Value {
+    let la = vm.str_len(a)
+    let lb = vm.str_len(b)
+    if la == 0 { return b }
+    if lb == 0 { return a }
+    let u: Vec<u16> = Vec.with_capacity(la + lb)
+    for x in vm.heap.strs[a.index().to_u64()].units { u.push(x) }
+    for x in vm.heap.strs[b.index().to_u64()].units { u.push(x) }
+    vm.str_val(move u)
+}
+
+/// The property key of a value: an atom (string or symbol).
+pub fn Vm.to_key<H>(mut vm: Vm<H>, v: Value) -> u32 {
+    if v.is_string() { return vm.heap.atom_of_str(v.index()) }
+    if v.is_symbol() { return v.index() }
+    if v.is_number() {
+        let x = v.as_num()
+        if x >= 0.0 && x < 256.0 && x == std.f64.trunc(x) {
+            let s = vm.num_to_str(x)
+            return vm.heap.atom_of_str(s.index())
+        }
+        let u: Vec<u16> = []
+        push_number(mut u, x)
+        return vm.heap.intern(u)
+    }
+    let p = vm.to_primitive(v, HINT_STRING)
+    if vm.has_exc { return 0 }
+    if p.is_symbol() { return p.index() }
+    let s = vm.to_string_val(p)
+    if vm.has_exc { return 0 }
+    vm.heap.atom_of_str(s.index())
+}
+
+/// A key as a value: a string or a symbol.
+pub fn Vm.key_val<H>(vm: Vm<H>, a: u32) -> Value {
+    if vm.heap.atoms[a.to_u64()].sym { Value.sym_ref(a) } else { vm.atom_str(a) }
+}
+
+/// Array index of a number value, or -1.
+pub fn num_index(v: Value) -> i64 {
+    if !v.is_number() { return -1 }
+    let x = v.as_num()
+    if x >= 0.0 && x < 4294967295.0 {
+        let i = x.to_u64()
+        if i.to_f64() == x { return i.to_i64() }
+    }
+    -1
+}
+
+// ---------------------------------------------------------------- primitives
+
+pub fn Vm.to_primitive<H>(mut vm: Vm<H>, v: Value, hint: u8) -> Value {
+    if !v.is_object() { return v }
+    let ex = vm.get_prop(v, SYM_TO_PRIMITIVE, v)
+    if vm.has_exc { return Value.undefined() }
+    if !ex.is_nullish() {
+        let h = if hint == HINT_NUMBER { vm.name_str(NM_NUMBER) } else if hint == HINT_STRING { vm.name_str(NM_STRING) } else { vm.name_str(NM_DEFAULT) }
+        let r = vm.call_value(ex, v, [h])
+        if vm.has_exc { return Value.undefined() }
+        if r.is_object() {
+            let _ = vm.type_error("Cannot convert object to primitive value")
+            return Value.undefined()
+        }
+        return r
+    }
+    vm.ordinary_to_primitive(v, hint)
+}
+
+/// OrdinaryToPrimitive: valueOf/toString in hint order.
+pub fn Vm.ordinary_to_primitive<H>(mut vm: Vm<H>, v: Value, hint: u8) -> Value {
+    let first = if hint == HINT_STRING { AT_TOSTRING } else { AT_VALUEOF }
+    let second = if hint == HINT_STRING { AT_VALUEOF } else { AT_TOSTRING }
+    for k in [first, second] {
+        let f = vm.get_prop(v, k, v)
+        if vm.has_exc { return Value.undefined() }
+        if f.is_object() && vm.is_callable_obj(f.index()) {
+            let r = vm.call_value(f, v, [])
+            if vm.has_exc { return Value.undefined() }
+            if !r.is_object() { return r }
+        }
+    }
+    let _ = vm.type_error("Cannot convert object to primitive value")
+    Value.undefined()
+}
+
+pub fn Vm.to_object<H>(mut vm: Vm<H>, v: Value) -> Value {
+    if v.is_object() { return v }
+    if v.is_nullish() || v.is_hole() {
+        let _ = vm.type_error("Cannot convert undefined or null to object")
+        return Value.undefined()
+    }
+    let p = if v.is_string() { PR_STRING } else if v.is_number() { PR_NUMBER } else if v.is_bool() { PR_BOOLEAN } else { PR_SYMBOL }
+    let o = vm.new_kind(K_BOXED, p)
+    vm.heap.objs[o.index().to_u64()].a = v.bits
+    o
+}
+
+/// Prototype used for property lookup on a primitive.
+pub fn Vm.proto_for_primitive<H>(vm: Vm<H>, v: Value) -> Value {
+    if v.is_string() { return vm.protos[PR_STRING] }
+    if v.is_number() { return vm.protos[PR_NUMBER] }
+    if v.is_bool() { return vm.protos[PR_BOOLEAN] }
+    if v.is_symbol() { return vm.protos[PR_SYMBOL] }
+    Value.null()
+}
+
+// ---------------------------------------------------------------- equality and order
+
+pub fn Vm.strict_eq<H>(vm: Vm<H>, a: Value, b: Value) -> bool {
+    if a.is_number() && b.is_number() { return a.as_num() == b.as_num() }
+    if a.bits == b.bits { return true }
+    if a.is_string() && b.is_string() {
+        return units_eq(vm.heap.strs[a.index().to_u64()].units, vm.heap.strs[b.index().to_u64()].units)
+    }
+    false
+}
+
+/// SameValueZero (Map keys, includes).
+pub fn Vm.same_value_zero<H>(vm: Vm<H>, a: Value, b: Value) -> bool {
+    if a.is_number() && b.is_number() {
+        let x = a.as_num()
+        let y = b.as_num()
+        return x == y || (x != x && y != y)
+    }
+    vm.strict_eq(a, b)
+}
+
+pub fn Vm.same_value<H>(vm: Vm<H>, a: Value, b: Value) -> bool {
+    if a.is_number() && b.is_number() {
+        let x = a.as_num()
+        let y = b.as_num()
+        if x != x && y != y { return true }
+        return a.bits == b.bits
+    }
+    vm.strict_eq(a, b)
+}
+
+pub fn Vm.loose_eq<H>(mut vm: Vm<H>, a: Value, b: Value) -> bool {
+    if a.is_number() && b.is_number() { return a.as_num() == b.as_num() }
+    let an = a.is_nullish() || a.is_hole()
+    let bn = b.is_nullish() || b.is_hole()
+    if an || bn { return an && bn }
+    if (a.is_string() && b.is_string()) || (a.is_object() && b.is_object()) || (a.is_symbol() && b.is_symbol()) || (a.is_bool() && b.is_bool()) {
+        return vm.strict_eq(a, b)
+    }
+    if a.is_bool() { return vm.loose_eq(Value.num(vm.to_number(a)), b) }
+    if b.is_bool() { return vm.loose_eq(a, Value.num(vm.to_number(b))) }
+    if a.is_number() && b.is_string() { return a.as_num() == vm.str_to_num(b.index()) }
+    if a.is_string() && b.is_number() { return vm.str_to_num(a.index()) == b.as_num() }
+    if a.is_object() && !b.is_object() {
+        if b.is_symbol() { return false }
+        let p = vm.to_primitive(a, HINT_DEFAULT)
+        if vm.has_exc { return false }
+        return vm.loose_eq(p, b)
+    }
+    if b.is_object() && !a.is_object() {
+        if a.is_symbol() { return false }
+        let p = vm.to_primitive(b, HINT_DEFAULT)
+        if vm.has_exc { return false }
+        return vm.loose_eq(a, p)
+    }
+    false
+}
+
+/// a < b: 1 true, 0 false, 2 undefined (NaN).
+pub fn Vm.less<H>(mut vm: Vm<H>, a: Value, b: Value, left_first: bool) -> u8 {
+    let pa = a
+    let pb = b
+    if left_first {
+        pa = vm.to_primitive(a, HINT_NUMBER)
+        if vm.has_exc { return 0 }
+        pb = vm.to_primitive(b, HINT_NUMBER)
+    } else {
+        pb = vm.to_primitive(b, HINT_NUMBER)
+        if vm.has_exc { return 0 }
+        pa = vm.to_primitive(a, HINT_NUMBER)
+    }
+    if vm.has_exc { return 0 }
+    if pa.is_string() && pb.is_string() {
+        let c = u16_cmp(vm.heap.strs[pa.index().to_u64()].units, vm.heap.strs[pb.index().to_u64()].units)
+        return if c < 0 { 1 } else { 0 }
+    }
+    let x = vm.to_number(pa)
+    if vm.has_exc { return 0 }
+    let y = vm.to_number(pb)
+    if vm.has_exc { return 0 }
+    if x != x || y != y { return 2 }
+    if x < y { 1 } else { 0 }
+}
+
+pub fn Vm.op_lt<H>(mut vm: Vm<H>, a: Value, b: Value) -> bool {
+    if a.is_number() && b.is_number() { return a.as_num() < b.as_num() }
+    vm.less(a, b, true) == 1
+}
+
+pub fn Vm.op_le<H>(mut vm: Vm<H>, a: Value, b: Value) -> bool {
+    if a.is_number() && b.is_number() { return a.as_num() <= b.as_num() }
+    vm.less(b, a, false) == 0
+}
+
+/// The + operator on non-numbers.
+pub fn Vm.add_slow<H>(mut vm: Vm<H>, a: Value, b: Value) -> Value {
+    let pa = vm.to_primitive(a, HINT_DEFAULT)
+    if vm.has_exc { return Value.undefined() }
+    let pb = vm.to_primitive(b, HINT_DEFAULT)
+    if vm.has_exc { return Value.undefined() }
+    if pa.is_string() || pb.is_string() {
+        let sa = vm.to_string_val(pa)
+        if vm.has_exc { return Value.undefined() }
+        let sb = vm.to_string_val(pb)
+        if vm.has_exc { return Value.undefined() }
+        return vm.concat(sa, sb)
+    }
+    let x = vm.to_number(pa)
+    if vm.has_exc { return Value.undefined() }
+    let y = vm.to_number(pb)
+    Value.num(x + y)
+}
+
+/// Arithmetic operators other than + on non-numbers.
+pub fn Vm.arith<H>(mut vm: Vm<H>, op: u32, a: Value, b: Value) -> Value {
+    let x = vm.to_number(a)
+    if vm.has_exc { return Value.undefined() }
+    let y = vm.to_number(b)
+    if vm.has_exc { return Value.undefined() }
+    Value.num(arith_num(op, x, y))
+}
+
+pub fn arith_num(op: u32, x: f64, y: f64) -> f64 {
+    match op {
+        OP_SUB => x - y,
+        OP_MUL => x * y,
+        OP_DIV => x / y,
+        OP_MOD => num_rem(x, y),
+        OP_POW => js_pow(x, y),
+        OP_BITAND => (num_to_int32(x) & num_to_int32(y)).to_f64(),
+        OP_BITOR => (num_to_int32(x) | num_to_int32(y)).to_f64(),
+        OP_BITXOR => (num_to_int32(x) ^ num_to_int32(y)).to_f64(),
+        OP_SHL => shl_i32(x, y),
+        OP_SAR => (num_to_int32(x) >> (num_to_uint32(y) & 31).to_i32()).to_f64(),
+        OP_SHR => (num_to_uint32(x) >> (num_to_uint32(y) & 31)).to_f64(),
+        _ => x + y,
+    }
+}
+
+/// x ** y with the JS special cases.
+pub fn js_pow(x: f64, y: f64) -> f64 {
+    if y != y { return std.f64.NAN }
+    if (x == 1.0 || x == -1.0) && std.f64.is_infinite(y) { return std.f64.NAN }
+    math_pow(x, y)
+}
+
+@overflow(wrap)
+pub fn shl_i32(x: f64, y: f64) -> f64 {
+    let r = num_to_uint32(x) << (num_to_uint32(y) & 31)
+    r.to_i32().to_f64()
+}

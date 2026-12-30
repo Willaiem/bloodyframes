@@ -1,0 +1,202 @@
+namespace js
+
+// Instructions are u32 words: the first holds the opcode in its low 8 bits and operand A in the
+// upper 24 bits, further operands follow as whole words. Jump targets are relative to the start
+// of the function's code.
+
+pub const OP_NOP: u32 = 0
+pub const OP_LOADK: u32 = 1        // A k
+pub const OP_UNDEF: u32 = 2        // A
+pub const OP_NULL: u32 = 3
+pub const OP_TRUE: u32 = 4
+pub const OP_FALSE: u32 = 5
+pub const OP_HOLE: u32 = 6
+pub const OP_MOV: u32 = 7          // A B
+pub const OP_GETENV: u32 = 8       // A depth slot
+pub const OP_SETENV: u32 = 9       // A depth slot
+pub const OP_GETENVC: u32 = 10     // A depth slot atom (TDZ check)
+pub const OP_SETENVC: u32 = 11     // A depth slot atom (TDZ check, then store)
+pub const OP_CHECKTDZ: u32 = 12    // A atom
+pub const OP_PUSHENV: u32 = 13     // A=nslots
+pub const OP_POPENV: u32 = 14
+pub const OP_COPYENV: u32 = 15     // fresh copy of the current env (per-iteration bindings)
+pub const OP_GETGLOBAL: u32 = 16   // A atom ic
+pub const OP_TYPEOFGLOBAL: u32 = 17 // A atom
+pub const OP_SETGLOBAL: u32 = 18   // A atom ic strict
+pub const OP_GETPROP: u32 = 19     // A B atom ic
+pub const OP_SETPROP: u32 = 20     // A(val) B(obj) atom ic
+pub const OP_GETELEM: u32 = 21     // A B C
+pub const OP_SETELEM: u32 = 22     // A(val) B(obj) C(key)
+pub const OP_DEFPROP: u32 = 23     // A(val) B(obj) atom
+pub const OP_DEFELEM: u32 = 24     // A(val) B(obj) C(key)
+pub const OP_DEFACCESSOR: u32 = 25 // A(fn) B(obj) C(key) kind(0 get,1 set) enumerable
+pub const OP_DELPROP: u32 = 26     // A B atom strict
+pub const OP_DELELEM: u32 = 27     // A B C strict
+pub const OP_GETSUPER: u32 = 28    // A home key this
+pub const OP_SETSUPER: u32 = 29    // A(val) home key this
+pub const OP_ADD: u32 = 30         // A B C
+pub const OP_SUB: u32 = 31
+pub const OP_MUL: u32 = 32
+pub const OP_DIV: u32 = 33
+pub const OP_MOD: u32 = 34
+pub const OP_POW: u32 = 35
+pub const OP_BITAND: u32 = 36
+pub const OP_BITOR: u32 = 37
+pub const OP_BITXOR: u32 = 38
+pub const OP_SHL: u32 = 39
+pub const OP_SAR: u32 = 40
+pub const OP_SHR: u32 = 41
+pub const OP_EQ: u32 = 42
+pub const OP_NE: u32 = 43
+pub const OP_SEQ: u32 = 44
+pub const OP_SNE: u32 = 45
+pub const OP_LT: u32 = 46
+pub const OP_LE: u32 = 47
+pub const OP_GT: u32 = 48
+pub const OP_GE: u32 = 49
+pub const OP_IN: u32 = 50
+pub const OP_INSTANCEOF: u32 = 51
+pub const OP_NEG: u32 = 52         // A B
+pub const OP_NOT: u32 = 53
+pub const OP_BITNOT: u32 = 54
+pub const OP_TONUM: u32 = 55
+pub const OP_TYPEOF: u32 = 56
+pub const OP_INC: u32 = 57
+pub const OP_DEC: u32 = 58
+pub const OP_JMP: u32 = 59         // _ target
+pub const OP_JT: u32 = 60          // A target
+pub const OP_JF: u32 = 61
+pub const OP_JNULLISH: u32 = 62
+pub const OP_JNOTNULLISH: u32 = 63
+pub const OP_JUNDEF: u32 = 64
+pub const OP_JNOTUNDEF: u32 = 65
+pub const OP_JLT: u32 = 66         // A B target: jump if A < B
+pub const OP_JNLT: u32 = 67        // jump unless A < B
+pub const OP_JLE: u32 = 68
+pub const OP_JNLE: u32 = 69
+pub const OP_CALL: u32 = 70        // A(dst) B(base) C(argc): r[B]=callee r[B+1]=this args r[B+2..]
+pub const OP_CALLM: u32 = 71       // A B C atom ic: callee = r[B+1].atom
+pub const OP_NEW: u32 = 72         // A B C
+pub const OP_CALLSPREAD: u32 = 73  // A B: r[B]=callee r[B+1]=this r[B+2]=args array
+pub const OP_NEWSPREAD: u32 = 74   // A B
+pub const OP_SUPERCALL: u32 = 75   // A B C: args r[B+2..]; r[B] = home, r[B+1] = new.target
+pub const OP_SUPERCALLSPREAD: u32 = 76 // A B: r[B]=home r[B+1]=new.target r[B+2]=args array
+pub const OP_RET: u32 = 77         // A
+pub const OP_RETUNDEF: u32 = 78
+pub const OP_CLOSURE: u32 = 79     // A func
+pub const OP_NEWOBJ: u32 = 80      // A
+pub const OP_NEWARR: u32 = 81      // A capacity
+pub const OP_ARRPUSH: u32 = 82     // A B
+pub const OP_ARRHOLE: u32 = 83     // A
+pub const OP_ARRSPREAD: u32 = 84   // A B
+pub const OP_OBJSPREAD: u32 = 85   // A B
+pub const OP_COPYREST: u32 = 86    // A(dst) B(src) C(first excluded key reg) n
+pub const OP_THROW: u32 = 87       // A
+pub const OP_THROWERR: u32 = 88    // A=kind atom/message: 0 ref not defined, 1 const assign, 2 not iterable...
+pub const OP_TRY: u32 = 89         // _ target
+pub const OP_ENDTRY: u32 = 90
+pub const OP_CATCH: u32 = 91       // A
+pub const OP_ITERINIT: u32 = 92    // A(3 regs) B(iterable) async
+pub const OP_ITERNEXT: u32 = 93    // A dst target(done)
+pub const OP_ITERVAL: u32 = 94     // A dst
+pub const OP_ITERREST: u32 = 95    // A dst
+pub const OP_ITERCLOSE: u32 = 96   // A
+pub const OP_FORININIT: u32 = 97   // A B
+pub const OP_FORINNEXT: u32 = 98   // A dst target
+pub const OP_ARGS: u32 = 99        // A (the arguments object from the args register)
+pub const OP_REST: u32 = 100       // A from
+pub const OP_YIELD: u32 = 101      // A(dst) B(value)
+pub const OP_AWAIT: u32 = 102      // A(dst) B(value)
+pub const OP_RESUMEMODE: u32 = 103 // A
+pub const OP_TEMPLATE: u32 = 104   // A site
+pub const OP_REGEX: u32 = 105      // A pattern flags
+pub const OP_CONCAT: u32 = 106     // A B n
+pub const OP_TOSTR: u32 = 107      // A B
+pub const OP_TOKEY: u32 = 108      // A B
+pub const OP_CLASS: u32 = 109      // A(ctor) B(heritage or hole) C(proto out)
+pub const OP_SETHOME: u32 = 110    // A(fn) B(home)
+pub const OP_NEWTARGET: u32 = 111  // A
+pub const OP_HOME: u32 = 112       // A
+pub const OP_CALLEE: u32 = 113     // A
+pub const OP_NEWSYM: u32 = 114     // A atom
+pub const OP_INITFIELDS: u32 = 115 // A(this): runs the class field initializers of the active constructor
+pub const OP_SETFIELDS: u32 = 116  // A(ctor) B(array of [key, init fn] pairs)
+pub const OP_DEFINEFIELD: u32 = 117 // A(val) B(obj) C(key)
+pub const OP_SETNAME: u32 = 118    // A(fn) B(key): sets the name of an anonymous function
+pub const OP_GETPROTOOF: u32 = 119 // A B
+pub const OP_SETPROTO: u32 = 120   // A(obj) B(proto) (object literal __proto__)
+pub const OP_THISCHECK: u32 = 121  // A: ReferenceError when this is not initialized
+pub const OP_ADDK: u32 = 122       // A B k: r[A] = r[B] + number constant k
+pub const OP_SUBK: u32 = 123
+pub const OP_GETELEMI: u32 = 124   // unused
+pub const OP_DEBUGGER: u32 = 125
+pub const OP_TOOBJ: u32 = 126      // A: TypeError if nullish (destructuring)
+pub const OP_YIELDSTAR: u32 = 127  // A(dst) B(iterable)
+pub const OP_ASYNCITERINIT: u32 = 128
+pub const OP_SETFNNAME: u32 = 129
+pub const OP_ANEXT: u32 = 130      // A(dst) B(it): dst = it.next() for for-await
+pub const OP_ARESULT: u32 = 131    // A(it) B(r) target: done jumps, else r = r.value
+pub const OP_MULK: u32 = 132
+pub const OP_DIVK: u32 = 133
+pub const OP_MATHCALL: u32 = 134  // A(dst) B(base) C(argc) k atom(Math) ic: Math.<k>(args at r[B+2..])
+pub const OP_GETLEN: u32 = 135  // A B atom(length) ic: r[A] = r[B].length
+pub const OP_GETELEMK: u32 = 136  // A B C k: r[A] = r[B][r[C] + K[k]]
+pub const OP_MATH2: u32 = 137    // A x y argc k atom(Math) ic: r[A] = Math.<k>(r[x], r[y]) for argc 1 or 2
+pub const OP_MAX: u32 = 138
+
+// runtime function flags beyond the parser's FN_*
+pub const RF_ARGS: u32 = 0x10000
+pub const RF_HAS_FIELDS: u32 = 0x20000
+
+/// A compiled function.
+pub struct Func {
+    pub name: u32 = 0
+    pub code_start: u64 = 0
+    pub nregs: u32 = 1
+    /// Registers that receive arguments (this not counted).
+    pub nparams: u32 = 0
+    /// The function's .length.
+    pub length: u32 = 0
+    pub flags: u32 = 0
+    /// Register holding all arguments as an array, or NONE.
+    pub argsreg: u32 = NONE
+    pub file: u32 = 0
+    pub pos: u32 = 0
+    pub end: u32 = 0
+    /// (code offset, source position) pairs in code order.
+    pub lines: Vec<u32> = []
+}
+
+/// An inline cache for a property access site.
+@derive(Copy)
+pub struct IC {
+    pub shape: u32 = NONE
+    pub slot: u32 = 0
+    /// For loads: the object holding the property (NONE: the receiver).
+    /// For stores: the shape after adding the property (NONE: plain store).
+    pub holder: u32 = NONE
+    pub epoch: u32 = 0
+    /// Cached property is an accessor.
+    pub acc: bool = false
+}
+
+pub struct TemplateSite {
+    pub cooked: Vec<u32> = []
+    pub raw: Vec<u32> = []
+    pub cache: Value = Value { bits: V_UNDEF }
+}
+
+pub struct SourceFile {
+    pub name: str
+    pub src: Vec<u8>
+}
+
+/// Code and data of all compiled functions.
+pub struct Program {
+    pub code: Vec<u32> = []
+    pub consts: Vec<Value> = []
+    pub funcs: Vec<Func> = []
+    pub ics: Vec<IC> = []
+    pub templates: Vec<TemplateSite> = []
+    pub files: Vec<SourceFile> = []
+}

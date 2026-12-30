@@ -1,0 +1,689 @@
+namespace js
+
+// Scope analysis: declares every binding, resolves each identifier to its binding and marks
+// bindings that inner functions capture. The compiler then puts captured bindings in
+// environment objects and the rest in registers.
+
+pub const BK_VAR: u8 = 0
+pub const BK_LET: u8 = 1
+pub const BK_CONST: u8 = 2
+pub const BK_FUNC: u8 = 3
+pub const BK_PARAM: u8 = 4
+pub const BK_CLASS: u8 = 5
+pub const BK_CATCH: u8 = 6
+pub const BK_THIS: u8 = 7
+pub const BK_ARGS: u8 = 8
+pub const BK_NEWTARGET: u8 = 9
+pub const BK_HOME: u8 = 10
+pub const BK_SELF: u8 = 11
+pub const BK_PRIVATE: u8 = 12
+pub const BK_INNERCLASS: u8 = 13
+
+pub const SK_FUNC: u8 = 0
+pub const SK_BLOCK: u8 = 1
+pub const SK_PROGRAM: u8 = 2
+pub const SK_CLASS: u8 = 3
+
+pub const LOC_REG: u8 = 0
+pub const LOC_ENV: u8 = 1
+pub const LOC_GLOBAL: u8 = 2
+
+pub struct Binding {
+    pub name: u32
+    pub kind: u8
+    pub scope: u32
+    pub captured: bool = false
+    pub loc: u8 = 0
+    pub slot: u32 = 0
+    /// Read before its declaration ends somewhere: register reads need a TDZ check.
+    pub tdz: bool = false
+    pub decl_pos: u32 = 0
+    /// Function declaration node to hoist, or NONE.
+    pub func_node: u32 = NONE
+    /// For a const initialized with a function expression: that N_FUNC node (for inlining).
+    pub init_fn: u32 = NONE
+    /// For a captured const: a register of the owning function holding a copy once initialized.
+    pub shadow: u32 = NONE
+    /// Assigned somewhere after its initialization.
+    pub written: bool = false
+}
+
+pub struct Scope {
+    pub parent: u32
+    /// Function index (Parser.funcs) this scope belongs to.
+    pub func: u32
+    pub kind: u8
+    pub bindings: Vec<u32> = []
+    pub has_env: bool = false
+    pub nslots: u32 = 0
+    /// The scope of a switch body (a case can jump past a declaration).
+    pub cases: bool = false
+}
+
+pub struct Resolver {
+    pub scopes: Vec<Scope> = []
+    pub binds: Vec<Binding> = []
+    /// node index -> scope created for that node
+    pub node_scope: Map<u32, u32> = Map.new()
+    /// function index -> its function scope
+    pub func_scope: Map<u32, u32> = Map.new()
+    pub cur: u32 = NONE
+    pub cur_func: u32 = 0
+    /// position in source of the node being resolved (for TDZ)
+    pub pos: u32 = 0
+    /// function index -> consts of outer functions it reads (once per read)
+    pub frefs: Vec<Vec<u32>> = []
+    /// function index -> whether its body has a loop
+    pub loops: Vec<bool> = []
+}
+
+fn Resolver.note_fref(mut r: Resolver, b: u32) {
+    let f = r.cur_func.to_u64()
+    while r.frefs.len() <= f { r.frefs.push([]) }
+    r.frefs[f].push(b)
+}
+
+/// Marks the names in assignment target x (already resolved) as written.
+fn Resolver.mark_written(mut r: Resolver, p: Parser, x: u32) {
+    if x == NONE { return }
+    let n = p.nodes[x.to_u64()]
+    let k = n.kind
+    if k == N_IDENT {
+        if n.c != NONE { r.binds[n.c.to_u64()].written = true }
+    } else if k == N_ASSIGN || k == N_SPREAD || k == N_PAREN {
+        r.mark_written(p, n.a)
+    } else if k == N_ARRAY {
+        for i in 0..n.b.to_u64() { r.mark_written(p, p.lists[n.a.to_u64() + i]) }
+    } else if k == N_OBJECT {
+        for i in 0..n.b.to_u64() {
+            let pr = p.nodes[p.lists[n.a.to_u64() + i].to_u64()]
+            r.mark_written(p, pr.b)
+        }
+    }
+}
+
+fn Resolver.note_loop(mut r: Resolver) {
+    let f = r.cur_func.to_u64()
+    while r.loops.len() <= f { r.loops.push(false) }
+    r.loops[f] = true
+}
+
+fn Resolver.new_scope(mut r: Resolver, kind: u8, func: u32) -> u32 {
+    let s = r.scopes.len().to_u32()
+    r.scopes.push(Scope { parent: r.cur, func, kind })
+    r.cur = s
+    s
+}
+
+fn Resolver.find_in(r: Resolver, s: u32, name: u32) -> u32 {
+    for b in r.scopes[s.to_u64()].bindings {
+        if r.binds[b.to_u64()].name == name { return b }
+    }
+    NONE
+}
+
+fn Resolver.declare(mut r: Resolver, s: u32, name: u32, kind: u8, pos: u32) -> u32 fails { SyntaxErr } {
+    let old = r.find_in(s, name)
+    if old != NONE {
+        let ok_kind = r.binds[old.to_u64()].kind
+        let lexical = kind == BK_LET || kind == BK_CONST || kind == BK_CLASS
+        let old_lexical = ok_kind == BK_LET || ok_kind == BK_CONST || ok_kind == BK_CLASS
+        if lexical || old_lexical {
+            if ok_kind != BK_PARAM || lexical {
+                fail SyntaxErr { msg: "Identifier has already been declared", pos }
+            }
+        }
+        if kind == BK_FUNC && ok_kind != BK_PARAM { r.binds[old.to_u64()].kind = BK_FUNC }
+        return old
+    }
+    let b = r.binds.len().to_u32()
+    r.binds.push(Binding { name, kind, scope: s, decl_pos: pos })
+    r.scopes[s.to_u64()].bindings.push(b)
+    b
+}
+
+/// The nearest enclosing function scope that is not an arrow function.
+fn Resolver.this_scope(r: Resolver, p: Parser) -> u32 {
+    let s = r.cur
+    while s != NONE {
+        let sc = r.scopes[s.to_u64()]
+        if sc.kind == SK_PROGRAM { return s }
+        if sc.kind == SK_FUNC && (p.funcs[sc.func.to_u64()].flags & FN_ARROW) == 0 { return s }
+        s = sc.parent
+    }
+    NONE
+}
+
+/// Whether a function declaration (made when its scope is entered, maybe before a binding
+/// of scope s is initialized) lies between the current scope and s.
+fn Resolver.hoisted_between(r: Resolver, p: Parser, s: u32) -> bool {
+    let c = r.cur
+    while c != NONE && c != s {
+        let sc = r.scopes[c.to_u64()]
+        if sc.kind == SK_FUNC && (p.funcs[sc.func.to_u64()].flags & FN_DECL) != 0 { return true }
+        c = sc.parent
+    }
+    false
+}
+
+/// Finds a binding by name from the current scope outward; marks it captured when found in another function.
+fn Resolver.lookup(mut r: Resolver, p: Parser, name: u32) -> u32 {
+    let s = r.cur
+    while s != NONE {
+        let b = r.find_in(s, name)
+        if b != NONE {
+            if r.scopes[s.to_u64()].func != r.cur_func {
+                r.binds[b.to_u64()].captured = true
+                let bk = r.binds[b.to_u64()].kind
+                if bk == BK_CONST || bk == BK_LET || bk == BK_PARAM { r.note_fref(b) }
+            }
+            if r.pos < r.binds[b.to_u64()].decl_pos || r.scopes[s.to_u64()].cases || r.hoisted_between(p, s) { r.binds[b.to_u64()].tdz = true }
+            return b
+        }
+        s = r.scopes[s.to_u64()].parent
+    }
+    NONE
+}
+
+/// A pseudo binding (this, arguments, new.target, home object) of the nearest non-arrow function.
+fn Resolver.pseudo(mut r: Resolver, p: Parser, kind: u8, name: u32) -> u32 {
+    let s = r.this_scope(p)
+    if s == NONE { return NONE }
+    if r.scopes[s.to_u64()].kind == SK_PROGRAM && kind != BK_THIS { return NONE }
+    let b = NONE
+    for x in r.scopes[s.to_u64()].bindings {
+        if r.binds[x.to_u64()].kind == kind && r.binds[x.to_u64()].name == name { b = x }
+    }
+    if b == NONE {
+        b = r.binds.len().to_u32()
+        r.binds.push(Binding { name, kind, scope: s })
+        r.scopes[s.to_u64()].bindings.push(b)
+    }
+    if r.scopes[s.to_u64()].func != r.cur_func { r.binds[b.to_u64()].captured = true }
+    b
+}
+
+pub fn resolve_program(mut r: Resolver, mut p: Parser, f: u32) fails { SyntaxErr } {
+    let s = r.new_scope(SK_PROGRAM, f)
+    r.cur_func = f
+    r.func_scope.insert(f, s)
+    let fnode = p.funcs[f.to_u64()]
+    // top-level declarations are globals; they still get bindings so that lexical ones resolve
+    r.hoist_vars(mut p, s, fnode.body, fnode.nbody)?
+    r.declare_lexical(mut p, s, fnode.body, fnode.nbody)?
+    for b in r.scopes[s.to_u64()].bindings {
+        r.binds[b.to_u64()].loc = LOC_GLOBAL
+    }
+    r.stmts(mut p, fnode.body, fnode.nbody)?
+}
+
+/// Declares var and top-level function declarations of a function body (not inside nested functions).
+fn Resolver.hoist_vars(mut r: Resolver, mut p: Parser, s: u32, list: u32, n: u32) fails { SyntaxErr } {
+    for i in 0..n.to_u64() {
+        let x = p.lists[list.to_u64() + i]
+        r.hoist_stmt(mut p, s, x, true)?
+    }
+}
+
+fn Resolver.hoist_stmt(mut r: Resolver, mut p: Parser, s: u32, x: u32, top: bool) fails { SyntaxErr } {
+    if x == NONE { return }
+    let n = p.nodes[x.to_u64()]
+    let k = n.kind
+    if k == N_VAR {
+        if n.op == VK_VAR {
+            for i in 0..n.b.to_u64() {
+                let d = p.nodes[p.lists[n.a.to_u64() + i].to_u64()]
+                r.declare_pattern(mut p, s, d.a, BK_VAR, 0)?
+            }
+        }
+    } else if k == N_FUNC {
+        let fl = p.funcs[n.a.to_u64()].flags
+        if (fl & FN_DECL) != 0 {
+            let name = p.funcs[n.a.to_u64()].name
+            if top {
+                let b = r.declare(s, name, BK_FUNC, 0)?
+                r.binds[b.to_u64()].func_node = x
+            } else if !p.strict && (fl & FN_STRICT) == 0 {
+                // Annex B: a function in a block also makes a var in the function
+                if r.find_in(s, name) == NONE { let _ = r.declare(s, name, BK_VAR, 0)? }
+            }
+        }
+    } else if k == N_BLOCK {
+        for i in 0..n.b.to_u64() { r.hoist_stmt(mut p, s, p.lists[n.a.to_u64() + i], false)? }
+    } else if k == N_IF {
+        r.hoist_stmt(mut p, s, n.b, false)?
+        r.hoist_stmt(mut p, s, n.c, false)?
+    } else if k == N_FOR {
+        r.hoist_stmt(mut p, s, n.a, false)?
+        r.hoist_stmt(mut p, s, n.d, false)?
+    } else if k == N_FORIN || k == N_FOROF {
+        r.hoist_stmt(mut p, s, n.a, false)?
+        r.hoist_stmt(mut p, s, n.d, false)?
+    } else if k == N_WHILE || k == N_DOWHILE {
+        r.hoist_stmt(mut p, s, n.d, false)?
+    } else if k == N_TRY {
+        r.hoist_stmt(mut p, s, n.a, false)?
+        r.hoist_stmt(mut p, s, n.c, false)?
+        r.hoist_stmt(mut p, s, n.d, false)?
+    } else if k == N_SWITCH {
+        for i in 0..n.c.to_u64() {
+            let cs = p.nodes[p.lists[n.b.to_u64() + i].to_u64()]
+            for j in 0..cs.c.to_u64() { r.hoist_stmt(mut p, s, p.lists[cs.b.to_u64() + j], false)? }
+        }
+    } else if k == N_LABEL {
+        r.hoist_stmt(mut p, s, n.b, false)?
+    }
+}
+
+/// Declares the names bound by a pattern.
+fn Resolver.declare_pattern(mut r: Resolver, mut p: Parser, s: u32, x: u32, kind: u8, pos: u32) fails { SyntaxErr } {
+    let n = p.nodes[x.to_u64()]
+    let k = n.kind
+    if k == N_IDENT {
+        if p.strict && (n.a == AT_EVAL || n.a == AT_ARGUMENTS) {
+            fail SyntaxErr { msg: "Unexpected eval or arguments in strict mode", pos: n.pos }
+        }
+        if (kind == BK_LET || kind == BK_CONST) && n.a == AT_LET {
+            fail SyntaxErr { msg: "let is disallowed as a lexically bound name", pos: n.pos }
+        }
+        let _ = r.declare(s, n.a, kind, pos)?
+    } else if k == N_ASSIGN {
+        r.declare_pattern(mut p, s, n.a, kind, pos)?
+    } else if k == N_SPREAD {
+        r.declare_pattern(mut p, s, n.a, kind, pos)?
+    } else if k == N_ARRAY {
+        for i in 0..n.b.to_u64() {
+            let e = p.lists[n.a.to_u64() + i]
+            if p.nodes[e.to_u64()].kind != N_HOLE { r.declare_pattern(mut p, s, e, kind, pos)? }
+        }
+    } else if k == N_OBJECT {
+        for i in 0..n.b.to_u64() {
+            let pr = p.nodes[p.lists[n.a.to_u64() + i].to_u64()]
+            r.declare_pattern(mut p, s, pr.b, kind, pos)?
+        }
+    } else {
+        fail SyntaxErr { msg: "Invalid destructuring target", pos: n.pos }
+    }
+}
+
+/// Declares let, const, class and function declarations directly in a statement list.
+fn Resolver.declare_lexical(mut r: Resolver, mut p: Parser, s: u32, list: u32, n: u32) fails { SyntaxErr } {
+    for i in 0..n.to_u64() {
+        let x = p.lists[list.to_u64() + i]
+        r.declare_lexical_node(mut p, s, x)?
+    }
+}
+
+fn Resolver.declare_lexical_node(mut r: Resolver, mut p: Parser, s: u32, x: u32) fails { SyntaxErr } {
+    let is_fn_top = r.scopes[s.to_u64()].kind == SK_FUNC || r.scopes[s.to_u64()].kind == SK_PROGRAM
+    let nd = p.nodes[x.to_u64()]
+    if nd.kind == N_VAR && nd.op != VK_VAR {
+        let kind = if nd.op == VK_LET { BK_LET } else { BK_CONST }
+        for j in 0..nd.b.to_u64() {
+            let d = p.nodes[p.lists[nd.a.to_u64() + j].to_u64()]
+            let end = p.decl_end(d)
+            r.declare_pattern(mut p, s, d.a, kind, end)?
+            if kind == BK_CONST && d.b != NONE && p.nodes[d.a.to_u64()].kind == N_IDENT && p.nodes[d.b.to_u64()].kind == N_FUNC {
+                let b = r.find_in(s, p.nodes[d.a.to_u64()].a)
+                if b != NONE { r.binds[b.to_u64()].init_fn = d.b }
+            }
+        }
+    } else if nd.kind == N_CLASS && nd.op == 1 {
+        let name = p.classes[nd.a.to_u64()].name
+        let _ = r.declare(s, name, BK_CLASS, nd.pos + 1)?
+    } else if nd.kind == N_FUNC && !is_fn_top {
+        let f = p.funcs[nd.a.to_u64()]
+        if (f.flags & FN_DECL) != 0 {
+            let b = r.declare(s, f.name, BK_LET, 0)?
+            r.binds[b.to_u64()].func_node = x
+        }
+    }
+}
+
+/// Source position where a declaration's binding becomes initialized.
+fn Parser.decl_end(p: Parser, d: Node) -> u32 {
+    if d.b != NONE { return p.node_end(d.b) }
+    p.node_end(d.a)
+}
+
+/// A position at or after the end of a node (good enough for TDZ ordering).
+fn Parser.node_end(p: Parser, x: u32) -> u32 {
+    let n = p.nodes[x.to_u64()]
+    let e = n.pos
+    if n.kind == N_FUNC { return p.funcs[n.a.to_u64()].end }
+    if n.a != NONE && (n.kind == N_ASSIGN || n.kind == N_BINARY || n.kind == N_LOGICAL || n.kind == N_COND || n.kind == N_MEMBER || n.kind == N_INDEX || n.kind == N_CALL || n.kind == N_UNARY || n.kind == N_PAREN || n.kind == N_AWAIT || n.kind == N_SPREAD) {
+        let child = n.a
+        if (n.kind == N_ASSIGN || n.kind == N_BINARY || n.kind == N_LOGICAL || n.kind == N_INDEX) && n.b != NONE { child = n.b }
+        if n.kind == N_COND { child = n.c }
+        let ce = p.node_end(child)
+        if ce > e { e = ce }
+    }
+    if (n.kind == N_ARRAY || n.kind == N_OBJECT || n.kind == N_SEQ) && n.b > 0 {
+        let last = p.lists[n.a.to_u64() + n.b.to_u64() - 1]
+        let ce = p.node_end(last)
+        if ce > e { e = ce }
+    }
+    if n.kind == N_PROP && n.b != NONE {
+        let ce = p.node_end(n.b)
+        if ce > e { e = ce }
+    }
+    if n.kind == N_CALL && n.c > 0 {
+        let last = p.lists[n.b.to_u64() + n.c.to_u64() - 1]
+        let ce = p.node_end(last)
+        if ce > e { e = ce }
+    }
+    e + 1
+}
+
+fn Resolver.stmts(mut r: Resolver, mut p: Parser, list: u32, n: u32) fails { SyntaxErr } {
+    for i in 0..n.to_u64() {
+        r.stmt(mut p, p.lists[list.to_u64() + i])?
+    }
+}
+
+fn Resolver.block_scope(mut r: Resolver, mut p: Parser, node: u32, list: u32, n: u32) fails { SyntaxErr } {
+    let saved = r.cur
+    let s = r.new_scope(SK_BLOCK, r.cur_func)
+    r.node_scope.insert(node, s)
+    r.declare_lexical(mut p, s, list, n)?
+    r.stmts(mut p, list, n)?
+    r.cur = saved
+}
+
+fn Resolver.stmt(mut r: Resolver, mut p: Parser, x: u32) fails { SyntaxErr } {
+    if x == NONE { return }
+    let n = p.nodes[x.to_u64()]
+    r.pos = n.pos
+    let k = n.kind
+    if k == N_EXPR || k == N_THROW {
+        r.expr(mut p, n.a)?
+    } else if k == N_RETURN {
+        if n.a != NONE { r.expr(mut p, n.a)? }
+    } else if k == N_VAR {
+        for i in 0..n.b.to_u64() {
+            let d = p.nodes[p.lists[n.a.to_u64() + i].to_u64()]
+            if d.b != NONE { r.expr(mut p, d.b)? }
+            r.pos = p.decl_end(d)
+            r.pattern(mut p, d.a)?
+            // a var initializer is an assignment (to a parameter of the same name, too)
+            if n.op == VK_VAR && d.b != NONE { r.mark_written(p, d.a) }
+        }
+    } else if k == N_BLOCK {
+        r.block_scope(mut p, x, n.a, n.b)?
+    } else if k == N_IF {
+        r.expr(mut p, n.a)?
+        r.stmt(mut p, n.b)?
+        r.stmt(mut p, n.c)?
+    } else if k == N_FOR {
+        r.note_loop()
+        let saved = r.cur
+        if n.a != NONE && p.nodes[n.a.to_u64()].kind == N_VAR && p.nodes[n.a.to_u64()].op != VK_VAR {
+            let s = r.new_scope(SK_BLOCK, r.cur_func)
+            r.node_scope.insert(x, s)
+            r.declare_lexical_node(mut p, s, n.a)?
+        }
+        r.stmt(mut p, n.a)?
+        if n.b != NONE { r.expr(mut p, n.b)? }
+        if n.c != NONE { r.expr(mut p, n.c)? }
+        r.stmt(mut p, n.d)?
+        r.cur = saved
+    } else if k == N_FORIN || k == N_FOROF {
+        r.note_loop()
+        let saved = r.cur
+        let left = p.nodes[n.a.to_u64()]
+        let lexical = left.kind == N_VAR && left.op != VK_VAR
+        if lexical {
+            // the right side sees the TDZ of the loop variables
+            let s = r.new_scope(SK_BLOCK, r.cur_func)
+            r.node_scope.insert(x, s)
+            r.declare_lexical_node(mut p, s, n.a)?
+            r.expr(mut p, n.b)?
+        } else {
+            r.expr(mut p, n.b)?
+        }
+        if left.kind == N_VAR {
+            let d = p.nodes[p.lists[left.a.to_u64()].to_u64()]
+            r.pos = d.pos + 1000000000
+            r.pattern(mut p, d.a)?
+            if left.op == VK_VAR { r.mark_written(p, d.a) }
+        } else {
+            r.pattern(mut p, n.a)?
+            r.mark_written(p, n.a)
+        }
+        r.stmt(mut p, n.d)?
+        r.cur = saved
+    } else if k == N_WHILE || k == N_DOWHILE {
+        r.note_loop()
+        r.expr(mut p, n.a)?
+        r.stmt(mut p, n.d)?
+    } else if k == N_TRY {
+        r.stmt(mut p, n.a)?
+        if n.c != NONE {
+            let saved = r.cur
+            let s = r.new_scope(SK_BLOCK, r.cur_func)
+            r.node_scope.insert(n.c, s)
+            if n.b != NONE {
+                r.declare_pattern(mut p, s, n.b, BK_CATCH, 0)?
+                r.pattern(mut p, n.b)?
+            }
+            let body = p.nodes[n.c.to_u64()]
+            r.declare_lexical(mut p, s, body.a, body.b)?
+            r.stmts(mut p, body.a, body.b)?
+            r.cur = saved
+        }
+        r.stmt(mut p, n.d)?
+    } else if k == N_SWITCH {
+        r.expr(mut p, n.a)?
+        let saved = r.cur
+        let s = r.new_scope(SK_BLOCK, r.cur_func)
+        r.scopes[s.to_u64()].cases = true
+        r.node_scope.insert(x, s)
+        for i in 0..n.c.to_u64() {
+            let cs = p.nodes[p.lists[n.b.to_u64() + i].to_u64()]
+            r.declare_lexical(mut p, s, cs.b, cs.c)?
+        }
+        for i in 0..n.c.to_u64() {
+            let cs = p.nodes[p.lists[n.b.to_u64() + i].to_u64()]
+            if cs.a != NONE { r.expr(mut p, cs.a)? }
+            r.stmts(mut p, cs.b, cs.c)?
+        }
+        r.cur = saved
+    } else if k == N_LABEL {
+        r.stmt(mut p, n.b)?
+    } else if k == N_FUNC {
+        let f = p.funcs[n.a.to_u64()]
+        if (f.flags & FN_DECL) != 0 {
+            r.function(mut p, n.a)?
+            // the binding is assigned at function entry or block entry
+            let _ = r.lookup(p, f.name)
+        } else {
+            r.expr(mut p, x)?
+        }
+    } else if k == N_CLASS {
+        r.class(mut p, x)?
+    } else if k == N_EMPTY || k == N_BREAK || k == N_CONTINUE {
+    } else {
+        r.expr(mut p, x)?
+    }
+}
+
+/// Resolves the identifiers that a pattern assigns to and the expressions inside it.
+fn Resolver.pattern(mut r: Resolver, mut p: Parser, x: u32) fails { SyntaxErr } {
+    let n = p.nodes[x.to_u64()]
+    let k = n.kind
+    if k == N_IDENT {
+        let b = r.lookup(p, n.a)
+        p.nodes[x.to_u64()].c = b
+    } else if k == N_MEMBER || k == N_INDEX {
+        r.expr(mut p, x)?
+    } else if k == N_ASSIGN {
+        r.expr(mut p, n.b)?
+        r.pattern(mut p, n.a)?
+    } else if k == N_SPREAD {
+        r.pattern(mut p, n.a)?
+    } else if k == N_ARRAY {
+        for i in 0..n.b.to_u64() {
+            let e = p.lists[n.a.to_u64() + i]
+            if p.nodes[e.to_u64()].kind != N_HOLE { r.pattern(mut p, e)? }
+        }
+    } else if k == N_OBJECT {
+        for i in 0..n.b.to_u64() {
+            let pi = p.lists[n.a.to_u64() + i]
+            let pr = p.nodes[pi.to_u64()]
+            if (pr.flags & NF_COMPUTED) != 0 { r.expr(mut p, pr.a)? }
+            if pr.op == PK_SHORT_INIT { r.expr(mut p, pr.c)? }
+            r.pattern(mut p, pr.b)?
+        }
+    } else {
+        r.expr(mut p, x)?
+    }
+}
+
+fn Resolver.exprs(mut r: Resolver, mut p: Parser, list: u32, n: u32) fails { SyntaxErr } {
+    for i in 0..n.to_u64() {
+        r.expr(mut p, p.lists[list.to_u64() + i])?
+    }
+}
+
+fn Resolver.expr(mut r: Resolver, mut p: Parser, x: u32) fails { SyntaxErr } {
+    if x == NONE { return }
+    let n = p.nodes[x.to_u64()]
+    let k = n.kind
+    if k == N_IDENT {
+        r.pos = n.pos
+        let b = r.lookup(p, n.a)
+        if b == NONE && n.a == AT_ARGUMENTS {
+            b = r.pseudo(p, BK_ARGS, AT_ARGUMENTS)
+        }
+        p.nodes[x.to_u64()].c = b
+    } else if k == N_THIS {
+        p.nodes[x.to_u64()].c = r.pseudo(p, BK_THIS, AT_THIS)
+    } else if k == N_NEWTARGET {
+        p.nodes[x.to_u64()].c = r.pseudo(p, BK_NEWTARGET, AT_TARGET)
+    } else if k == N_SUPER {
+        p.nodes[x.to_u64()].c = r.pseudo(p, BK_HOME, AT_SUPER)
+        // super() and super.x also need this
+        p.nodes[x.to_u64()].d = r.pseudo(p, BK_THIS, AT_THIS)
+        p.nodes[x.to_u64()].b = r.pseudo(p, BK_NEWTARGET, AT_TARGET)
+    } else if k == N_NUM || k == N_STR || k == N_REGEX || k == N_NULL || k == N_TRUE || k == N_FALSE || k == N_HOLE {
+    } else if k == N_TEMPLATE {
+        for i in 0..n.b.to_u64() {
+            if i % 2 == 1 { r.expr(mut p, p.lists[n.a.to_u64() + i])? }
+        }
+    } else if k == N_TAGGED {
+        r.expr(mut p, n.a)?
+        r.expr(mut p, n.b)?
+    } else if k == N_ARRAY || k == N_SEQ {
+        for i in 0..n.b.to_u64() {
+            let e = p.lists[n.a.to_u64() + i]
+            r.expr(mut p, e)?
+        }
+    } else if k == N_OBJECT {
+        for i in 0..n.b.to_u64() {
+            let pr = p.nodes[p.lists[n.a.to_u64() + i].to_u64()]
+            if pr.op == PK_SHORT_INIT { fail SyntaxErr { msg: "Invalid shorthand property initializer", pos: pr.pos } }
+            if (pr.flags & NF_COMPUTED) != 0 { r.expr(mut p, pr.a)? }
+            r.expr(mut p, pr.b)?
+        }
+    } else if k == N_FUNC {
+        r.function(mut p, n.a)?
+    } else if k == N_CLASS {
+        r.class(mut p, x)?
+    } else if k == N_UNARY || k == N_SPREAD || k == N_AWAIT || k == N_CHAIN || k == N_PAREN {
+        if n.a != NONE { r.expr(mut p, n.a)? }
+    } else if k == N_UPDATE {
+        r.expr(mut p, n.a)?
+        r.mark_written(p, n.a)
+    } else if k == N_YIELD {
+        if n.a != NONE { r.expr(mut p, n.a)? }
+    } else if k == N_BINARY || k == N_LOGICAL {
+        r.expr(mut p, n.a)?
+        r.expr(mut p, n.b)?
+    } else if k == N_ASSIGN {
+        r.expr(mut p, n.b)?
+        if n.op == P_ASSIGN { r.pattern(mut p, n.a)? } else { r.expr(mut p, n.a)? }
+        r.mark_written(p, n.a)
+    } else if k == N_COND {
+        r.expr(mut p, n.a)?
+        r.expr(mut p, n.b)?
+        r.expr(mut p, n.c)?
+    } else if k == N_CALL || k == N_NEW {
+        r.expr(mut p, n.a)?
+        r.exprs(mut p, n.b, n.c)?
+    } else if k == N_MEMBER {
+        r.expr(mut p, n.a)?
+        if (n.flags & NF_PRIVATE) != 0 {
+            let b = r.lookup(p, n.b)
+            if b == NONE { fail SyntaxErr { msg: "Private field must be declared in an enclosing class", pos: n.pos } }
+            p.nodes[x.to_u64()].c = b
+        }
+    } else if k == N_INDEX {
+        r.expr(mut p, n.a)?
+        r.expr(mut p, n.b)?
+    } else {
+        fail SyntaxErr { msg: "unsupported syntax", pos: n.pos }
+    }
+}
+
+pub fn Resolver.function(mut r: Resolver, mut p: Parser, f: u32) fails { SyntaxErr } {
+    let saved_cur = r.cur
+    let saved_func = r.cur_func
+    let saved_strict = p.strict
+    let fnode = p.funcs[f.to_u64()]
+    p.strict = (fnode.flags & FN_STRICT) != 0
+    let s = r.new_scope(SK_FUNC, f)
+    r.cur_func = f
+    r.func_scope.insert(f, s)
+    // a named function expression sees its own name
+    if (fnode.flags & FN_NAMED_EXPR) != 0 {
+        let _ = r.declare(s, fnode.name, BK_SELF, 0)?
+    }
+    for i in 0..fnode.nparams.to_u64() {
+        let x = p.lists[fnode.params.to_u64() + i]
+        r.declare_pattern(mut p, s, x, BK_PARAM, 0)?
+    }
+    r.hoist_vars(mut p, s, fnode.body, fnode.nbody)?
+    r.declare_lexical(mut p, s, fnode.body, fnode.nbody)?
+    // parameter defaults and patterns
+    for i in 0..fnode.nparams.to_u64() {
+        let x = p.lists[fnode.params.to_u64() + i]
+        r.pos = 0
+        r.pattern(mut p, x)?
+    }
+    r.stmts(mut p, fnode.body, fnode.nbody)?
+    r.cur = saved_cur
+    r.cur_func = saved_func
+    p.strict = saved_strict
+}
+
+fn Resolver.class(mut r: Resolver, mut p: Parser, x: u32) fails { SyntaxErr } {
+    let n = p.nodes[x.to_u64()]
+    let c = p.classes[n.a.to_u64()]
+    let saved_strict = p.strict
+    p.strict = true
+    if c.heritage != NONE { r.expr(mut p, c.heritage)? }
+    let saved = r.cur
+    let s = r.new_scope(SK_CLASS, r.cur_func)
+    r.node_scope.insert(x, s)
+    if c.name != NONE { r.declare(s, c.name, BK_INNERCLASS, 0)? }
+    // private names
+    for i in 0..c.nmembers.to_u64() {
+        let m = p.nodes[p.lists[c.members.to_u64() + i].to_u64()]
+        if (m.flags & NF_PRIVATE) != 0 {
+            let key = p.nodes[m.a.to_u64()].a
+            if r.find_in(s, key) == NONE { let _ = r.declare(s, key, BK_PRIVATE, 0)? }
+        }
+    }
+    for i in 0..c.nmembers.to_u64() {
+        let m = p.nodes[p.lists[c.members.to_u64() + i].to_u64()]
+        if (m.flags & NF_COMPUTED) != 0 { r.expr(mut p, m.a)? }
+        if m.b != NONE { r.expr(mut p, m.b)? }
+    }
+    if c.ctor != NONE { r.function(mut p, c.ctor)? }
+    r.cur = saved
+    p.strict = saved_strict
+    if n.op == 1 && c.name != NONE {
+        r.pos = n.pos + 1
+        let _ = r.lookup(p, c.name)
+    }
+}

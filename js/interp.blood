@@ -1,0 +1,1528 @@
+namespace js
+
+// The bytecode interpreter.
+
+/// Runs frames until the frame at index `stop` returns; gives its result. On an uncaught
+/// exception the frames down to `stop` are dropped and vm.has_exc stays set.
+pub fn Vm.exec<H>(mut vm: Vm<H>, stop: u64) -> Value {
+    let fr: u64 = vm.frames.len() - 1
+    let base: u64 = vm.frames[fr].base
+    let pc: u64 = vm.frames[fr].pc
+    let cs: u64 = vm.prog.funcs[vm.frames[fr].func.to_u64()].code_start
+    let strict: bool = (vm.prog.funcs[vm.frames[fr].func.to_u64()].flags & FN_STRICT) != 0
+    let reload = false
+    loop {
+        if vm.has_exc {
+            if !vm.catch_exc(stop) { return Value.undefined() }
+            reload = true
+        }
+        if reload {
+            reload = false
+            fr = vm.frames.len() - 1
+            base = vm.frames[fr].base
+            pc = vm.frames[fr].pc
+            let fi = vm.frames[fr].func.to_u64()
+            cs = vm.prog.funcs[fi].code_start
+            strict = (vm.prog.funcs[fi].flags & FN_STRICT) != 0
+            vm.sp = base + vm.prog.funcs[fi].nregs.to_u64()
+        }
+        vm.cur_pc = pc
+        if VM_PROF_OPS { vm.prof_op(fr, (vm.prog.code[pc] & 0xFF).to_u64(), pc) }
+        let w = vm.prog.code[pc]
+        let op = w & 0xFF
+        let a = (w >> 8).to_u64()
+        match op {
+            OP_LOADK => {
+                vm.stack[base + a] = vm.prog.consts[vm.prog.code[pc + 1].to_u64()]
+                pc += 2
+            },
+            OP_MOV => {
+                vm.stack[base + a] = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                pc += 2
+            },
+            OP_UNDEF => {
+                vm.stack[base + a] = Value.undefined()
+                pc += 1
+            },
+            OP_NULL => {
+                vm.stack[base + a] = Value.null()
+                pc += 1
+            },
+            OP_TRUE => {
+                vm.stack[base + a] = Value { bits: V_TRUE }
+                pc += 1
+            },
+            OP_FALSE => {
+                vm.stack[base + a] = Value { bits: V_FALSE }
+                pc += 1
+            },
+            OP_HOLE => {
+                vm.stack[base + a] = Value.hole()
+                pc += 1
+            },
+            OP_GETENV => {
+                let e = vm.env_at(fr, vm.prog.code[pc + 1])
+                vm.stack[base + a] = vm.heap.objs[e].slots[vm.prog.code[pc + 2].to_u64()]
+                pc += 3
+            },
+            OP_SETENV => {
+                let e = vm.env_at(fr, vm.prog.code[pc + 1])
+                vm.heap.objs[e].slots[vm.prog.code[pc + 2].to_u64()] = vm.stack[base + a]
+                pc += 3
+            },
+            OP_GETENVC => {
+                let e = vm.env_at(fr, vm.prog.code[pc + 1])
+                let v = vm.heap.objs[e].slots[vm.prog.code[pc + 2].to_u64()]
+                if v.is_hole() {
+                    vm.tdz_error(vm.prog.code[pc + 3])
+                    continue
+                }
+                vm.stack[base + a] = v
+                pc += 4
+            },
+            OP_SETENVC => {
+                let e = vm.env_at(fr, vm.prog.code[pc + 1])
+                let s = vm.prog.code[pc + 2].to_u64()
+                if vm.heap.objs[e].slots[s].is_hole() {
+                    vm.tdz_error(vm.prog.code[pc + 3])
+                    continue
+                }
+                vm.heap.objs[e].slots[s] = vm.stack[base + a]
+                pc += 4
+            },
+            OP_CHECKTDZ => {
+                if vm.stack[base + a].is_hole() {
+                    vm.tdz_error(vm.prog.code[pc + 1])
+                    continue
+                }
+                pc += 2
+            },
+            OP_PUSHENV => {
+                let parent = vm.frames[fr].env
+                let e = vm.new_env(parent, a)
+                vm.frames[fr].env = e
+                pc += 1
+            },
+            OP_POPENV => {
+                let e = vm.frames[fr].env.to_u64()
+                vm.frames[fr].env = vm.heap.objs[e].a.to_u32()
+                pc += 1
+            },
+            OP_COPYENV => {
+                let e = vm.frames[fr].env
+                let c = vm.copy_env(e)
+                vm.frames[fr].env = c
+                pc += 1
+            },
+            OP_GETGLOBAL => {
+                let v = vm.get_global(vm.prog.code[pc + 1], vm.prog.code[pc + 2], true)
+                vm.stack[base + a] = v
+                pc += 3
+            },
+            OP_TYPEOFGLOBAL => {
+                let v = vm.get_global(vm.prog.code[pc + 1], NONE, false)
+                vm.stack[base + a] = v
+                pc += 2
+            },
+            OP_SETGLOBAL => {
+                let v = vm.stack[base + a]
+                vm.set_global_op(vm.prog.code[pc + 1], v, vm.prog.code[pc + 2], vm.prog.code[pc + 3])
+                pc += 4
+            },
+            OP_GETPROP => {
+                let ov = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let icx = vm.prog.code[pc + 3].to_u64()
+                if ov.is_object() {
+                    let oi = ov.index().to_u64()
+                    let ic = vm.prog.ics[icx]
+                    if vm.heap.objs[oi].shape == ic.shape && !ic.acc {
+                        if ic.holder == NONE {
+                            vm.stack[base + a] = vm.heap.objs[oi].slots[ic.slot.to_u64()]
+                            pc += 4
+                            continue
+                        }
+                        if ic.epoch == vm.heap.epoch {
+                            vm.stack[base + a] = vm.heap.objs[ic.holder.to_u64()].slots[ic.slot.to_u64()]
+                            pc += 4
+                            continue
+                        }
+                    }
+                }
+                let v = vm.get_prop_ic(ov, vm.prog.code[pc + 2], icx.to_u32())
+                vm.stack[base + a] = v
+                pc += 4
+            },
+            OP_GETLEN => {
+                let ov = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                if ov.is_object() {
+                    let oi = ov.index().to_u64()
+                    if vm.heap.objs[oi].kind == K_ARRAY {
+                        vm.stack[base + a] = Value.num(vm.heap.objs[oi].elems.len().to_f64())
+                        pc += 4
+                        continue
+                    }
+                    let ic = vm.prog.ics[vm.prog.code[pc + 3].to_u64()]
+                    if vm.heap.objs[oi].shape == ic.shape && !ic.acc && ic.holder == NONE {
+                        vm.stack[base + a] = vm.heap.objs[oi].slots[ic.slot.to_u64()]
+                        pc += 4
+                        continue
+                    }
+                } else if ov.is_string() {
+                    vm.stack[base + a] = Value.num(vm.str_len(ov).to_f64())
+                    pc += 4
+                    continue
+                }
+                let v = vm.get_prop_ic(ov, AT_LENGTH, vm.prog.code[pc + 3])
+                vm.stack[base + a] = v
+                pc += 4
+            },
+            OP_SETPROP => {
+                let v = vm.stack[base + a]
+                let ov = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let icx = vm.prog.code[pc + 3].to_u64()
+                if ov.is_object() {
+                    let oi = ov.index().to_u64()
+                    let ic = vm.prog.ics[icx]
+                    if vm.heap.objs[oi].shape == ic.shape {
+                        if ic.holder == NONE {
+                            vm.heap.objs[oi].slots[ic.slot.to_u64()] = v
+                            pc += 4
+                            continue
+                        }
+                        if ic.epoch == vm.heap.epoch && (vm.heap.objs[oi].flags & (F_PROTO | F_NOEXT)) == 0 {
+                            vm.heap.objs[oi].slots.push(v)
+                            vm.heap.objs[oi].shape = ic.holder
+                            pc += 4
+                            continue
+                        }
+                    }
+                }
+                vm.put_prop_ic(ov, vm.prog.code[pc + 2], v, icx.to_u32(), strict)
+                pc += 4
+            },
+            OP_GETELEM => {
+                let ov = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let k = vm.stack[base + vm.prog.code[pc + 2].to_u64()]
+                if ov.is_object() && k.is_number() {
+                    let oi = ov.index().to_u64()
+                    let x = k.as_num()
+                    if vm.heap.objs[oi].kind == K_ARRAY && x >= 0.0 {
+                        let i = x.to_u64()
+                        if i.to_f64() == x && i < vm.heap.objs[oi].elems.len() {
+                            let e = vm.heap.objs[oi].elems[i]
+                            if !e.is_hole() {
+                                vm.stack[base + a] = e
+                                pc += 3
+                                continue
+                            }
+                        }
+                    }
+                }
+                let v = vm.get_elem(ov, k)
+                vm.stack[base + a] = v
+                pc += 3
+            },
+            OP_SETELEM => {
+                let v = vm.stack[base + a]
+                let ov = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let k = vm.stack[base + vm.prog.code[pc + 2].to_u64()]
+                vm.set_elem_mode(ov, k, v, strict)
+                pc += 3
+            },
+            OP_DEFPROP => {
+                let v = vm.stack[base + a]
+                let ov = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                vm.define_own(ov, vm.prog.code[pc + 2], v, vm.prog.code[pc + 3].to_u8())
+                pc += 4
+            },
+            OP_DEFELEM => {
+                let v = vm.stack[base + a]
+                let ov = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let k = vm.stack[base + vm.prog.code[pc + 2].to_u64()]
+                let key = vm.to_key(k)
+                if vm.has_exc { continue }
+                vm.define_own(ov, key, v, vm.prog.code[pc + 3].to_u8())
+                pc += 4
+            },
+            OP_DEFACCESSOR => {
+                let f = vm.stack[base + a]
+                let ov = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let k = vm.stack[base + vm.prog.code[pc + 2].to_u64()]
+                let key = vm.to_key(k)
+                if vm.has_exc { continue }
+                let attrs: u8 = A_C | (if vm.prog.code[pc + 4] != 0 { A_E } else { 0 })
+                if vm.prog.code[pc + 3] == 0 {
+                    vm.define_accessor_atom(ov, key, f, Value.undefined(), attrs)
+                } else {
+                    vm.define_accessor_atom(ov, key, Value.undefined(), f, attrs)
+                }
+                pc += 5
+            },
+            OP_DELPROP => {
+                let ov = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let r = vm.delete_value_prop(ov, vm.prog.code[pc + 2], vm.prog.code[pc + 3] != 0)
+                vm.stack[base + a] = Value.of_bool(r)
+                pc += 4
+            },
+            OP_DELELEM => {
+                let ov = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let k = vm.stack[base + vm.prog.code[pc + 2].to_u64()]
+                let key = vm.to_key(k)
+                if vm.has_exc { continue }
+                let r = vm.delete_value_prop(ov, key, vm.prog.code[pc + 3] != 0)
+                vm.stack[base + a] = Value.of_bool(r)
+                pc += 4
+            },
+            OP_GETSUPER => {
+                let home = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let k = vm.stack[base + vm.prog.code[pc + 2].to_u64()]
+                let th = vm.stack[base + vm.prog.code[pc + 3].to_u64()]
+                let v = vm.get_super(home, k, th)
+                vm.stack[base + a] = v
+                pc += 4
+            },
+            OP_ADD => {
+                let x = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let y = vm.stack[base + vm.prog.code[pc + 2].to_u64()]
+                if x.is_number() && y.is_number() {
+                    vm.stack[base + a] = Value.num(x.as_num() + y.as_num())
+                } else if x.is_string() && y.is_string() {
+                    let r = vm.concat(x, y)
+                    vm.stack[base + a] = r
+                } else {
+                    let r = vm.add_slow(x, y)
+                    vm.stack[base + a] = r
+                }
+                pc += 3
+            },
+            OP_ADDK | OP_SUBK | OP_MULK | OP_DIVK => {
+                let x = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let y = vm.prog.consts[vm.prog.code[pc + 2].to_u64()]
+                if x.is_number() {
+                    let p = x.as_num()
+                    let q = y.as_num()
+                    let r = if op == OP_ADDK { p + q } else if op == OP_SUBK { p - q } else if op == OP_MULK { p * q } else { p / q }
+                    vm.stack[base + a] = Value.num(r)
+                } else {
+                    let r = if op == OP_ADDK { vm.add_slow(x, y) } else { vm.arith(if op == OP_SUBK { OP_SUB } else if op == OP_MULK { OP_MUL } else { OP_DIV }, x, y) }
+                    if vm.has_exc { continue }
+                    vm.stack[base + a] = r
+                }
+                pc += 3
+            },
+            OP_SUB => {
+                let x = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let y = vm.stack[base + vm.prog.code[pc + 2].to_u64()]
+                if x.is_number() && y.is_number() {
+                    vm.stack[base + a] = Value.num(x.as_num() - y.as_num())
+                } else {
+                    let r = vm.arith(op, x, y)
+                    vm.stack[base + a] = r
+                }
+                pc += 3
+            },
+            OP_MUL => {
+                let x = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let y = vm.stack[base + vm.prog.code[pc + 2].to_u64()]
+                if x.is_number() && y.is_number() {
+                    vm.stack[base + a] = Value.num(x.as_num() * y.as_num())
+                } else {
+                    let r = vm.arith(op, x, y)
+                    vm.stack[base + a] = r
+                }
+                pc += 3
+            },
+            OP_DIV => {
+                let x = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let y = vm.stack[base + vm.prog.code[pc + 2].to_u64()]
+                if x.is_number() && y.is_number() {
+                    vm.stack[base + a] = Value.num(x.as_num() / y.as_num())
+                } else {
+                    let r = vm.arith(op, x, y)
+                    vm.stack[base + a] = r
+                }
+                pc += 3
+            },
+            OP_MOD | OP_POW | OP_BITAND | OP_BITOR | OP_BITXOR | OP_SHL | OP_SAR | OP_SHR => {
+                let x = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let y = vm.stack[base + vm.prog.code[pc + 2].to_u64()]
+                if x.is_number() && y.is_number() {
+                    vm.stack[base + a] = Value.num(arith_num(op, x.as_num(), y.as_num()))
+                } else {
+                    let r = vm.arith(op, x, y)
+                    vm.stack[base + a] = r
+                }
+                pc += 3
+            },
+            OP_EQ | OP_NE => {
+                let x = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let y = vm.stack[base + vm.prog.code[pc + 2].to_u64()]
+                let r = vm.loose_eq(x, y)
+                vm.stack[base + a] = Value.of_bool(if op == OP_EQ { r } else { !r })
+                pc += 3
+            },
+            OP_SEQ | OP_SNE => {
+                let x = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let y = vm.stack[base + vm.prog.code[pc + 2].to_u64()]
+                let r = if x.is_number() && y.is_number() { x.as_num() == y.as_num() } else { vm.strict_eq(x, y) }
+                vm.stack[base + a] = Value.of_bool(if op == OP_SEQ { r } else { !r })
+                pc += 3
+            },
+            OP_LT => {
+                let x = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let y = vm.stack[base + vm.prog.code[pc + 2].to_u64()]
+                let r = vm.op_lt(x, y)
+                vm.stack[base + a] = Value.of_bool(r)
+                pc += 3
+            },
+            OP_GT => {
+                let x = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let y = vm.stack[base + vm.prog.code[pc + 2].to_u64()]
+                let r = if x.is_number() && y.is_number() { x.as_num() > y.as_num() } else { vm.less(y, x, false) == 1 }
+                vm.stack[base + a] = Value.of_bool(r)
+                pc += 3
+            },
+            OP_LE => {
+                let x = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let y = vm.stack[base + vm.prog.code[pc + 2].to_u64()]
+                let r = vm.op_le(x, y)
+                vm.stack[base + a] = Value.of_bool(r)
+                pc += 3
+            },
+            OP_GE => {
+                let x = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let y = vm.stack[base + vm.prog.code[pc + 2].to_u64()]
+                let r = if x.is_number() && y.is_number() { x.as_num() >= y.as_num() } else { vm.less(x, y, true) == 0 }
+                vm.stack[base + a] = Value.of_bool(r)
+                pc += 3
+            },
+            OP_IN => {
+                let x = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let y = vm.stack[base + vm.prog.code[pc + 2].to_u64()]
+                let r = vm.op_in(x, y)
+                vm.stack[base + a] = Value.of_bool(r)
+                pc += 3
+            },
+            OP_INSTANCEOF => {
+                let x = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let y = vm.stack[base + vm.prog.code[pc + 2].to_u64()]
+                let r = vm.instance_of(x, y)
+                vm.stack[base + a] = Value.of_bool(r)
+                pc += 3
+            },
+            OP_NEG => {
+                let x = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let n = if x.is_number() { x.as_num() } else { vm.to_number(x) }
+                vm.stack[base + a] = Value.num(-n)
+                pc += 2
+            },
+            OP_NOT => {
+                let x = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                vm.stack[base + a] = Value.of_bool(!vm.truthy(x))
+                pc += 2
+            },
+            OP_BITNOT => {
+                let x = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let n = vm.to_int32(x)
+                vm.stack[base + a] = Value.num((n ^ -1).to_f64())
+                pc += 2
+            },
+            OP_TYPEOF => {
+                let x = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let t = vm.typeof_atom(x)
+                vm.stack[base + a] = vm.atom_str(t)
+                pc += 2
+            },
+            OP_TONUM => {
+                let x = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                if !x.is_number() {
+                    let n = vm.to_number(x)
+                    vm.stack[base + a] = Value.num(n)
+                } else {
+                    vm.stack[base + a] = x
+                }
+                pc += 2
+            },
+            OP_INC => {
+                let x = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let n = if x.is_number() { x.as_num() } else { vm.to_number(x) }
+                vm.stack[base + a] = Value.num(n + 1.0)
+                pc += 2
+            },
+            OP_DEC => {
+                let x = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let n = if x.is_number() { x.as_num() } else { vm.to_number(x) }
+                vm.stack[base + a] = Value.num(n - 1.0)
+                pc += 2
+            },
+            OP_JMP => {
+                let t = cs + vm.prog.code[pc + 1].to_u64()
+                if t <= pc && vm.gc_due() && vm.exec_depth <= 1 {
+                    vm.frames[fr].pc = t
+                    vm.collect()
+                }
+                pc = t
+            },
+            OP_JT => {
+                let x = vm.stack[base + a]
+                if x.bits == V_TRUE || (x.bits != V_FALSE && vm.truthy(x)) {
+                    let t = cs + vm.prog.code[pc + 1].to_u64()
+                    if t <= pc && vm.gc_due() && vm.exec_depth <= 1 {
+                        vm.frames[fr].pc = t
+                        vm.collect()
+                    }
+                    pc = t
+                } else {
+                    pc += 2
+                }
+            },
+            OP_JF => {
+                let x = vm.stack[base + a]
+                if x.bits == V_FALSE || (x.bits != V_TRUE && !vm.truthy(x)) {
+                    let t = cs + vm.prog.code[pc + 1].to_u64()
+                    if t <= pc && vm.gc_due() && vm.exec_depth <= 1 {
+                        vm.frames[fr].pc = t
+                        vm.collect()
+                    }
+                    pc = t
+                } else {
+                    pc += 2
+                }
+            },
+            OP_JNULLISH => {
+                let x = vm.stack[base + a]
+                if x.is_nullish() || x.is_hole() { pc = cs + vm.prog.code[pc + 1].to_u64() } else { pc += 2 }
+            },
+            OP_JNOTNULLISH => {
+                let x = vm.stack[base + a]
+                if !(x.is_nullish() || x.is_hole()) { pc = cs + vm.prog.code[pc + 1].to_u64() } else { pc += 2 }
+            },
+            OP_JUNDEF => {
+                let x = vm.stack[base + a]
+                if x.is_undefined() { pc = cs + vm.prog.code[pc + 1].to_u64() } else { pc += 2 }
+            },
+            OP_JNOTUNDEF => {
+                let x = vm.stack[base + a]
+                if !x.is_undefined() { pc = cs + vm.prog.code[pc + 1].to_u64() } else { pc += 2 }
+            },
+            OP_JLT | OP_JNLT => {
+                let x = vm.stack[base + a]
+                let y = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let r = if x.is_number() && y.is_number() { x.as_num() < y.as_num() } else { vm.op_lt(x, y) }
+                if vm.has_exc { continue }
+                if r == (op == OP_JLT) {
+                    let t = cs + vm.prog.code[pc + 2].to_u64()
+                    if t <= pc && vm.gc_due() && vm.exec_depth <= 1 {
+                        vm.frames[fr].pc = t
+                        vm.collect()
+                    }
+                    pc = t
+                } else {
+                    pc += 3
+                }
+            },
+            OP_JLE | OP_JNLE => {
+                let x = vm.stack[base + a]
+                let y = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let r = if x.is_number() && y.is_number() { x.as_num() <= y.as_num() } else { vm.op_le(x, y) }
+                if vm.has_exc { continue }
+                if r == (op == OP_JLE) {
+                    let t = cs + vm.prog.code[pc + 2].to_u64()
+                    if t <= pc && vm.gc_due() && vm.exec_depth <= 1 {
+                        vm.frames[fr].pc = t
+                        vm.collect()
+                    }
+                    pc = t
+                } else {
+                    pc += 3
+                }
+            },
+            OP_CALL | OP_CALLM => {
+                let b = vm.prog.code[pc + 1].to_u64()
+                let argc = vm.prog.code[pc + 2].to_u64()
+                let width: u64 = if op == OP_CALLM { 5 } else { 3 }
+                if op == OP_CALLM {
+                    let ov = vm.stack[base + b + 1]
+                    let icx = vm.prog.code[pc + 4].to_u64()
+                    let done = false
+                    if ov.is_object() {
+                        let oi = ov.index().to_u64()
+                        let ic = vm.prog.ics[icx]
+                        if vm.heap.objs[oi].shape == ic.shape && !ic.acc {
+                            if ic.holder == NONE {
+                                vm.stack[base + b] = vm.heap.objs[oi].slots[ic.slot.to_u64()]
+                                done = true
+                            } else if ic.epoch == vm.heap.epoch {
+                                vm.stack[base + b] = vm.heap.objs[ic.holder.to_u64()].slots[ic.slot.to_u64()]
+                                done = true
+                            }
+                        }
+                    }
+                    if !done {
+                        let m = vm.get_prop_ic(ov, vm.prog.code[pc + 3], icx.to_u32())
+                        if vm.has_exc { continue }
+                        vm.stack[base + b] = m
+                    }
+                }
+                let f = vm.stack[base + b]
+                if f.is_object() {
+                    let fo = f.index().to_u64()
+                    let fk = vm.heap.objs[fo].kind
+                    if fk == K_NATIVE {
+                        let id = vm.heap.objs[fo].a
+                        if id >= B_MATH && id < B_MATH + 35 {
+                            // Math functions run here, without a native call
+                            vm.frames[fr].pc = pc
+                            let r = vm.math_fast(id - B_MATH, base + b + 2, argc)
+                            if vm.has_exc { continue }
+                            vm.stack[base + a] = r
+                            pc += width
+                            continue
+                        }
+                    }
+                    if fk == K_CLOSURE && (vm.prog.funcs[vm.heap.objs[fo].a].flags & (FN_GEN | FN_ASYNC | FN_CTOR)) == 0 {
+                        vm.frames[fr].pc = pc + width
+                        if vm.gc_due() && vm.exec_depth <= 1 { vm.collect() }
+                        let u = Value.undefined()
+                        if vm.enter(f, base + b + 1, argc, base + a, 0, u) { reload = true }
+                        continue
+                    }
+                    if vm.is_callable_obj(f.index()) {
+                        vm.frames[fr].pc = pc
+                        let r = vm.call_at(base + b, argc, Value.undefined())
+                        if vm.has_exc { continue }
+                        vm.stack[base + a] = r
+                        pc += width
+                        continue
+                    }
+                }
+                vm.not_callable(fr, pc, op, b)
+            },
+            OP_MATH2 => {
+                let argc = vm.prog.code[pc + 3].to_u64()
+                let k = vm.prog.code[pc + 4].to_u64()
+                let x = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let y = vm.stack[base + vm.prog.code[pc + 2].to_u64()]
+                let m = vm.get_global(vm.prog.code[pc + 5], vm.prog.code[pc + 6], true)
+                if vm.has_exc { continue }
+                vm.frames[fr].pc = pc
+                let r = if m.bits == vm.math_obj.bits && vm.math_intact(k) {
+                    vm.math_fast2(k, x, y, argc)
+                } else {
+                    // Math or the function was replaced: an ordinary method call
+                    let f = vm.get_value_prop(m, vm.math_atom[k])
+                    if vm.has_exc { continue }
+                    if argc == 1 { vm.call_value(f, m, [x]) } else { vm.call_value(f, m, [x, y]) }
+                }
+                if vm.has_exc { continue }
+                vm.stack[base + a] = r
+                pc += 7
+            },
+            OP_GETELEMK => {
+                let ov = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let iv = vm.stack[base + vm.prog.code[pc + 2].to_u64()]
+                let kv = vm.prog.consts[vm.prog.code[pc + 3].to_u64()]
+                if iv.is_number() {
+                    let x = iv.as_num() + kv.as_num()
+                    if ov.is_object() {
+                        let oi = ov.index().to_u64()
+                        if vm.heap.objs[oi].kind == K_ARRAY && x >= 0.0 {
+                            let i = x.to_u64()
+                            if i.to_f64() == x && i < vm.heap.objs[oi].elems.len() {
+                                let e = vm.heap.objs[oi].elems[i]
+                                if !e.is_hole() {
+                                    vm.stack[base + a] = e
+                                    pc += 4
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                    let v = vm.get_elem(ov, Value.num(x))
+                    vm.stack[base + a] = v
+                    pc += 4
+                    continue
+                }
+                let key = vm.add_slow(iv, kv)
+                if vm.has_exc { continue }
+                let v = vm.get_elem(ov, key)
+                vm.stack[base + a] = v
+                pc += 4
+            },
+            OP_MATHCALL => {
+                let b = vm.prog.code[pc + 1].to_u64()
+                let argc = vm.prog.code[pc + 2].to_u64()
+                let k = vm.prog.code[pc + 3].to_u64()
+                let m = vm.get_global(vm.prog.code[pc + 4], vm.prog.code[pc + 5], true)
+                if vm.has_exc { continue }
+                vm.frames[fr].pc = pc
+                if m.bits == vm.math_obj.bits && vm.math_intact(k) {
+                    let r = vm.math_fast(k, base + b + 2, argc)
+                    if vm.has_exc { continue }
+                    vm.stack[base + a] = r
+                    pc += 6
+                    continue
+                }
+                // Math or the function was replaced: an ordinary method call
+                let f = vm.get_value_prop(m, vm.math_atom[k])
+                if vm.has_exc { continue }
+                vm.stack[base + b] = f
+                vm.stack[base + b + 1] = m
+                if !f.is_object() || !vm.is_callable_obj(f.index()) {
+                    vm.not_callable(fr, pc, OP_CALLM, b)
+                    continue
+                }
+                let r = vm.call_at(base + b, argc, Value.undefined())
+                if vm.has_exc { continue }
+                vm.stack[base + a] = r
+                pc += 6
+            },
+            OP_CALLSPREAD => {
+                let b = vm.prog.code[pc + 1].to_u64()
+                let argc = vm.spread_args(base + b + 2)
+                if vm.has_exc { continue }
+                let f = vm.stack[base + b]
+                if !f.is_object() || !vm.is_callable_obj(f.index()) {
+                    vm.not_callable(fr, pc, op, b)
+                    continue
+                }
+                vm.frames[fr].pc = pc
+                let r = vm.call_at(base + b, argc, Value.undefined())
+                if vm.has_exc { continue }
+                vm.stack[base + a] = r
+                pc += 2
+            },
+            OP_NEW | OP_NEWSPREAD => {
+                let b = vm.prog.code[pc + 1].to_u64()
+                let argc = if op == OP_NEW { vm.prog.code[pc + 2].to_u64() } else { vm.spread_args(base + b + 2) }
+                if vm.has_exc { continue }
+                let width: u64 = if op == OP_NEW { 3 } else { 2 }
+                let f = vm.stack[base + b]
+                if !vm.is_constructor(f) {
+                    vm.not_constructor(f)
+                    continue
+                }
+                let fo = f.index().to_u64()
+                if vm.heap.objs[fo].kind == K_CLOSURE {
+                    let fl = vm.prog.funcs[vm.heap.objs[fo].a].flags
+                    if (fl & FN_DERIVED) != 0 {
+                        vm.stack[base + b + 1] = Value.hole()
+                    } else {
+                        let p = vm.proto_from_nt(f, PR_OBJECT)
+                        if vm.has_exc { continue }
+                        let o = vm.new_object_with_proto(p)
+                        vm.stack[base + b + 1] = o
+                    }
+                    vm.frames[fr].pc = pc + width
+                    if vm.enter(f, base + b + 1, argc, base + a, FR_CONSTRUCT, f) { reload = true }
+                    continue
+                }
+                vm.frames[fr].pc = pc
+                let r = vm.construct_at(base + b, argc, f)
+                if vm.has_exc { continue }
+                vm.stack[base + a] = r
+                pc += width
+            },
+            OP_SUPERCALL | OP_SUPERCALLSPREAD => {
+                let b = vm.prog.code[pc + 1].to_u64()
+                let argc = if op == OP_SUPERCALL { vm.prog.code[pc + 2].to_u64() } else { vm.spread_args(base + b + 2) }
+                if vm.has_exc { continue }
+                let width: u64 = if op == OP_SUPERCALL { 3 } else { 2 }
+                let callee = vm.stack[base + b]
+                let nt = vm.stack[base + b + 1]
+                let parent = vm.heap.proto_of(callee.index())
+                if !vm.is_constructor(parent) {
+                    let _ = vm.type_error("Super constructor ${vm.to_str(parent)} of anonymous class is not a constructor")
+                    continue
+                }
+                vm.stack[base + b] = parent
+                let po = parent.index().to_u64()
+                if vm.heap.objs[po].kind == K_CLOSURE {
+                    let fl = vm.prog.funcs[vm.heap.objs[po].a].flags
+                    if (fl & FN_DERIVED) != 0 {
+                        vm.stack[base + b + 1] = Value.hole()
+                    } else {
+                        let p = vm.proto_from_nt(nt, PR_OBJECT)
+                        if vm.has_exc { continue }
+                        let o = vm.new_object_with_proto(p)
+                        vm.stack[base + b + 1] = o
+                    }
+                    vm.frames[fr].pc = pc + width
+                    if vm.enter(parent, base + b + 1, argc, base + a, FR_CONSTRUCT, nt) { reload = true }
+                    continue
+                }
+                vm.frames[fr].pc = pc
+                let r = vm.construct_at(base + b, argc, nt)
+                if vm.has_exc { continue }
+                vm.stack[base + a] = r
+                pc += width
+            },
+            OP_RET | OP_RETUNDEF => {
+                let v = if op == OP_RET { vm.stack[base + a] } else { Value.undefined() }
+                let flags = vm.frames[fr].flags
+                if (flags & FR_CONSTRUCT) != 0 && !v.is_object() {
+                    v = vm.stack[base]
+                    if v.is_hole() {
+                        let _ = vm.reference_error("Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
+                        continue
+                    }
+                }
+                let h = vm.frames[fr].handlers.to_u64()
+                if vm.handlers.len() > h { vm.handlers.truncate(h) }
+                let dst = vm.frames[fr].dst
+                if fr == stop {
+                    if (flags & FR_GEN) != 0 { vm.gen_finish(fr, v) }
+                    vm.frames.truncate(fr)
+                    return v
+                }
+                vm.frames.truncate(fr)
+                vm.stack[dst] = v
+                reload = true
+            },
+            OP_CLOSURE => {
+                let env = vm.frames[fr].env
+                let f = vm.new_closure(vm.prog.code[pc + 1], env)
+                vm.stack[base + a] = f
+                pc += 2
+            },
+            OP_NEWOBJ => {
+                let o = vm.new_object()
+                vm.stack[base + a] = o
+                pc += 1
+            },
+            OP_NEWARR => {
+                let o = vm.new_array()
+                vm.stack[base + a] = o
+                pc += 2
+            },
+            OP_ARRPUSH => {
+                let arr = vm.stack[base + a].index().to_u64()
+                let v = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                vm.heap.objs[arr].elems.push(v)
+                pc += 2
+            },
+            OP_ARRHOLE => {
+                let arr = vm.stack[base + a].index().to_u64()
+                vm.heap.objs[arr].elems.push(Value.hole())
+                pc += 1
+            },
+            OP_ARRSPREAD => {
+                let arr = vm.stack[base + a]
+                let v = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                vm.spread_into(arr, v)
+                pc += 2
+            },
+            OP_OBJSPREAD => {
+                let o = vm.stack[base + a]
+                let v = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let none: Vec<u32> = []
+                vm.copy_data_props(o, v, none)
+                pc += 2
+            },
+            OP_COPYREST => {
+                let src = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let kb = vm.prog.code[pc + 2].to_u64()
+                let n = vm.prog.code[pc + 3].to_u64()
+                let ex: Vec<u32> = []
+                for i in 0..n {
+                    let kv = vm.stack[base + kb + i]
+                    let key = vm.to_key(kv)
+                    ex.push(key)
+                }
+                let o = vm.new_object()
+                vm.copy_data_props(o, src, ex)
+                vm.stack[base + a] = o
+                pc += 4
+            },
+            OP_THROW => {
+                let v = vm.stack[base + a]
+                let _ = vm.throw_value(v)
+            },
+            OP_THROWERR => {
+                if a == 1 {
+                    let _ = vm.type_error("Assignment to constant variable.")
+                } else {
+                    let _ = vm.type_error("${vm.heap.atom_text(vm.prog.code[pc + 1])} is not valid here")
+                }
+            },
+            OP_TRY => {
+                let env = vm.frames[fr].env
+                vm.handlers.push(Handler { frame: fr.to_u32(), pc: cs + vm.prog.code[pc + 1].to_u64(), env })
+                pc += 2
+            },
+            OP_ENDTRY => {
+                let n = vm.handlers.len()
+                if n > 0 { vm.handlers.truncate(n - 1) }
+                pc += 1
+            },
+            OP_CATCH => {
+                vm.stack[base + a] = vm.exc
+                vm.exc = Value.undefined()
+                pc += 1
+            },
+            OP_ITERINIT => {
+                let src = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                vm.iter_init(base + a, src, vm.prog.code[pc + 2] != 0)
+                pc += 3
+            },
+            OP_ITERNEXT => {
+                let it = base + a
+                let nx = vm.stack[it + 1]
+                if nx.is_number() {
+                    // array fast path
+                    let arr = vm.stack[it].index().to_u64()
+                    let i = nx.as_num().to_u64()
+                    if i < vm.heap.objs[arr].elems.len() {
+                        let e = vm.heap.objs[arr].elems[i]
+                        vm.stack[base + vm.prog.code[pc + 1].to_u64()] = if e.is_hole() { Value.undefined() } else { e }
+                        vm.stack[it + 1] = Value.num((i + 1).to_f64())
+                        pc += 3
+                    } else {
+                        vm.stack[it + 2] = Value { bits: V_TRUE }
+                        pc = cs + vm.prog.code[pc + 2].to_u64()
+                    }
+                    continue
+                }
+                let v = vm.iter_step(it)
+                if vm.has_exc { continue }
+                if v.is_hole() {
+                    pc = cs + vm.prog.code[pc + 2].to_u64()
+                } else {
+                    vm.stack[base + vm.prog.code[pc + 1].to_u64()] = v
+                    pc += 3
+                }
+            },
+            OP_ANEXT => {
+                let it = base + vm.prog.code[pc + 1].to_u64()
+                vm.frames[fr].pc = pc
+                let r = vm.call_value(vm.stack[it + 1], vm.stack[it], [])
+                if vm.has_exc {
+                    vm.stack[it + 2] = Value { bits: V_TRUE }
+                    continue
+                }
+                vm.stack[base + a] = r
+                pc += 2
+            },
+            OP_ARESULT => {
+                let it = base + a
+                let ri = base + vm.prog.code[pc + 1].to_u64()
+                let r = vm.stack[ri]
+                if !r.is_object() {
+                    vm.stack[it + 2] = Value { bits: V_TRUE }
+                    let _ = vm.type_error("Iterator result ${vm.to_str(r)} is not an object")
+                    continue
+                }
+                let d = vm.get_prop(r, AT_DONE, r)
+                if vm.has_exc { continue }
+                if vm.truthy(d) {
+                    vm.stack[it + 2] = Value { bits: V_TRUE }
+                    pc = cs + vm.prog.code[pc + 2].to_u64()
+                    continue
+                }
+                let v = vm.get_prop(r, AT_VALUE, r)
+                if vm.has_exc { continue }
+                vm.stack[ri] = v
+                pc += 3
+            },
+            OP_ITERVAL => {
+                let v = vm.iter_step(base + a)
+                if vm.has_exc { continue }
+                vm.stack[base + vm.prog.code[pc + 1].to_u64()] = if v.is_hole() { Value.undefined() } else { v }
+                pc += 2
+            },
+            OP_ITERREST => {
+                let arr = vm.new_array()
+                loop {
+                    let v = vm.iter_step(base + a)
+                    if vm.has_exc || v.is_hole() { break }
+                    vm.heap.objs[arr.index().to_u64()].elems.push(v)
+                }
+                if vm.has_exc { continue }
+                vm.stack[base + vm.prog.code[pc + 1].to_u64()] = arr
+                pc += 2
+            },
+            OP_ITERCLOSE => {
+                vm.iter_close(base + a)
+                pc += 1
+            },
+            OP_FORININIT => {
+                let src = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let o = vm.forin_init(src)
+                vm.stack[base + a] = o
+                vm.stack[base + a + 1] = Value.num(0.0)
+                pc += 2
+            },
+            OP_FORINNEXT => {
+                let v = vm.forin_next(base + a)
+                if v.is_hole() {
+                    pc = cs + vm.prog.code[pc + 2].to_u64()
+                } else {
+                    vm.stack[base + vm.prog.code[pc + 1].to_u64()] = v
+                    pc += 3
+                }
+            },
+            OP_REST => {
+                let from = vm.prog.code[pc + 1].to_u64()
+                let fi = vm.frames[fr].func.to_u64()
+                let ar = vm.prog.funcs[fi].argsreg.to_u64()
+                let args = vm.stack[base + ar].index().to_u64()
+                let arr = vm.new_array()
+                let n = vm.heap.objs[args].elems.len()
+                let i = from
+                while i < n {
+                    let v = vm.heap.objs[args].elems[i]
+                    vm.heap.objs[arr.index().to_u64()].elems.push(v)
+                    i += 1
+                }
+                vm.stack[base + a] = arr
+                pc += 2
+            },
+            OP_YIELD | OP_AWAIT | OP_YIELDSTAR => {
+                let v = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                vm.frames[fr].pc = pc + 2
+                if op == OP_YIELDSTAR {
+                    vm.frames[fr].pc = pc
+                    if !vm.yield_star(fr, a, v) {
+                        if vm.has_exc { continue }
+                        // the delegate finished: its value is in r[a]
+                        pc += 2
+                        continue
+                    }
+                    let inner = vm.stack[base + a]
+                    let r = vm.suspend(fr, op, a, inner)
+                    return r
+                }
+                let r = vm.suspend(fr, op, a, v)
+                return r
+            },
+            OP_RESUMEMODE => {
+                vm.stack[base + a] = Value.of_bool(vm.resume_return)
+                vm.resume_return = false
+                pc += 1
+            },
+            OP_TEMPLATE => {
+                let t = vm.template_object(vm.prog.code[pc + 1])
+                vm.stack[base + a] = t
+                pc += 2
+            },
+            OP_REGEX => {
+                let r = vm.new_regexp_atoms(vm.prog.code[pc + 1], vm.prog.code[pc + 2])
+                if vm.has_exc { continue }
+                vm.stack[base + a] = r
+                pc += 3
+            },
+            OP_CONCAT => {
+                let p = vm.prog.code[pc + 1].to_u64()
+                let n = vm.prog.code[pc + 2].to_u64()
+                let total: u64 = 0
+                for i in 0..n { total += vm.heap.strs[vm.stack[base + p + i].index().to_u64()].units.len() }
+                let u: Vec<u16> = Vec.with_capacity(total)
+                for i in 0..n {
+                    let s = vm.stack[base + p + i].index().to_u64()
+                    for x in vm.heap.strs[s].units { u.push(x) }
+                }
+                vm.stack[base + a] = vm.str_val(move u)
+                pc += 3
+            },
+            OP_TOSTR => {
+                let x = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                if x.is_string() {
+                    vm.stack[base + a] = x
+                } else {
+                    if x.is_symbol() {
+                        let _ = vm.type_error("Cannot convert a Symbol value to a string")
+                        continue
+                    }
+                    let s = vm.to_string_val(x)
+                    vm.stack[base + a] = s
+                }
+                pc += 2
+            },
+            OP_TOKEY => {
+                let x = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                if !x.is_string() && !x.is_symbol() {
+                    let k = vm.to_key(x)
+                    if vm.has_exc { continue }
+                    vm.stack[base + a] = vm.key_val(k)
+                } else {
+                    vm.stack[base + a] = x
+                }
+                pc += 2
+            },
+            OP_CLASS => {
+                let ctor = vm.stack[base + a]
+                let h = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let p = vm.make_class(ctor, h)
+                if vm.has_exc { continue }
+                vm.stack[base + vm.prog.code[pc + 2].to_u64()] = p
+                pc += 3
+            },
+            OP_SETHOME => {
+                let f = vm.stack[base + a].index().to_u64()
+                let h = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                vm.heap.objs[f].c = h.bits
+                pc += 2
+            },
+            OP_NEWTARGET => {
+                vm.stack[base + a] = vm.frames[fr].new_target
+                pc += 1
+            },
+            OP_HOME => {
+                let f = vm.stack[base - 1].index().to_u64()
+                let h = vm.heap.objs[f].c
+                vm.stack[base + a] = if h == 0 { Value.undefined() } else { Value { bits: h } }
+                pc += 1
+            },
+            OP_CALLEE => {
+                vm.stack[base + a] = vm.stack[base - 1]
+                pc += 1
+            },
+            OP_NEWSYM => {
+                let d = vm.heap.atoms[vm.prog.code[pc + 1].to_u64()].str
+                let s = vm.heap.new_symbol(d)
+                vm.stack[base + a] = Value.sym_ref(s)
+                pc += 2
+            },
+            OP_INITFIELDS => {
+                let target = vm.stack[base + a]
+                let callee = vm.stack[base - 1]
+                vm.frames[fr].pc = pc
+                vm.init_fields(callee, target)
+                pc += 1
+            },
+            OP_SETFIELDS => {
+                let c = vm.stack[base + a].index().to_u64()
+                let arr = vm.stack[base + vm.prog.code[pc + 1].to_u64()].index().to_u64()
+                let e = vm.heap.objs[arr].elems.clone()
+                vm.heap.objs[c].elems = e
+                pc += 2
+            },
+            OP_DEFINEFIELD => {
+                let v = vm.stack[base + a]
+                let ov = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                let k = vm.stack[base + vm.prog.code[pc + 2].to_u64()]
+                let key = vm.to_key(k)
+                vm.define_own(ov, key, v, A_DATA)
+                pc += 3
+            },
+            OP_SETPROTO => {
+                let o = vm.stack[base + a]
+                let p = vm.stack[base + vm.prog.code[pc + 1].to_u64()]
+                if p.is_object() || p.is_null() { vm.heap.set_proto(o.index(), p) }
+                pc += 2
+            },
+            OP_THISCHECK => {
+                if vm.stack[base + a].is_hole() {
+                    let _ = vm.reference_error("Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
+                    continue
+                }
+                pc += 1
+            },
+            OP_TOOBJ => {
+                let x = vm.stack[base + a]
+                if x.is_nullish() || x.is_hole() {
+                    let what = if x.is_null() { "null" } else { "undefined" }
+                    let _ = vm.type_error("Cannot destructure '$what' as it is $what.")
+                    continue
+                }
+                pc += 1
+            },
+            OP_DEBUGGER | OP_NOP => {
+                pc += 1
+            },
+            _ => {
+                let _ = vm.type_error("internal: unknown opcode $op")
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------- helpers for exec
+
+/// Moves to the innermost handler at or above frame `stop`. False when there is none:
+/// the frames down to `stop` are dropped.
+pub fn Vm.catch_exc<H>(mut vm: Vm<H>, stop: u64) -> bool {
+    let n = vm.handlers.len()
+    if n > 0 && vm.handlers[n - 1].frame.to_u64() >= stop {
+        let h = vm.handlers[n - 1]
+        vm.handlers.truncate(n - 1)
+        let f = h.frame.to_u64()
+        vm.frames.truncate(f + 1)
+        vm.frames[f].pc = h.pc
+        vm.frames[f].env = h.env
+        vm.has_exc = false
+        return true
+    }
+    let hb = vm.frames[stop].handlers.to_u64()
+    if vm.handlers.len() > hb { vm.handlers.truncate(hb) }
+    let gen = (vm.frames[stop].flags & FR_GEN) != 0
+    if gen { vm.gen_abort(stop) }
+    vm.frames.truncate(stop)
+    false
+}
+
+/// The environment d levels up from the frame's current one.
+pub fn Vm.env_at<H>(vm: Vm<H>, fr: u64, d: u32) -> u64 {
+    let e = vm.frames[fr].env.to_u64()
+    let i: u32 = 0
+    while i < d {
+        e = vm.heap.objs[e].a
+        i += 1
+    }
+    e
+}
+
+pub fn Vm.new_env<H>(mut vm: Vm<H>, parent: u32, n: u64) -> u32 {
+    let e = vm.heap.alloc(K_ENV, 0)
+    let ei = e.to_u64()
+    vm.heap.objs[ei].a = parent.to_u64()
+    vm.heap.objs[ei].slots.clear()
+    for i in 0..n { vm.heap.objs[ei].slots.push(Value.undefined()) }
+    e
+}
+
+pub fn Vm.copy_env<H>(mut vm: Vm<H>, e: u32) -> u32 {
+    let ei = e.to_u64()
+    let c = vm.heap.alloc(K_ENV, 0)
+    let s = vm.heap.objs[ei].slots.clone()
+    let parent = vm.heap.objs[ei].a
+    vm.heap.objs[c.to_u64()].a = parent
+    vm.heap.objs[c.to_u64()].slots = s
+    c
+}
+
+pub fn Vm.tdz_error<H>(mut vm: Vm<H>, name: u32) {
+    let _ = vm.reference_error("Cannot access '${vm.heap.atom_text(name)}' before initialization")
+}
+
+/// Global lookup: top-level lexical bindings first, then the global object.
+pub fn Vm.get_global<H>(mut vm: Vm<H>, name: u32, ic: u32, throws: bool) -> Value {
+    let lex = Value { bits: vm.global_lex.bits }
+    let g = Value { bits: vm.global.bits }
+    let li = lex.index().to_u64()
+    let gi = g.index()
+    if ic != NONE {
+        let e = vm.prog.ics[ic.to_u64()]
+        if e.holder == 1 && vm.heap.objs[gi.to_u64()].shape == e.shape && vm.heap.objs[li].shape == e.epoch {
+            return vm.heap.objs[gi.to_u64()].slots[e.slot.to_u64()]
+        }
+        // a top-level let/const/class: valid while no lexical binding is added
+        if e.holder == 2 && vm.heap.objs[li].shape == e.shape {
+            let v = vm.heap.objs[li].slots[e.slot.to_u64()]
+            if !v.is_hole() { return v }
+        }
+    }
+    let ls = vm.heap.shape_find(vm.heap.objs[li].shape, name)
+    if ls != NONE {
+        let v = vm.heap.objs[li].slots[ls.to_u64()]
+        if ic != NONE && !vm.heap.shapes[vm.heap.objs[li].shape.to_u64()].dict {
+            vm.prog.ics[ic.to_u64()] = IC { shape: vm.heap.objs[li].shape, slot: ls, holder: 2 }
+        }
+        if v.is_hole() {
+            vm.tdz_error(name)
+            return Value.undefined()
+        }
+        return v
+    }
+    let s = vm.own_slot(gi, name)
+    if s != NONE && (vm.slot_attrs(gi, s) & A_ACC) == 0 {
+        let gs = vm.heap.objs[gi.to_u64()].shape
+        if ic != NONE && !vm.heap.shapes[gs.to_u64()].dict {
+            let lsh = vm.heap.objs[li].shape
+            vm.prog.ics[ic.to_u64()] = IC { shape: gs, slot: s, holder: 1, epoch: lsh }
+        }
+        return vm.heap.objs[gi.to_u64()].slots[s.to_u64()]
+    }
+    if vm.has_property(g, name) { return vm.get_prop(g, name, g) }
+    if throws { vm.reference_error("${vm.heap.atom_text(name)} is not defined") }
+    Value.undefined()
+}
+
+/// SETGLOBAL: mode 0 sloppy assign, 1 strict assign, 2 define var/function, 3 declare var,
+/// 4 initialize a top-level lexical binding.
+pub fn Vm.set_global_op<H>(mut vm: Vm<H>, name: u32, v: Value, mode: u32, ic: u32) {
+    let lex = Value { bits: vm.global_lex.bits }
+    let g = Value { bits: vm.global.bits }
+    let li = lex.index()
+    if mode == 4 {
+        let s = vm.heap.shape_find(vm.heap.objs[li.to_u64()].shape, name)
+        if s == NONE {
+            vm.heap.add_prop(li, name, v, A_W)
+        } else {
+            vm.heap.objs[li.to_u64()].slots[s.to_u64()] = v
+        }
+        return
+    }
+    if mode == 2 {
+        vm.define_own(g, name, v, A_W | A_E)
+        return
+    }
+    if mode == 3 {
+        if !vm.has_own(g.index(), name) { vm.define_own(g, name, Value.undefined(), A_W | A_E) }
+        return
+    }
+    let ls = vm.heap.shape_find(vm.heap.objs[li.to_u64()].shape, name)
+    if ls != NONE {
+        if vm.heap.objs[li.to_u64()].slots[ls.to_u64()].is_hole() {
+            vm.tdz_error(name)
+            return
+        }
+        vm.heap.objs[li.to_u64()].slots[ls.to_u64()] = v
+        return
+    }
+    if mode == 1 && !vm.has_property(g, name) {
+        let _ = vm.reference_error("${vm.heap.atom_text(name)} is not defined")
+        return
+    }
+    vm.put_prop(g, name, v, g, mode == 1)
+}
+
+pub fn Vm.delete_value_prop<H>(mut vm: Vm<H>, ov: Value, key: u32, strict: bool) -> bool {
+    if ov.is_nullish() || ov.is_hole() {
+        let _ = vm.type_error("Cannot convert undefined or null to object")
+        return false
+    }
+    if !ov.is_object() { return true }
+    vm.delete_prop(ov, key, strict)
+}
+
+pub fn Vm.get_super<H>(mut vm: Vm<H>, home: Value, k: Value, th: Value) -> Value {
+    if !home.is_object() { return Value.undefined() }
+    let p = vm.heap.proto_of(home.index())
+    let key = vm.to_key(k)
+    if vm.has_exc || !p.is_object() { return Value.undefined() }
+    vm.get_prop(p, key, th)
+}
+
+pub fn Vm.op_in<H>(mut vm: Vm<H>, k: Value, o: Value) -> bool {
+    if !o.is_object() {
+        let _ = vm.type_error("Cannot use 'in' operator to search for '${vm.to_str(k)}' in ${vm.to_str(o)}")
+        return false
+    }
+    let key = vm.to_key(k)
+    if vm.has_exc { return false }
+    vm.has_property(o, key)
+}
+
+pub fn Vm.instance_of<H>(mut vm: Vm<H>, x: Value, c: Value) -> bool {
+    if !c.is_object() {
+        let _ = vm.type_error("Right-hand side of 'instanceof' is not callable")
+        return false
+    }
+    let h = vm.get_prop(c, SYM_HAS_INSTANCE, c)
+    if vm.has_exc { return false }
+    if !h.is_nullish() && h.bits != vm.orig_has_instance.bits {
+        let r = vm.call_value(h, c, [x])
+        return vm.truthy(r)
+    }
+    if !vm.is_callable_obj(c.index()) {
+        let _ = vm.type_error("Right-hand side of 'instanceof' is not callable")
+        return false
+    }
+    vm.ordinary_has_instance(c, x)
+}
+
+pub fn Vm.ordinary_has_instance<H>(mut vm: Vm<H>, c: Value, x: Value) -> bool {
+    let co = c.index().to_u64()
+    if vm.heap.objs[co].kind == K_BOUND {
+        let t = Value { bits: vm.heap.objs[co].a }
+        return vm.instance_of(x, t)
+    }
+    if !x.is_object() { return false }
+    let p = vm.get_prop(c, AT_PROTOTYPE, c)
+    if vm.has_exc { return false }
+    if !p.is_object() {
+        let _ = vm.type_error("Function has non-object prototype '${vm.to_str(p)}' in instanceof check")
+        return false
+    }
+    let o = vm.heap.proto_of(x.index())
+    while o.is_object() {
+        if o.bits == p.bits { return true }
+        o = vm.heap.proto_of(o.index())
+    }
+    false
+}
+
+/// Spreads the array at stack[at] into the stack from `at`; gives the count.
+pub fn Vm.spread_args<H>(mut vm: Vm<H>, at: u64) -> u64 {
+    let arr = vm.stack[at].index().to_u64()
+    let n = vm.heap.objs[arr].elems.len()
+    if at + n + 16 >= STACK_SIZE {
+        let _ = vm.stack_overflow()
+        return 0
+    }
+    for i in 0..n {
+        let v = vm.heap.objs[arr].elems[i]
+        vm.stack[at + i] = if v.is_hole() { Value.undefined() } else { v }
+    }
+    if vm.sp < at + n { vm.sp = at + n }
+    n
+}
+
+/// Appends the values of an iterable to an array.
+pub fn Vm.spread_into<H>(mut vm: Vm<H>, arr: Value, v: Value) {
+    let ai = arr.index().to_u64()
+    if v.is_object() && vm.heap.objs[v.index().to_u64()].kind == K_ARRAY && vm.array_iter_pristine(v) {
+        let vi = v.index().to_u64()
+        let n = vm.heap.objs[vi].elems.len()
+        for i in 0..n {
+            let e = vm.heap.objs[vi].elems[i]
+            vm.heap.objs[ai].elems.push(if e.is_hole() { Value.undefined() } else { e })
+        }
+        return
+    }
+    let it = vm.sp
+    vm.sp += 3
+    vm.iter_init(it, v, false)
+    if !vm.has_exc {
+        loop {
+            let x = vm.iter_step(it)
+            if vm.has_exc || x.is_hole() { break }
+            vm.heap.objs[ai].elems.push(x)
+        }
+    }
+    vm.sp = it
+}
+
+/// Copies own enumerable properties of src to o, except the keys in `except`.
+pub fn Vm.copy_data_props<H>(mut vm: Vm<H>, o: Value, src: Value, except: [u32]) {
+    if src.is_nullish() || src.is_hole() { return }
+    if src.is_string() {
+        let n = vm.str_len(src)
+        for i in 0..n {
+            let c = vm.char_at(src, i)
+            let k = vm.index_atom(i)
+            vm.define_own(o, k, c, A_DATA)
+        }
+        return
+    }
+    if !src.is_object() { return }
+    let keys = vm.own_keys(src, false, true)
+    for k in keys {
+        let skip = false
+        for e in except { if e == k { skip = true } }
+        if skip { continue }
+        if !vm.own_enumerable(src.index(), k) { continue }
+        let v = vm.get_prop(src, k, src)
+        if vm.has_exc { return }
+        vm.define_own(o, k, v, A_DATA)
+    }
+}
+
+pub fn Vm.not_callable<H>(mut vm: Vm<H>, fr: u64, pc: u64, op: u32, b: u64) {
+    let base = vm.frames[fr].base
+    let f = vm.stack[base + b]
+    if op == OP_CALLM {
+        let name = vm.heap.atom_text(vm.prog.code[pc + 3])
+        let ov = vm.stack[base + b + 1]
+        let _ = vm.type_error("${vm.callee_text(ov)}.$name is not a function")
+        return
+    }
+    let _ = vm.type_error("${vm.callee_text(f)} is not a function")
+}
+
+pub fn Vm.not_constructor<H>(mut vm: Vm<H>, f: Value) {
+    let _ = vm.type_error("${vm.callee_text(f)} is not a constructor")
+}
+
+/// A short description of a value as V8 prints it in call errors.
+pub fn Vm.callee_text<H>(mut vm: Vm<H>, v: Value) -> str {
+    if v.is_string() { return "\"${vm.to_str(v)}\"" }
+    if v.is_object() {
+        if vm.is_callable_obj(v.index()) { return "function" }
+        if vm.heap.objs[v.index().to_u64()].kind == K_ARRAY { return "object" }
+        return "#<${vm.class_name_of(v)}>"
+    }
+    vm.describe_short(v)
+}
+
+pub fn Vm.class_name_of<H>(mut vm: Vm<H>, v: Value) -> str {
+    let c = vm.constructor_name(v)
+    if c.len() > 0 { c } else { "Object" }
+}
+
+/// OP_CLASS: links the constructor with its parent and makes the prototype object.
+pub fn Vm.make_class<H>(mut vm: Vm<H>, ctor: Value, heritage: Value) -> Value {
+    let ci = ctor.index()
+    let proto_parent = Value.null()
+    if heritage.is_hole() {
+        proto_parent = vm.protos[PR_OBJECT]
+    } else if !heritage.is_null() {
+        if !vm.is_constructor(heritage) {
+            let _ = vm.type_error("Class extends value ${vm.describe_short(heritage)} is not a constructor or null")
+            return Value.undefined()
+        }
+        let pp = vm.get_prop(heritage, AT_PROTOTYPE, heritage)
+        if vm.has_exc { return Value.undefined() }
+        if !pp.is_object() && !pp.is_null() {
+            let _ = vm.type_error("Class extends value does not have valid prototype property ${vm.to_str(pp)}")
+            return Value.undefined()
+        }
+        proto_parent = pp
+        vm.heap.set_proto(ci, heritage)
+    }
+    let proto = vm.new_object_with_proto(proto_parent)
+    vm.heap.mark_proto(proto)
+    vm.heap.add_prop(proto.index(), AT_CONSTRUCTOR, ctor, A_W | A_C)
+    vm.materialize(ci)
+    vm.define_own(ctor, AT_PROTOTYPE, proto, 0)
+    proto
+}
+
+/// Runs the field initializers of class constructor `callee` on `target`.
+pub fn Vm.init_fields<H>(mut vm: Vm<H>, callee: Value, target: Value) {
+    if !callee.is_object() { return }
+    let ci = callee.index().to_u64()
+    if vm.heap.objs[ci].kind != K_CLOSURE { return }
+    let n = vm.heap.objs[ci].elems.len()
+    let i: u64 = 0
+    while i + 1 < n {
+        let k = vm.heap.objs[ci].elems[i]
+        let f = vm.heap.objs[ci].elems[i + 1]
+        let v = if f.is_object() { vm.call_value(f, target, []) } else { Value.undefined() }
+        if vm.has_exc { return }
+        let key = vm.to_key(k)
+        vm.define_own(target, key, v, A_DATA)
+        i += 2
+    }
+}
+
+/// The frozen strings array of a tagged template site.
+pub fn Vm.template_object<H>(mut vm: Vm<H>, site: u32) -> Value {
+    let si = site.to_u64()
+    let c = vm.prog.templates[si].cache
+    if !c.is_undefined() { return c }
+    let arr = vm.new_array()
+    let raw = vm.new_array()
+    let n = vm.prog.templates[si].cooked.len()
+    for i in 0..n {
+        let ck = vm.prog.templates[si].cooked[i]
+        let rk = vm.prog.templates[si].raw[i]
+        let cv = if ck == NONE { Value.undefined() } else { vm.atom_str(ck) }
+        let rv = vm.atom_str(rk)
+        vm.heap.objs[arr.index().to_u64()].elems.push(cv)
+        vm.heap.objs[raw.index().to_u64()].elems.push(rv)
+    }
+    vm.freeze(raw)
+    vm.define_own(arr, AT_RAW, raw, 0)
+    vm.freeze(arr)
+    vm.prog.templates[si].cache = arr
+    arr
+}
+
+/// Object.freeze.
+pub fn Vm.freeze<H>(mut vm: Vm<H>, o: Value) {
+    if !o.is_object() { return }
+    let oi = o.index()
+    if Vm.is_fn_kind(vm.heap.objs[oi.to_u64()].kind) { vm.materialize(oi) }
+    vm.heap.objs[oi.to_u64()].flags = vm.heap.objs[oi.to_u64()].flags | F_FROZEN | F_SEALED | F_NOEXT
+    let sh = vm.heap.objs[oi.to_u64()].shape.to_u64()
+    let n = vm.heap.shapes[sh].keys.len()
+    for i in 0..n {
+        let s = vm.heap.objs[oi.to_u64()].shape.to_u64()
+        let at = vm.heap.shapes[s].attrs[i]
+        let na = if (at & A_ACC) != 0 { at & (A_ACC | A_E) } else { at & A_E }
+        vm.heap.set_attrs(oi, i.to_u32(), na)
+    }
+    vm.heap.epoch += 1
+}

@@ -1,0 +1,693 @@
+namespace js
+
+// Math, JSON, the generator prototype and globalThis extras.
+
+pub const B_MATH: u64 = 100
+// Math functions take ids B_MATH + index into MATH_NAMES
+pub const MATH_NAMES: [str; 35] = ["abs", "acos", "acosh", "asin", "asinh", "atan", "atanh", "atan2", "ceil", "cbrt", "expm1", "clz32", "cos", "cosh", "exp", "floor", "fround", "hypot", "imul", "log", "log1p", "log2", "log10", "max", "min", "pow", "random", "round", "sign", "sin", "sinh", "sqrt", "tan", "tanh", "trunc"]
+pub const MATH_LENGTHS: [u64; 35] = [1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 1, 1, 1, 1, 2, 2, 2, 0, 1, 1, 1, 1, 1, 1, 1, 1]
+pub const B_JSON_PARSE: u64 = 140
+pub const B_JSON_STRINGIFY: u64 = 141
+pub const B_GEN_NEXT: u64 = 150
+pub const B_GEN_RETURN: u64 = 151
+pub const B_GEN_THROW: u64 = 152
+pub const B_AGEN_NEXT: u64 = 153
+pub const B_AGEN_RETURN: u64 = 154
+pub const B_AGEN_THROW: u64 = 155
+
+pub fn Vm.init_misc_builtins<H>(mut vm: Vm<H>) {
+    let g = Value { bits: vm.global.bits }
+    let m = vm.new_object()
+    for i in 0..35 { vm.def_fn(m, MATH_NAMES[i], MATH_LENGTHS[i], B_MATH + i) }
+    let consts = ["E", "LN10", "LN2", "LOG10E", "LOG2E", "PI", "SQRT1_2", "SQRT2"]
+    let vals: [f64; 8] = [2.718281828459045, 2.302585092994046, 0.6931471805599453, 0.4342944819032518, 1.4426950408889634, 3.141592653589793, 0.7071067811865476, 1.4142135623730951]
+    for i in 0..8 { vm.def_val(m, consts[i], Value.num(vals[i]), 0) }
+    vm.set_tag_name(m, "Math")
+    vm.def_val(g, "Math", m, A_W | A_C)
+    vm.math_obj = m
+    vm.math_shape = vm.heap.objs[m.index().to_u64()].shape
+    for i in 0..35 {
+        let at = vm.heap.intern_str(MATH_NAMES[i])
+        let sl = vm.heap.shape_find(vm.math_shape, at)
+        vm.math_atom.push(at)
+        vm.math_slot.push(sl)
+        vm.math_fn.push(if sl == NONE { Value.undefined() } else { vm.heap.objs[m.index().to_u64()].slots[sl.to_u64()] })
+    }
+    let j = vm.new_object()
+    vm.def_fn(j, "parse", 2, B_JSON_PARSE)
+    vm.def_fn(j, "stringify", 3, B_JSON_STRINGIFY)
+    vm.set_tag_name(j, "JSON")
+    vm.def_val(g, "JSON", j, A_W | A_C)
+    // generators: GeneratorFunction.prototype.prototype is %GeneratorPrototype%
+    let gp = Value { bits: vm.protos[PR_GENERATOR].bits }
+    let gfp = Value { bits: vm.protos[PR_GENERATOR_FUNCTION].bits }
+    vm.define_own(gfp, AT_PROTOTYPE, gp, A_C)
+    vm.define_own(gp, AT_CONSTRUCTOR, gfp, A_C)
+    vm.set_tag_name(gfp, "GeneratorFunction")
+    vm.def_fn(gp, "next", 1, B_GEN_NEXT)
+    vm.def_fn(gp, "return", 1, B_GEN_RETURN)
+    vm.def_fn(gp, "throw", 1, B_GEN_THROW)
+    vm.set_tag_name(gp, "Generator")
+    let afp = Value { bits: vm.protos[PR_ASYNC_FUNCTION].bits }
+    vm.set_tag_name(afp, "AsyncFunction")
+    // async generators: %AsyncIteratorPrototype% sits under %AsyncGeneratorPrototype%
+    let aip = vm.new_object()
+    let _ = vm.def_sym_fn(aip, SYM_ASYNC_ITERATOR, "[Symbol.asyncIterator]", 0, B_ITER_SELF)
+    let agp = Value { bits: vm.protos[PR_ASYNC_GENERATOR].bits }
+    vm.heap.set_proto(agp.index(), aip)
+    vm.def_fn(agp, "next", 1, B_AGEN_NEXT)
+    vm.def_fn(agp, "return", 1, B_AGEN_RETURN)
+    vm.def_fn(agp, "throw", 1, B_AGEN_THROW)
+    vm.set_tag_name(agp, "AsyncGenerator")
+    let agfp = Value { bits: vm.protos[PR_ASYNC_GENERATOR_FUNCTION].bits }
+    vm.define_own(agfp, AT_PROTOTYPE, agp, A_C)
+    vm.define_own(agp, AT_CONSTRUCTOR, agfp, A_C)
+    vm.set_tag_name(agfp, "AsyncGeneratorFunction")
+    // their constructors exist (not as globals) and refuse code from strings like Function
+    let fctor = vm.get_prop(Value { bits: vm.protos[PR_FUNCTION].bits }, AT_CONSTRUCTOR, Value { bits: vm.protos[PR_FUNCTION].bits })
+    let names = ["GeneratorFunction", "AsyncFunction", "AsyncGeneratorFunction"]
+    let ps = [PR_GENERATOR_FUNCTION, PR_ASYNC_FUNCTION, PR_ASYNC_GENERATOR_FUNCTION]
+    for i in 0..3 {
+        let c = vm.bfn(names[i], 1, B_FUNCTION)
+        let ci = c.index().to_u64()
+        vm.heap.objs[ci].flags = vm.heap.objs[ci].flags | F_CTOR
+        vm.materialize(c.index())
+        let pr = Value { bits: vm.protos[ps[i]].bits }
+        vm.define_own(c, AT_PROTOTYPE, pr, 0)
+        vm.define_own(pr, AT_CONSTRUCTOR, c, A_C)
+        if fctor.is_object() { vm.heap.set_proto(c.index(), fctor) }
+    }
+}
+
+fn Vm.rand<H>(mut vm: Vm<H>) -> f64 {
+    // xorshift128+
+    let s1 = vm.rng0
+    let s0 = vm.rng1
+    vm.rng0 = s0
+    s1 = s1 ^ (s1 << 23)
+    s1 = s1 ^ (s1 >> 17)
+    s1 = s1 ^ s0
+    s1 = s1 ^ (s0 >> 26)
+    vm.rng1 = s1
+    (vm.rng0 >> 11).to_f64() / 9007199254740992.0
+}
+
+fn Vm.args_nums<H>(mut vm: Vm<H>, args: Args) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(args.count)
+    for i in 0..args.count {
+        let v = vm.stack[args.base + i]
+        let x = if v.is_number() { v.as_num() } else { vm.to_number(v) }
+        if vm.has_exc { return out }
+        out.push(x)
+    }
+    out
+}
+
+/// Whether Math.<k> is still the function Math was made with.
+@inline
+pub fn Vm.math_intact<H>(vm: Vm<H>, k: u64) -> bool {
+    let mi = vm.math_obj.index().to_u64()
+    let sl = vm.math_slot[k]
+    vm.heap.objs[mi].shape == vm.math_shape && sl != NONE && vm.heap.objs[mi].slots[sl.to_u64()].bits == vm.math_fn[k].bits
+}
+
+/// Math function k with argc arguments at stack[at..]: numbers without allocating.
+/// Math function k with one (x) or two (x, y) arguments.
+pub fn Vm.math_fast2<H>(mut vm: Vm<H>, k: u64, x: Value, y: Value, argc: u64) -> Value {
+    if x.is_number() && (argc == 1 || y.is_number()) {
+        let p = x.as_num()
+        if argc == 2 {
+            if k == 24 {
+                let q = y.as_num()
+                // min: NaN wins, -0 is below +0
+                if p != p || q != q { return Value { bits: V_NAN } }
+                if p < q { return x }
+                if q < p { return y }
+                return if std.f64.to_bits(p) == std.f64.to_bits(-0.0) { x } else { y }
+            }
+            if k == 23 || k == 17 {
+                let xs: [f64; 2] = [p, y.as_num()]
+                return Value.num(if k == 23 { math_max(xs) } else { math_hypot(xs) })
+            }
+        } else {
+            if k == 15 { return Value.num(std.f64.floor(p)) }
+            if k == 0 { return Value.num(std.f64.abs(p)) }
+            if k == 31 { return Value.num(std.f64.sqrt(p)) }
+        }
+    }
+    // the general path reads its arguments from the stack
+    let at = vm.sp
+    vm.stack[at] = x
+    vm.stack[at + 1] = y
+    vm.sp = at + 2
+    let r = vm.bi_math(k, Args { base: at, count: argc })
+    vm.sp = at
+    r
+}
+
+pub fn Vm.math_fast<H>(mut vm: Vm<H>, k: u64, at: u64, argc: u64) -> Value {
+    if argc == 2 && (k == 23 || k == 24 || k == 17) {
+        let x = vm.stack[at]
+        let y = vm.stack[at + 1]
+        if x.is_number() && y.is_number() {
+            let xs: [f64; 2] = [x.as_num(), y.as_num()]
+            let r = if k == 23 { math_max(xs) } else if k == 24 { math_min(xs) } else { math_hypot(xs) }
+            return Value.num(r)
+        }
+    } else if argc == 1 && k != 23 && k != 24 && k != 17 && k != 26 && k != 7 && k != 18 && k != 25 {
+        let x = vm.stack[at]
+        if x.is_number() {
+            let v = x.as_num()
+            if k == 15 { return Value.num(std.f64.floor(v)) }
+            if k == 0 { return Value.num(std.f64.abs(v)) }
+            if k == 31 { return Value.num(std.f64.sqrt(v)) }
+        }
+    }
+    vm.bi_math(k, Args { base: at, count: argc })
+}
+
+pub fn Vm.bi_math<H>(mut vm: Vm<H>, k: u64, args: Args) -> Value {
+    if k == 23 || k == 24 || k == 17 {
+        let xs = vm.args_nums(args)
+        if vm.has_exc { return Value.undefined() }
+        let r = if k == 23 { math_max(xs.view_of()) } else if k == 24 { math_min(xs.view_of()) } else { math_hypot(xs.view_of()) }
+        return Value.num(r)
+    }
+    if k == 26 { return Value.num(vm.rand()) }
+    let x = vm.arg_f64(args, 0)
+    if vm.has_exc { return Value.undefined() }
+    if k == 7 || k == 18 || k == 25 {
+        let y = vm.arg_f64(args, 1)
+        if vm.has_exc { return Value.undefined() }
+        let r = if k == 7 { math_atan2(x, y) } else if k == 18 { math_imul(x, y) } else { js_pow(x, y) }
+        return Value.num(r)
+    }
+    let r = match k {
+        0 => std.f64.abs(x),
+        1 => math_acos(x),
+        2 => math_acosh(x),
+        3 => math_asin(x),
+        4 => math_asinh(x),
+        5 => math_atan(x),
+        6 => math_atanh(x),
+        8 => std.f64.ceil(x),
+        9 => math_cbrt(x),
+        10 => math_expm1(x),
+        11 => math_clz32(x),
+        12 => math_cos(x),
+        13 => math_cosh(x),
+        14 => math_exp(x),
+        15 => std.f64.floor(x),
+        16 => math_fround(x),
+        19 => math_log(x),
+        20 => math_log1p(x),
+        21 => math_log2(x),
+        22 => math_log10(x),
+        27 => math_round(x),
+        28 => math_sign(x),
+        29 => math_sin(x),
+        30 => math_sinh(x),
+        31 => std.f64.sqrt(x),
+        32 => math_tan(x),
+        33 => math_tanh(x),
+        _ => std.f64.trunc(x),
+    }
+    Value.num(r)
+}
+
+pub fn Vm.bi_misc<H>(mut vm: Vm<H>, id: u64, this: Value, args: Args) -> Value {
+    if id < B_MATH + 35 { return vm.bi_math(id - B_MATH, args) }
+    let a0 = vm.arg(args, 0)
+    match id {
+        B_JSON_PARSE => vm.json_parse(a0, vm.arg(args, 1)),
+        B_JSON_STRINGIFY => vm.json_stringify(a0, vm.arg(args, 1), vm.arg(args, 2)),
+        B_GEN_NEXT | B_GEN_RETURN | B_GEN_THROW => {
+            if !this.is_object() || vm.heap.objs[this.index().to_u64()].kind != K_GEN {
+                let n = if id == B_GEN_NEXT { "next" } else if id == B_GEN_RETURN { "return" } else { "throw" }
+                return vm.type_error("$n method called on incompatible receiver ${vm.describe_short(this)}")
+            }
+            let gi = vm.heap.objs[this.index().to_u64()].a.to_u32()
+            let mode = if id == B_GEN_NEXT { RM_NEXT } else if id == B_GEN_RETURN { RM_RETURN } else { RM_THROW }
+            vm.gen_resume(gi, a0, mode)
+        },
+        B_AGEN_NEXT | B_AGEN_RETURN | B_AGEN_THROW => {
+            let ok = this.is_object() && vm.heap.objs[this.index().to_u64()].kind == K_GEN
+            if !ok || !vm.gens[vm.heap.objs[this.index().to_u64()].a].agen {
+                let n = if id == B_AGEN_NEXT { "next" } else if id == B_AGEN_RETURN { "return" } else { "throw" }
+                return vm.type_error("$n method called on incompatible receiver ${vm.describe_short(this)}")
+            }
+            let mode = if id == B_AGEN_NEXT { RM_NEXT } else if id == B_AGEN_RETURN { RM_RETURN } else { RM_THROW }
+            vm.agen_request(this, mode, a0)
+        },
+        _ => vm.type_error("unknown builtin $id"),
+    }
+}
+
+// ---------------------------------------------------------------- JSON.parse
+
+struct JsonParser {
+    src: Vec<u16>
+    pos: u64 = 0
+}
+
+fn json_ws(mut p: JsonParser) {
+    while p.pos < p.src.len() {
+        let c = p.src[p.pos]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { p.pos += 1 } else { break }
+    }
+}
+
+fn Vm.json_error<H>(mut vm: Vm<H>, p: JsonParser) -> Value {
+    if p.pos >= p.src.len() {
+        let _ = vm.throw_error(.Syntax, "Unexpected end of JSON input")
+        return Value.undefined()
+    }
+    let c = p.src[p.pos]
+    let tok: Vec<u16> = [c]
+    let text = units_utf8(p.src.view_of())
+    let t = units_utf8(tok.view_of())
+    if c == '"' {
+        let _ = vm.throw_error(.Syntax, "Unterminated string in JSON at position ${p.pos}")
+        return Value.undefined()
+    }
+    let shown = if p.src.len() < 32 { "\"$text\"" } else { "\"...\"" }
+    let _ = vm.throw_error(.Syntax, "Unexpected token '$t', $shown is not valid JSON")
+    Value.undefined()
+}
+
+fn Vm.json_value<H>(mut vm: Vm<H>, mut p: JsonParser) -> Value {
+    json_ws(mut p)
+    if p.pos >= p.src.len() { return vm.json_error(p) }
+    let c = p.src[p.pos]
+    if c == '{' {
+        p.pos += 1
+        let o = vm.new_object()
+        json_ws(mut p)
+        if p.pos < p.src.len() && p.src[p.pos] == '}' {
+            p.pos += 1
+            return o
+        }
+        loop {
+            json_ws(mut p)
+            if p.pos >= p.src.len() || p.src[p.pos] != '"' { return vm.json_error(p) }
+            let k = vm.json_string(mut p)
+            if vm.has_exc { return Value.undefined() }
+            json_ws(mut p)
+            if p.pos >= p.src.len() || p.src[p.pos] != ':' { return vm.json_error(p) }
+            p.pos += 1
+            let v = vm.json_value(mut p)
+            if vm.has_exc { return Value.undefined() }
+            let key = vm.to_key(k)
+            vm.define_own(o, key, v, A_DATA)
+            json_ws(mut p)
+            if p.pos >= p.src.len() { return vm.json_error(p) }
+            if p.src[p.pos] == ',' {
+                p.pos += 1
+                continue
+            }
+            if p.src[p.pos] == '}' {
+                p.pos += 1
+                return o
+            }
+            return vm.json_error(p)
+        }
+    }
+    if c == '[' {
+        p.pos += 1
+        let items: Vec<Value> = []
+        json_ws(mut p)
+        if p.pos < p.src.len() && p.src[p.pos] == ']' {
+            p.pos += 1
+            return vm.array_of(move items)
+        }
+        loop {
+            let v = vm.json_value(mut p)
+            if vm.has_exc { return Value.undefined() }
+            items.push(v)
+            json_ws(mut p)
+            if p.pos >= p.src.len() { return vm.json_error(p) }
+            if p.src[p.pos] == ',' {
+                p.pos += 1
+                continue
+            }
+            if p.src[p.pos] == ']' {
+                p.pos += 1
+                return vm.array_of(move items)
+            }
+            return vm.json_error(p)
+        }
+    }
+    if c == '"' { return vm.json_string(mut p) }
+    if c == '-' || (c >= '0' && c <= '9') {
+        let s = p.pos
+        if p.src[p.pos] == '-' { p.pos += 1 }
+        if p.pos >= p.src.len() { return vm.json_error(p) }
+        if p.src[p.pos] == '0' {
+            p.pos += 1
+        } else if p.src[p.pos] >= '1' && p.src[p.pos] <= '9' {
+            while p.pos < p.src.len() && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' { p.pos += 1 }
+        } else {
+            return vm.json_error(p)
+        }
+        if p.pos < p.src.len() && p.src[p.pos] == '.' {
+            p.pos += 1
+            if p.pos >= p.src.len() || p.src[p.pos] < '0' || p.src[p.pos] > '9' { return vm.json_error(p) }
+            while p.pos < p.src.len() && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' { p.pos += 1 }
+        }
+        if p.pos < p.src.len() && (p.src[p.pos] == 'e' || p.src[p.pos] == 'E') {
+            p.pos += 1
+            if p.pos < p.src.len() && (p.src[p.pos] == '+' || p.src[p.pos] == '-') { p.pos += 1 }
+            if p.pos >= p.src.len() || p.src[p.pos] < '0' || p.src[p.pos] > '9' { return vm.json_error(p) }
+            while p.pos < p.src.len() && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' { p.pos += 1 }
+        }
+        let x = num_from_text(p.src.slice(s, p.pos).view_of())
+        return Value.num(x)
+    }
+    let words = ["true", "false", "null"]
+    let vals = [Value.of_bool(true), Value.of_bool(false), Value.null()]
+    for i in 0..3 {
+        let w = words[i]
+        if p.pos + w.len() <= p.src.len() {
+            let ok = true
+            for j in 0..w.len() { if p.src[p.pos + j] != w.byte(j).to_u16() { ok = false } }
+            if ok {
+                p.pos += w.len()
+                return vals[i]
+            }
+        }
+    }
+    vm.json_error(p)
+}
+
+fn Vm.json_string<H>(mut vm: Vm<H>, mut p: JsonParser) -> Value {
+    p.pos += 1
+    let out: Vec<u16> = []
+    loop {
+        if p.pos >= p.src.len() {
+            let _ = vm.throw_error(.Syntax, "Unterminated string in JSON at position ${p.pos}")
+            return Value.undefined()
+        }
+        let c = p.src[p.pos]
+        if c == '"' {
+            p.pos += 1
+            break
+        }
+        if c < 0x20 {
+            let _ = vm.throw_error(.Syntax, "Bad control character in string literal in JSON at position ${p.pos}")
+            return Value.undefined()
+        }
+        if c != '\\' {
+            out.push(c)
+            p.pos += 1
+            continue
+        }
+        p.pos += 1
+        if p.pos >= p.src.len() { return vm.json_error(p) }
+        let e = p.src[p.pos]
+        p.pos += 1
+        if e == '"' { out.push('"') }
+        else if e == '\\' { out.push('\\') }
+        else if e == '/' { out.push('/') }
+        else if e == 'b' { out.push(8) }
+        else if e == 'f' { out.push(12) }
+        else if e == 'n' { out.push('\n') }
+        else if e == 'r' { out.push('\r') }
+        else if e == 't' { out.push('\t') }
+        else if e == 'u' {
+            let v: u32 = 0
+            for k in 0..4 {
+                if p.pos >= p.src.len() { return vm.json_error(p) }
+                let h = hex16(p.src[p.pos])
+                if h < 0 {
+                    let _ = vm.throw_error(.Syntax, "Bad Unicode escape in JSON at position ${p.pos}")
+                    return Value.undefined()
+                }
+                v = v * 16 + h.to_u32()
+                p.pos += 1
+                let _ = k
+            }
+            out.push(v.to_u16())
+        } else {
+            p.pos -= 1
+            let _ = vm.throw_error(.Syntax, "Bad escaped character in JSON at position ${p.pos}")
+            return Value.undefined()
+        }
+    }
+    vm.str_val(move out)
+}
+
+fn Vm.json_revive<H>(mut vm: Vm<H>, holder: Value, key: u32, reviver: Value) -> Value {
+    let val = vm.get_prop(holder, key, holder)
+    if vm.has_exc { return Value.undefined() }
+    if val.is_object() {
+        let vi = val.index().to_u64()
+        if vm.heap.objs[vi].kind == K_ARRAY {
+            let len = vm.len_of(val)
+            for i in 0..len {
+                let k = vm.index_atom(i)
+                let nv = vm.json_revive(val, k, reviver)
+                if vm.has_exc { return Value.undefined() }
+                if nv.is_undefined() { let _ = vm.delete_prop(val, k, false) } else { vm.define_own(val, k, nv, A_DATA) }
+            }
+        } else {
+            let keys = vm.own_keys(val, true, false)
+            for k in keys {
+                let nv = vm.json_revive(val, k, reviver)
+                if vm.has_exc { return Value.undefined() }
+                if nv.is_undefined() { let _ = vm.delete_prop(val, k, false) } else { vm.define_own(val, k, nv, A_DATA) }
+            }
+        }
+    }
+    let ks = vm.key_val(key)
+    vm.call_value(reviver, holder, [ks, val])
+}
+
+pub fn Vm.json_parse<H>(mut vm: Vm<H>, text: Value, reviver: Value) -> Value {
+    let s = vm.to_string_val(text)
+    if vm.has_exc { return Value.undefined() }
+    let p = JsonParser { src: vm.units_of(s).to_owned() }
+    let v = vm.json_value(mut p)
+    if vm.has_exc { return Value.undefined() }
+    json_ws(mut p)
+    if p.pos < p.src.len() { return vm.json_error(p) }
+    if reviver.is_object() && vm.is_callable_obj(reviver.index()) {
+        let root = vm.new_object()
+        vm.define_own(root, AT_EMPTY, v, A_DATA)
+        return vm.json_revive(root, AT_EMPTY, reviver)
+    }
+    v
+}
+
+// ---------------------------------------------------------------- JSON.stringify
+
+struct JsonOut {
+    out: Vec<u16> = []
+    indent: Vec<u16> = []
+    gap: Vec<u16> = []
+    replacer: Value
+    keys: Vec<u32> = []
+    has_keys: bool = false
+    stack: Vec<u32> = []
+}
+
+pub fn json_quote(mut out: Vec<u16>, s: [u16]) {
+    let hex = "0123456789abcdef"
+    out.push('"')
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let c = s[i]
+        i += 1
+        if c == '"' { out.push('\\'); out.push('"'); continue }
+        if c == '\\' { out.push('\\'); out.push('\\'); continue }
+        if c < 0x20 {
+            out.push('\\')
+            if c == 8 { out.push('b') }
+            else if c == 12 { out.push('f') }
+            else if c == '\n' { out.push('n') }
+            else if c == '\r' { out.push('r') }
+            else if c == '\t' { out.push('t') }
+            else {
+                push_ascii(mut out, "u00")
+                out.push(hex.byte((c >> 4).to_u64()).to_u16())
+                out.push(hex.byte((c & 15).to_u64()).to_u16())
+            }
+            continue
+        }
+        if c >= 0xD800 && c < 0xE000 {
+            let paired = c < 0xDC00 && i < n && s[i] >= 0xDC00 && s[i] < 0xE000
+            if paired {
+                out.push(c)
+                out.push(s[i])
+                i += 1
+                continue
+            }
+            push_ascii(mut out, "\\u")
+            for sh in [12u16, 8, 4, 0] { out.push(hex.byte(((c >> sh) & 15).to_u64()).to_u16()) }
+            continue
+        }
+        out.push(c)
+    }
+    out.push('"')
+}
+
+/// Serializes holder[key]; false when the value is not serializable (undefined, function, symbol).
+fn Vm.json_prop<H>(mut vm: Vm<H>, mut st: JsonOut, holder: Value, key: u32, value: Value) -> bool {
+    let v = value
+    if v.is_object() || v.is_string() || v.is_number() || v.is_bool() {
+        let tj = if v.is_object() { vm.get_prop(v, AT_TOJSON, v) } else { Value.undefined() }
+        if vm.has_exc { return false }
+        if tj.is_object() && vm.is_callable_obj(tj.index()) {
+            let ks = vm.key_val(key)
+            v = vm.call_value(tj, v, [ks])
+            if vm.has_exc { return false }
+        }
+    }
+    if !st.replacer.is_undefined() {
+        let ks = vm.key_val(key)
+        v = vm.call_value(st.replacer, holder, [ks, v])
+        if vm.has_exc { return false }
+    }
+    if v.is_object() {
+        let vi = v.index().to_u64()
+        let k = vm.heap.objs[vi].kind
+        if k == K_BOXED {
+            let p = Value { bits: vm.heap.objs[vi].a }
+            if p.is_number() {
+                let x = vm.to_number(v)
+                v = Value.num(x)
+            } else if p.is_string() {
+                v = vm.to_string_val(v)
+            } else if p.is_bool() {
+                v = p
+            }
+            if vm.has_exc { return false }
+        }
+    }
+    if v.is_null() {
+        push_ascii(mut st.out, "null")
+        return true
+    }
+    if v.is_bool() {
+        push_ascii(mut st.out, if v.as_bool() { "true" } else { "false" })
+        return true
+    }
+    if v.is_string() {
+        json_quote(mut st.out, vm.units_of(v).view_of())
+        return true
+    }
+    if v.is_number() {
+        let x = v.as_num()
+        if x != x || std.f64.is_infinite(x) { push_ascii(mut st.out, "null") } else { num_push(mut st.out, x) }
+        return true
+    }
+    if !v.is_object() || vm.is_callable_obj(v.index()) { return false }
+    let oi = v.index()
+    for s in st.stack.view_of() {
+        if s == oi {
+            let _ = vm.type_error("Converting circular structure to JSON")
+            return false
+        }
+    }
+    st.stack.push(oi)
+    let stepback = st.indent.clone()
+    for c in st.gap.view_of() { st.indent.push(c) }
+    if vm.heap.objs[oi.to_u64()].kind == K_ARRAY {
+        let len = vm.len_of(v)
+        st.out.push('[')
+        for i in 0..len {
+            if i > 0 { st.out.push(',') }
+            if st.gap.len() > 0 {
+                st.out.push('\n')
+                for c in st.indent.view_of() { st.out.push(c) }
+            }
+            let e = vm.get_i(v, i)
+            if vm.has_exc { return false }
+            let ka = vm.index_atom(i)
+            if !vm.json_prop(mut st, v, ka, e) {
+                if vm.has_exc { return false }
+                push_ascii(mut st.out, "null")
+            }
+        }
+        if len > 0 && st.gap.len() > 0 {
+            st.out.push('\n')
+            for c in stepback.view_of() { st.out.push(c) }
+        }
+        st.out.push(']')
+    } else {
+        let keys = if st.has_keys { st.keys.clone() } else { vm.own_keys(v, true, false) }
+        st.out.push('{')
+        let any = false
+        for k in keys {
+            let e = vm.get_prop(v, k, v)
+            if vm.has_exc { return false }
+            let mark = st.out.len()
+            if any { st.out.push(',') }
+            if st.gap.len() > 0 {
+                st.out.push('\n')
+                for c in st.indent.view_of() { st.out.push(c) }
+            }
+            json_quote(mut st.out, vm.heap.atom_units(k).view_of())
+            st.out.push(':')
+            if st.gap.len() > 0 { st.out.push(' ') }
+            if vm.json_prop(mut st, v, k, e) {
+                any = true
+            } else {
+                if vm.has_exc { return false }
+                st.out.truncate(mark)
+            }
+        }
+        if any && st.gap.len() > 0 {
+            st.out.push('\n')
+            for c in stepback.view_of() { st.out.push(c) }
+        }
+        st.out.push('}')
+    }
+    st.indent = stepback
+    let _ = try st.stack.pop()
+    true
+}
+
+pub fn Vm.json_stringify<H>(mut vm: Vm<H>, v: Value, replacer: Value, space: Value) -> Value {
+    let st = JsonOut { replacer: Value.undefined() }
+    if replacer.is_object() {
+        if vm.is_callable_obj(replacer.index()) {
+            st.replacer = replacer
+        } else if vm.heap.objs[replacer.index().to_u64()].kind == K_ARRAY {
+            st.has_keys = true
+            let len = vm.len_of(replacer)
+            for i in 0..len {
+                let e = vm.get_i(replacer, i)
+                let ok = e.is_string() || e.is_number()
+                if e.is_object() {
+                    let p = Value { bits: vm.heap.objs[e.index().to_u64()].a }
+                    if vm.heap.objs[e.index().to_u64()].kind == K_BOXED && (p.is_string() || p.is_number()) { ok = true }
+                }
+                if !ok { continue }
+                let k = vm.to_key(vm.to_string_val(e))
+                if vm.has_exc { return Value.undefined() }
+                if !st.keys.contains(k) { st.keys.push(k) }
+            }
+        }
+    }
+    let sp = space
+    if sp.is_object() {
+        let p = Value { bits: vm.heap.objs[sp.index().to_u64()].a }
+        if vm.heap.objs[sp.index().to_u64()].kind == K_BOXED {
+            if p.is_number() { sp = Value.num(vm.to_number(sp)) } else if p.is_string() { sp = vm.to_string_val(sp) }
+        }
+    }
+    if sp.is_number() {
+        let n = vm.to_integer(sp)
+        let k = if n > 10.0 { 10 } else if n < 1.0 { 0 } else { n.to_u64() }
+        for i in 0..k { st.gap.push(' ') }
+    } else if sp.is_string() {
+        let u = vm.units_of(sp).to_owned()
+        let k = if u.len() > 10 { 10 } else { u.len() }
+        for i in 0..k { st.gap.push(u[i]) }
+    }
+    let wrapper = vm.new_object()
+    vm.define_own(wrapper, AT_EMPTY, v, A_DATA)
+    if !vm.json_prop(mut st, wrapper, AT_EMPTY, v) { return Value.undefined() }
+    vm.str_val(move st.out)
+}

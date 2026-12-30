@@ -1,0 +1,139 @@
+namespace js
+
+// The global object and the built-in constructors and prototypes.
+
+/// A native function object for built-in `id`.
+pub fn Vm.bfn<H>(mut vm: Vm<H>, name: str, length: u64, id: u64) -> Value {
+    let a = vm.heap.intern_str(name)
+    vm.native_obj(id, a, length.to_u32())
+}
+
+/// Defines a built-in method on obj (writable, configurable, not enumerable).
+pub fn Vm.def_fn<H>(mut vm: Vm<H>, obj: Value, name: str, length: u64, id: u64) -> Value {
+    let f = vm.bfn(name, length, id)
+    let a = vm.heap.intern_str(name)
+    vm.define_own(obj, a, f, A_W | A_C)
+    f
+}
+
+/// Defines a built-in method under a symbol key.
+pub fn Vm.def_sym_fn<H>(mut vm: Vm<H>, obj: Value, sym: u32, name: str, length: u64, id: u64) -> Value {
+    let f = vm.bfn(name, length, id)
+    vm.define_own(obj, sym, f, A_W | A_C)
+    f
+}
+
+pub fn Vm.def_getter_id<H>(mut vm: Vm<H>, obj: Value, name: str, id: u64) {
+    let g = vm.bfn("get $name", 0, id)
+    let a = vm.heap.intern_str(name)
+    vm.define_accessor_atom(obj, a, g, Value.undefined(), A_C)
+}
+
+pub fn Vm.def_val<H>(mut vm: Vm<H>, obj: Value, name: str, v: Value, attrs: u8) {
+    let a = vm.heap.intern_str(name)
+    vm.define_own(obj, a, v, attrs)
+}
+
+/// A constructor whose prototype is protos[p]; defined on the global object.
+pub fn Vm.def_ctor<H>(mut vm: Vm<H>, name: str, length: u64, id: u64, p: u64) -> Value {
+    let c = vm.bfn(name, length, id)
+    let ci = c.index().to_u64()
+    vm.heap.objs[ci].flags = vm.heap.objs[ci].flags | F_CTOR
+    let proto = Value { bits: vm.protos[p].bits }
+    if proto.is_object() {
+        vm.materialize(c.index())
+        vm.define_own(c, AT_PROTOTYPE, proto, 0)
+        vm.define_own(proto, AT_CONSTRUCTOR, c, A_W | A_C)
+    }
+    let g = Value { bits: vm.global.bits }
+    vm.def_val(g, name, c, A_W | A_C)
+    c
+}
+
+pub fn Vm.mk_proto<H>(mut vm: Vm<H>, p: u64, parent: Value) {
+    let o = vm.new_object_with_proto(parent)
+    vm.heap.mark_proto(o)
+    vm.protos[p] = o
+}
+
+pub fn Vm.set_tag_name<H>(mut vm: Vm<H>, obj: Value, name: str) {
+    let s = vm.new_string(name)
+    vm.define_own(obj, SYM_TO_STRING_TAG, s, A_C)
+}
+
+pub fn Vm.init_realm<H>(mut vm: Vm<H>) {
+    for i in 0..PR_COUNT { vm.protos.push(Value.null()) }
+    for t in NAME_TEXTS { vm.names.push(vm.heap.intern_str(t)) }
+    for i in 0..256 { vm.small_strs.push(Value { bits: 0 }) }
+    for i in 0..128 { vm.char_strs.push(Value { bits: 0 }) }
+    // Object.prototype and Function.prototype first: everything else hangs off them
+    let op = Value.obj_ref(vm.heap.alloc(K_ORD, vm.heap.root_shape(Value.null())))
+    vm.heap.mark_proto(op)
+    vm.protos[PR_OBJECT] = op
+    let fp = vm.native_obj(B_NOOP, 0, 0)
+    vm.heap.set_proto(fp.index(), op)
+    vm.heap.mark_proto(fp)
+    vm.protos[PR_FUNCTION] = fp
+    vm.mk_proto(PR_GENERATOR_FUNCTION, fp)
+    vm.mk_proto(PR_ASYNC_FUNCTION, fp)
+    vm.mk_proto(PR_ASYNC_GENERATOR_FUNCTION, fp)
+    let s0 = vm.heap.root_shape(fp)
+    let pg = Value { bits: vm.protos[PR_GENERATOR_FUNCTION].bits }
+    let s1 = vm.heap.root_shape(pg)
+    let pa = Value { bits: vm.protos[PR_ASYNC_FUNCTION].bits }
+    let s2 = vm.heap.root_shape(pa)
+    let pag = Value { bits: vm.protos[PR_ASYNC_GENERATOR_FUNCTION].bits }
+    let s3 = vm.heap.root_shape(pag)
+    vm.fn_shapes = [s0, s1, s2, s3]
+    // the native object above was made before Function.prototype existed
+    let rs = vm.heap.root_shape(op)
+    let s_value = vm.heap.shape_add(rs, AT_VALUE, A_DATA)
+    vm.iter_result_shape = vm.heap.shape_add(s_value, AT_DONE, A_DATA)
+    // global object and the top-level lexical scope
+    vm.global = vm.new_object()
+    vm.heap.mark_proto(vm.global)
+    let lex = Value.obj_ref(vm.heap.alloc(K_ORD, vm.heap.root_shape(Value.null())))
+    vm.global_lex = lex
+    let it = Value.null()
+    vm.mk_proto(PR_ITERATOR, op)
+    it = Value { bits: vm.protos[PR_ITERATOR].bits }
+    vm.mk_proto(PR_ARRAY, op)
+    let ap = Value { bits: vm.protos[PR_ARRAY].bits }
+    vm.heap.objs[ap.index().to_u64()].kind = K_ARRAY
+    vm.mk_proto(PR_STRING, op)
+    let sp = Value { bits: vm.protos[PR_STRING].bits }
+    vm.heap.objs[sp.index().to_u64()].kind = K_BOXED
+    vm.heap.objs[sp.index().to_u64()].a = Value.str_ref(0).bits
+    vm.mk_proto(PR_NUMBER, op)
+    let np = Value { bits: vm.protos[PR_NUMBER].bits }
+    vm.heap.objs[np.index().to_u64()].kind = K_BOXED
+    vm.heap.objs[np.index().to_u64()].a = Value.num(0.0).bits
+    vm.mk_proto(PR_BOOLEAN, op)
+    let bp = Value { bits: vm.protos[PR_BOOLEAN].bits }
+    vm.heap.objs[bp.index().to_u64()].kind = K_BOXED
+    vm.heap.objs[bp.index().to_u64()].a = V_FALSE
+    vm.mk_proto(PR_SYMBOL, op)
+    vm.mk_proto(PR_ERROR, op)
+    let ep = Value { bits: vm.protos[PR_ERROR].bits }
+    for p in [PR_TYPE_ERROR, PR_RANGE_ERROR, PR_REFERENCE_ERROR, PR_SYNTAX_ERROR, PR_EVAL_ERROR, PR_URI_ERROR, PR_AGGREGATE_ERROR] {
+        vm.mk_proto(p, ep)
+    }
+    for p in [PR_MAP, PR_SET, PR_WEAKMAP, PR_WEAKSET, PR_PROMISE, PR_REGEXP, PR_DATE, PR_TYPED, PR_BUFFER, PR_WEAKREF, PR_DATAVIEW] {
+        vm.mk_proto(p, op)
+    }
+    vm.mk_proto(PR_ARGUMENTS, op)
+    for p in [PR_ARRAY_ITER, PR_MAP_ITER, PR_SET_ITER, PR_STRING_ITER, PR_REGEXP_ITER, PR_GENERATOR] {
+        vm.mk_proto(p, it)
+    }
+    vm.mk_proto(PR_ASYNC_GENERATOR, op)
+    vm.init_object_builtins()
+    vm.init_array_builtins()
+    vm.init_string_builtins()
+    vm.init_number_builtins()
+    vm.init_misc_builtins()
+    vm.init_date_builtins()
+    vm.init_collection_builtins()
+    vm.init_promise_builtins()
+    vm.init_regexp_builtins()
+    vm.init_typed_builtins()
+}

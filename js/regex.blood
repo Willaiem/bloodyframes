@@ -1,0 +1,546 @@
+namespace js
+
+// ECMAScript regular expressions over UTF-16 code units.
+//
+// Use:
+//   let re = js.regex_compile(pattern, flags)?      // fails RegexError (SyntaxError text in .msg)
+//   let caps: Vec<i64> = []
+//   if re.exec(input, last_index, mut caps) { ... }  // caps[2k], caps[2k+1]: start/end of group k, -1 if unset
+//
+// exec searches forward from `at` (only at `at` when the y flag is set). It never reads or
+// writes lastIndex: the caller does that for g and y. caps is resized to 2 * (group_count + 1).
+// The matcher is a backtracking machine over compact instructions (regex_compile.blood); its
+// stack lives in the Regex and is reused, so exec allocates nothing once warm. Because of that
+// stack, exec takes the Regex as `mut`.
+//
+// Supported: flags d g i m s u y; classes, \d \w \s \D \W \S \b \B, all quantifiers (lazy and
+// greedy), capture and named groups, back references (also \k<name>), lookahead and lookbehind,
+// \x \u \u{..} \c escapes, Annex B syntax without the u flag, \p{..} and \P{..} for general
+// categories, a set of binary properties and the scripts Latin, Greek, Cyrillic, Han, Common,
+// Inherited, Arabic, Hebrew, Hiragana, Katakana. Not supported (RegexError names them): the v
+// flag, pattern modifiers (?i:..), other properties and scripts, Script_Extensions.
+
+/// A pattern syntax error, the text for a SyntaxError.
+pub struct RegexError {
+    pub msg: str
+    /// Position in the pattern (UTF-16 units).
+    pub at: u64 = 0
+}
+
+/// A named group: `(?<name>...)` is group `group`.
+pub struct RegexName {
+    pub name: Vec<u16>
+    pub group: u64
+}
+
+/// A compiled regular expression.
+pub struct Regex {
+    /// Pattern text as given (for RegExp.prototype.source use regex_source_text).
+    pub source: Vec<u16>
+    /// Flags in canonical order "dgimsuy".
+    pub flags: Vec<u16>
+    pub global: bool = false
+    pub ignore_case: bool = false
+    pub multiline: bool = false
+    pub dot_all: bool = false
+    pub unicode: bool = false
+    pub sticky: bool = false
+    pub has_indices: bool = false
+    /// Number of capture groups, not counting group 0.
+    pub group_count: u64 = 0
+    /// Named groups in order of appearance.
+    pub names: Vec<RegexName> = []
+    priv code: Vec<u32> = []
+    priv sets: Vec<u32> = []
+    priv first: Vec<u64> = []
+    priv first_any: bool = true
+    priv first_high: bool = true
+    priv nullable: bool = true
+    priv anchored: bool = false
+    priv nregs: u64 = 0
+    priv stack: Vec<u64> = []
+    priv regs: Vec<i64> = []
+}
+
+// ---------------------------------------------------------------- instructions
+
+priv const RX_CHAR: u32 = 1
+priv const RX_CHAR_I: u32 = 2
+priv const RX_ANY: u32 = 3
+priv const RX_ALL: u32 = 4
+priv const RX_CLASS: u32 = 5
+priv const RX_NCLASS: u32 = 6
+priv const RX_BOL: u32 = 7
+priv const RX_EOL: u32 = 8
+priv const RX_MBOL: u32 = 9
+priv const RX_MEOL: u32 = 10
+priv const RX_WB: u32 = 11
+priv const RX_NWB: u32 = 12
+priv const RX_SPLIT: u32 = 13
+priv const RX_JMP: u32 = 14
+priv const RX_SAVE: u32 = 15
+priv const RX_BREF: u32 = 16
+priv const RX_LOOK: u32 = 17
+priv const RX_MATCH: u32 = 18
+priv const RX_REPSET: u32 = 19
+priv const RX_REPCHK: u32 = 20
+priv const RX_CLEAR: u32 = 21
+priv const RX_FAIL: u32 = 22
+/// Added to a consuming op that reads backwards (inside lookbehind).
+priv const RX_BACK: u32 = 64
+
+// ---------------------------------------------------------------- matcher helpers
+
+priv fn rx_is_word(c: u32, extra: bool) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || (extra && (c == 0x17F || c == 0x212A))
+}
+
+/// Canonical form of a character for case-insensitive matching.
+priv fn rx_canon(c: u32, u: bool) -> u32 {
+    if u {
+        return uni_fold_cp(c)
+    }
+    if c < 0x80 {
+        return if c >= 'a' && c <= 'z' { c - 32 } else { c }
+    }
+    let up = uni_upper_cp(c)
+    if up > 0xFFFF || (up < 128) {
+        return c
+    }
+    up
+}
+
+priv fn rx_set_has(sets: Vec<u32>, off: u64, c: u32) -> bool {
+    let n = sets[off].to_u64()
+    if n == 0 {
+        return false
+    }
+    let base = off + 1
+    if c < sets[base] || c > sets[base + 2 * n - 1] {
+        return false
+    }
+    let lo: u64 = 0
+    let hi: u64 = n
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if sets[base + 2 * mid] <= c {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    c <= sets[base + 2 * lo + 1]
+}
+
+priv fn rx_class_has(re: Regex, off: u64, c: u32) -> bool {
+    if rx_set_has(re.sets, off, c) {
+        return true
+    }
+    if !re.ignore_case {
+        return false
+    }
+    let lo = uni_lower_cp(c)
+    if lo != c && rx_set_has(re.sets, off, lo) {
+        return true
+    }
+    let up = uni_upper_cp(c)
+    if up != c && rx_set_has(re.sets, off, up) {
+        return true
+    }
+    if re.unicode {
+        let f = uni_fold_cp(c)
+        if f != c && f != lo && rx_set_has(re.sets, off, f) {
+            return true
+        }
+    }
+    false
+}
+
+/// Character at pos (pos < len): unit, or code point in unicode mode. Returns (char, width).
+priv fn rx_fwd(s: [u16], pos: u64, u: bool) -> (u32, u64) {
+    let c = s[pos].to_u32()
+    if u && c >= 0xD800 && c <= 0xDBFF && pos + 1 < s.len() {
+        let d = s[pos + 1].to_u32()
+        if d >= 0xDC00 && d <= 0xDFFF {
+            return (0x10000 + ((c - 0xD800) << 10) + (d - 0xDC00), 2)
+        }
+    }
+    (c, 1)
+}
+
+/// Character ending at pos (pos > 0).
+priv fn rx_back(s: [u16], pos: u64, u: bool) -> (u32, u64) {
+    let c = s[pos - 1].to_u32()
+    if u && c >= 0xDC00 && c <= 0xDFFF && pos >= 2 {
+        let h = s[pos - 2].to_u32()
+        if h >= 0xD800 && h <= 0xDBFF {
+            return (0x10000 + ((h - 0xD800) << 10) + (c - 0xDC00), 2)
+        }
+    }
+    (c, 1)
+}
+
+priv fn rx_push3(mut st: Vec<u64>, a: u64, b: u64, c: u64) {
+    st.push(a)
+    st.push(b)
+    st.push(c)
+}
+
+/// Undoes every entry above height h (restores captures and registers).
+priv fn rx_unwind(mut re: Regex, mut caps: Vec<i64>, h: u64) {
+    while re.stack.len() > h {
+        let n = re.stack.len()
+        let tag = re.stack[n - 3]
+        let x = re.stack[n - 2]
+        let y = re.stack[n - 1]
+        re.stack.truncate(n - 3)
+        if tag == 1 {
+            caps[x] = y.to_i64()
+        } else if tag == 2 {
+            re.regs[x] = y.to_i64()
+        }
+    }
+}
+
+/// Keeps only the restore entries above height h (drops choice points and the sentinel).
+priv fn rx_keep_restores(mut re: Regex, h: u64) {
+    let w = h
+    let r = h
+    let n = re.stack.len()
+    while r < n {
+        let tag = re.stack[r]
+        if tag == 1 || tag == 2 {
+            re.stack[w] = tag
+            re.stack[w + 1] = re.stack[r + 1]
+            re.stack[w + 2] = re.stack[r + 2]
+            w += 3
+        }
+        r += 3
+    }
+    re.stack.truncate(w)
+}
+
+priv fn rx_backref(re: Regex, s: [u16], caps: Vec<i64>, n: u64, pos: u64, back: bool) -> i64 {
+    let a = caps[2 * n]
+    let b = caps[2 * n + 1]
+    if a < 0 || b < 0 {
+        return pos.to_i64()
+    }
+    let len = (b - a).to_u64()
+    let start: u64 = 0
+    if back {
+        if len > pos {
+            return -1
+        }
+        start = pos - len
+    } else {
+        if pos + len > s.len() {
+            return -1
+        }
+        start = pos
+    }
+    let au = a.to_u64()
+    if !re.ignore_case {
+        for k in 0..len {
+            if s[au + k] != s[start + k] {
+                return -1
+            }
+        }
+    } else {
+        let k: u64 = 0
+        while k < len {
+            let x = rx_fwd(s, au + k, re.unicode)
+            let y = rx_fwd(s, start + k, re.unicode)
+            if x.1 != y.1 || rx_canon(x.0, re.unicode) != rx_canon(y.0, re.unicode) {
+                return -1
+            }
+            k += x.1
+        }
+    }
+    if back { start.to_i64() } else { (pos + len).to_i64() }
+}
+
+/// Runs code from pc at pos. Returns the end position or -1. On success the entries the run
+/// pushed stay above a sentinel at the old stack height; on failure the stack is back to it.
+priv fn rx_run(mut re: Regex, s: [u16], mut caps: Vec<i64>, pc0: u64, pos0: u64) -> i64 {
+    let len = s.len()
+    let u = re.unicode
+    rx_push3(mut re.stack, 3, 0, 0)
+    let pc = pc0
+    let pos = pos0
+    loop {
+        let op = re.code[pc]
+        let bad = false
+        let back = op >= RX_BACK && op < 2 * RX_BACK
+        let base_op = if back { op - RX_BACK } else { op }
+        if (base_op == RX_CHAR || base_op == RX_CHAR_I || base_op == RX_ANY || base_op == RX_ALL || base_op == RX_CLASS || base_op == RX_NCLASS) {
+            let c: u32 = 0
+            let w: u64 = 0
+            if back {
+                if pos == 0 {
+                    bad = true
+                } else {
+                    let r = rx_back(s, pos, u)
+                    c = r.0
+                    w = r.1
+                }
+            } else if pos >= len {
+                bad = true
+            } else {
+                let r = rx_fwd(s, pos, u)
+                c = r.0
+                w = r.1
+            }
+            if !bad {
+                let ok = true
+                if (base_op == RX_CHAR) {
+                    ok = c == re.code[pc + 1]
+                } else if (base_op == RX_CHAR_I) {
+                    ok = rx_canon(c, u) == re.code[pc + 1]
+                } else if (base_op == RX_ANY) {
+                    ok = !uni_is_line_end(c)
+                } else if (base_op == RX_CLASS) {
+                    ok = rx_class_has(re, re.code[pc + 1].to_u64(), c)
+                } else if (base_op == RX_NCLASS) {
+                    ok = !rx_class_has(re, re.code[pc + 1].to_u64(), c)
+                }
+                if ok {
+                    if back {
+                        pos -= w
+                    } else {
+                        pos += w
+                    }
+                    if (base_op == RX_ANY || base_op == RX_ALL) {
+                        pc += 1
+                    } else {
+                        pc += 2
+                    }
+                } else {
+                    bad = true
+                }
+            }
+        } else if (op == RX_SPLIT) {
+            rx_push3(mut re.stack, 0, re.code[pc + 2].to_u64(), pos)
+            pc = re.code[pc + 1].to_u64()
+        } else if (op == RX_JMP) {
+            pc = re.code[pc + 1].to_u64()
+        } else if (op == RX_SAVE) {
+            let slot = re.code[pc + 1].to_u64()
+            rx_push3(mut re.stack, 1, slot, caps[slot].to_u64())
+            caps[slot] = pos.to_i64()
+            pc += 2
+        } else if (op == RX_MATCH) {
+            return pos.to_i64()
+        } else if (op == RX_BOL) {
+            if pos == 0 { pc += 1 } else { bad = true }
+        } else if (op == RX_EOL) {
+            if pos == len { pc += 1 } else { bad = true }
+        } else if (op == RX_MBOL) {
+            if pos == 0 || uni_is_line_end(s[pos - 1].to_u32()) { pc += 1 } else { bad = true }
+        } else if (op == RX_MEOL) {
+            if pos == len || uni_is_line_end(s[pos].to_u32()) { pc += 1 } else { bad = true }
+        } else if (op == RX_WB || op == RX_NWB) {
+            let extra = u && re.ignore_case
+            let a = pos > 0 && rx_is_word(s[pos - 1].to_u32(), extra)
+            let b = pos < len && rx_is_word(s[pos].to_u32(), extra)
+            let at_b = a != b
+            if at_b == (op == RX_WB) { pc += 1 } else { bad = true }
+        } else if (base_op == RX_BREF) {
+            let r = rx_backref(re, s, caps, re.code[pc + 1].to_u64(), pos, back)
+            if r < 0 {
+                bad = true
+            } else {
+                pos = r.to_u64()
+                pc += 2
+            }
+        } else if (op == RX_LOOK) {
+            let neg = re.code[pc + 2] != 0
+            let skip = re.code[pc + 3].to_u64()
+            let h = re.stack.len()
+            let r = rx_run(mut re, s, mut caps, pc + 4, pos)
+            if neg {
+                if r >= 0 {
+                    rx_unwind(mut re, mut caps, h)
+                    bad = true
+                } else {
+                    pc = skip
+                }
+            } else if r >= 0 {
+                rx_keep_restores(mut re, h)
+                pc = skip
+            } else {
+                bad = true
+            }
+        } else if (op == RX_REPSET) {
+            let reg = re.code[pc + 1].to_u64()
+            rx_push3(mut re.stack, 2, reg, re.regs[reg].to_u64())
+            re.regs[reg] = pos.to_i64()
+            pc += 2
+        } else if (op == RX_REPCHK) {
+            let reg = re.code[pc + 1].to_u64()
+            if re.regs[reg] == pos.to_i64() { bad = true } else { pc += 2 }
+        } else if (op == RX_CLEAR) {
+            let a = re.code[pc + 1].to_u64()
+            let b = re.code[pc + 2].to_u64()
+            for slot in a..b {
+                if caps[slot] >= 0 {
+                    rx_push3(mut re.stack, 1, slot, caps[slot].to_u64())
+                    caps[slot] = -1
+                }
+            }
+            pc += 3
+        } else {
+            bad = true
+        }
+        if bad {
+            loop {
+                let n = re.stack.len()
+                let tag = re.stack[n - 3]
+                let x = re.stack[n - 2]
+                let y = re.stack[n - 1]
+                re.stack.truncate(n - 3)
+                if tag == 0 {
+                    pc = x
+                    pos = y
+                    break
+                }
+                if tag == 1 {
+                    caps[x] = y.to_i64()
+                } else if tag == 2 {
+                    re.regs[x] = y.to_i64()
+                } else {
+                    return -1
+                }
+            }
+        }
+    }
+}
+
+priv fn rx_first_ok(re: Regex, c: u16) -> bool {
+    if c < 256 {
+        let v = c.to_u64()
+        return ((re.first[v / 64] >> (v % 64)) & 1) != 0
+    }
+    re.first_high
+}
+
+/// Runs the expression on `input` from position `at`. Fills `captures` with start/end pairs
+/// (2 per group, group 0 first, -1 when a group did not take part) and returns true on a match.
+pub fn Regex.exec(mut re: Regex, input: [u16], at: u64, mut captures: Vec<i64>) -> bool {
+    let ncap = 2 * (re.group_count + 1)
+    captures.clear()
+    for _ in 0..ncap {
+        captures.push(-1)
+    }
+    if re.regs.len() < re.nregs {
+        for _ in re.regs.len()..re.nregs {
+            re.regs.push(-1)
+        }
+    }
+    let len = input.len()
+    let pos = at
+    if re.unicode && pos > 0 && pos < len && input[pos] >= 0xDC00 && input[pos] <= 0xDFFF && input[pos - 1] >= 0xD800 && input[pos - 1] <= 0xDBFF {
+        pos -= 1
+    }
+    while pos <= len {
+        let try_here = true
+        if !re.first_any {
+            if pos >= len {
+                try_here = re.nullable
+            } else {
+                try_here = re.nullable || rx_first_ok(re, input[pos])
+            }
+        }
+        if try_here {
+            re.stack.clear()
+            let end = rx_run(mut re, input, mut captures, 0, pos)
+            re.stack.clear()
+            if end >= 0 {
+                captures[0] = pos.to_i64()
+                captures[1] = end
+                return true
+            }
+        }
+        if re.sticky || re.anchored {
+            break
+        }
+        if re.unicode && pos + 1 < len && input[pos] >= 0xD800 && input[pos] <= 0xDBFF && input[pos + 1] >= 0xDC00 && input[pos + 1] <= 0xDFFF {
+            pos += 2
+        } else {
+            pos += 1
+        }
+    }
+    false
+}
+
+/// The group number of a named group, or -1.
+pub fn Regex.group_of(re: Regex, name: [u16]) -> i64 {
+    for n in re.names {
+        if u16_eq(n.name, name) {
+            return n.group.to_i64()
+        }
+    }
+    -1
+}
+
+/// Text for RegExp.prototype.source: "(?:)" for an empty pattern, "/" and line breaks escaped.
+pub fn regex_source_text(pattern: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    if pattern.len() == 0 {
+        out.push('(')
+        out.push('?')
+        out.push(':')
+        out.push(')')
+        return out
+    }
+    let in_class = false
+    let i: u64 = 0
+    while i < pattern.len() {
+        let c = pattern[i]
+        if c == '\\' && i + 1 < pattern.len() {
+            out.push(c)
+            let d = pattern[i + 1]
+            if d == '\n' {
+                out.push('n')
+            } else if d == '\r' {
+                out.push('r')
+            } else if d == 0x2028 || d == 0x2029 {
+                out.push('u')
+                out.push('2')
+                out.push('0')
+                out.push('2')
+                out.push(if d == 0x2028 { '8' } else { '9' })
+            } else {
+                out.push(d)
+            }
+            i += 2
+            continue
+        }
+        if c == '[' {
+            in_class = true
+        } else if c == ']' {
+            in_class = false
+        }
+        if c == '/' && !in_class {
+            out.push('\\')
+            out.push('/')
+        } else if c == '\n' {
+            out.push('\\')
+            out.push('n')
+        } else if c == '\r' {
+            out.push('\\')
+            out.push('r')
+        } else if c == 0x2028 || c == 0x2029 {
+            out.push('\\')
+            out.push('u')
+            out.push('2')
+            out.push('0')
+            out.push('2')
+            out.push(if c == 0x2028 { '8' } else { '9' })
+        } else {
+            out.push(c)
+        }
+        i += 1
+    }
+    out
+}

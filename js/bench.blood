@@ -1,0 +1,84 @@
+namespace js.bench
+
+// Speed measurements (not tests): bytecode loops, map-engine draw and GSAP seeks.
+// Build: blood build js.bench.main -o jsbench.exe; run: jsbench ASSETS_DIR
+
+pub struct BenchHost {}
+
+fn bench_print(mut vm: js.Vm<BenchHost>, move this: js.Value, move args: js.Args) -> js.Value { js.Value.undefined() }
+
+fn bench_load(mut vm: js.Vm<BenchHost>, path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let src = std.sys.Fs.read_text(path) ?? ""
+    let r = try vm.run(src, path)
+    if r.err() is .Some(e) {
+        std.sys.Stdio.eprintln("$path: ${e.message}")
+        return false
+    }
+    true
+}
+
+fn ms_of(t: std.time.Timer) -> f64 needs { std.sys.Clock } { t.elapsed_ns().to_f64() / 1000000.0 }
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let a = std.os.args()
+    if a.len() < 2 {
+        std.sys.Stdio.eprintln("usage: jsbench ASSETS_DIR JS_DIR")
+        return 2
+    }
+    let assets = a[0].clone()
+    let jsdir = a[1].clone()
+    let vm = js.Vm.create(BenchHost {})
+    let p = vm.new_function("print", 0, bench_print)
+    vm.set_global("print", p)
+    let files = ["$jsdir/tests/map/prelude.js", "$jsdir/tests/gsap/prelude.js", "$jsdir/tests/bench/loops.js", "$assets/film-data.js", "$assets/titles.js", "$assets/tiles-list.js", "$assets/map-engine.js", "$assets/gsap.min.js"]
+    let t0 = std.time.Timer.start()
+    for f in files { if !bench_load(mut vm, f) { return 1 } }
+    let out = "load all scripts: ${ms_of(t0)} ms\n"
+    // micro loops
+    let names = ["loop_add", "loop_prop", "loop_call", "loop_array", "loop_closure", "loop_string", "loop_math"]
+    let iters: [f64; 7] = [20000000.0, 10000000.0, 5000000.0, 20000000.0, 5000000.0, 2000000.0, 2000000.0]
+    for i in 0..7 {
+        let f = vm.global(names[i])
+        let t = std.time.Timer.start()
+        let r = try vm.call(f, js.Value.undefined(), [js.Value.num(iters[i])])
+        let ms = ms_of(t)
+        if r.err() is .Some(e) { out.push("${names[i]}: ${e.message}\n") }
+        out.push("${names[i]}: ${ms} ms for ${iters[i]} iterations, ${iters[i] / ms / 1000.0} M iterations/s\n")
+    }
+    // map-engine draw
+    let m = vm.global("HFMap")
+    let draw = vm.get(m, "draw") ?? js.Value.undefined()
+    let camera = vm.get(m, "camera") ?? js.Value.undefined()
+    let ctx = vm.global("nullCtx")
+    let n: u64 = 600
+    let g1 = vm.gc_count
+    let t = std.time.Timer.start()
+    for k in 0..n {
+        let tt = (k.to_f64() * 1.6667) % 980.0
+        let r = try vm.call(draw, m, [ctx, js.Value.num(tt)])
+        if r.err() is .Some(e) {
+            out.push("draw failed: ${e.message}\n")
+            break
+        }
+    }
+    let ms = ms_of(t)
+    out.push("  gc runs during draws: ${vm.gc_count - g1}
+")
+    out.push("map-engine draw (no-op ctx): ${ms / n.to_f64()} ms per draw over $n draws\n")
+    let t2 = std.time.Timer.start()
+    for k in 0..(n * 10) {
+        let tt = (k.to_f64() * 0.16667) % 980.0
+        let _ = try vm.call(camera, m, [js.Value.num(tt)])
+    }
+    out.push("map-engine camera: ${ms_of(t2) / (n * 10).to_f64() * 1000.0} us per call\n")
+    // GSAP: a paused timeline seeked many times
+    let setup = "var BO = { x: 0, y: 0, r: 0, s: '0px' }; var BT = gsap.timeline({ paused: true }); BT.fromTo(BO, { x: 0 }, { x: 100, duration: 2, ease: 'expo.out' }).to(BO, { y: 50, duration: 1.5, ease: 'power3.in' }, '-=0.5').to(BO, { x: 300, r: 45, duration: 1, ease: 'elastic.out(1, 0.3)' }).to(BO, { s: '120px', duration: 0.75, ease: 'back.inOut(1.7)' }, '<0.2'); function benchSeek(n) { for (var i = 0; i < n; i++) BT.seek((i * 0.0167) % 5.8); return BO.x; }"
+    let _ = try vm.run(setup, "bench-setup")
+    let bs = vm.global("benchSeek")
+    let t3 = std.time.Timer.start()
+    let _ = try vm.call(bs, js.Value.undefined(), [js.Value.num(100000.0)])
+    out.push("gsap timeline seek: ${ms_of(t3) / 100000.0 * 1000.0} us per seek\n")
+    out.push("gc runs: ${vm.gc_count}, heap objects: ${vm.heap.objs.len()}\n")
+    std.sys.Stdio.write_out(std.bytes.of_str(out).view_of()) ?? ()
+    0
+}

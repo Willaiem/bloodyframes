@@ -1,0 +1,42 @@
+namespace js
+
+/// Appends String(x).
+pub fn push_number(mut out: Vec<u16>, x: f64) {
+    let before = out.len()
+    num_push(mut out, x)
+    if out.len() > before { return }
+    // fallback while number.blood is incomplete
+    if x != x {
+        push_ascii(mut out, "NaN")
+        return
+    }
+    if x == std.f64.INFINITY {
+        push_ascii(mut out, "Infinity")
+        return
+    }
+    if x == std.f64.NEG_INFINITY {
+        push_ascii(mut out, "-Infinity")
+        return
+    }
+    if x == 0.0 {
+        out.push('0')
+        return
+    }
+    if x == std.f64.trunc(x) && std.f64.abs(x) < 1e21 {
+        if x < 0.0 { out.push('-') }
+        let t = std.f64.abs(x)
+        let digits: Vec<u16> = []
+        while t >= 1.0 {
+            let d = t - std.f64.floor(t / 10.0) * 10.0
+            digits.push('0' + d.to_u16())
+            t = std.f64.floor(t / 10.0)
+        }
+        let i = digits.len()
+        while i > 0 {
+            i -= 1
+            out.push(digits[i])
+        }
+        return
+    }
+    push_ascii(mut out, "${x}")
+}

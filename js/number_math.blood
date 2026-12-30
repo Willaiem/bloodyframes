@@ -1,0 +1,1693 @@
+namespace js
+
+// Math functions as V8 computes them: ports of fdlibm (Sun, 1993) as used in V8's
+// base/ieee754, so results agree bit for bit. math_sin .. math_cbrt, math_atan2.
+// math_pow is different: V8 calls the C library pow, so this one rounds a double-double
+// result once (correctly rounded except in about 1 of 5,000 cases, where the C library itself
+// is not; see pow_positive at the end).
+
+priv fn fb(b: u64) -> f64 {
+    std.f64.from_bits(b)
+}
+
+priv fn hi_of(x: f64) -> i32 {
+    (x.to_bits() >> 32).to_u32().to_i32()
+}
+
+priv fn lo_of(x: f64) -> u32 {
+    (x.to_bits() & 0xffffffff).to_u32()
+}
+
+priv fn from_words(h: i32, l: u32) -> f64 {
+    std.f64.from_bits((h.to_u32().to_u64() << 32) | l.to_u64())
+}
+
+priv fn set_lo(x: f64, l: u32) -> f64 {
+    std.f64.from_bits((x.to_bits() & 0xffffffff00000000) | l.to_u64())
+}
+
+priv fn set_hi(x: f64, h: i32) -> f64 {
+    std.f64.from_bits((h.to_u32().to_u64() << 32) | (x.to_bits() & 0xffffffff))
+}
+
+priv fn fl_scalbn(x0: f64, n: i32) -> f64 {
+    let x = x0
+    let hx = hi_of(x)
+    let lx = lo_of(x)
+    let k = (hx & 0x7ff00000) >> 20
+    if k == 0 {
+        if (lx | (hx & 0x7fffffff).to_u32()) == 0 {
+            return x
+        }
+        x *= fb(0x4350000000000000)
+        hx = hi_of(x)
+        k = ((hx & 0x7ff00000) >> 20) - 54
+        if n < -50000 {
+            return 1.0e-300 * x
+        }
+    }
+    if k == 0x7ff {
+        return x + x
+    }
+    k = k + n
+    if k > 0x7fe {
+        return 1.0e300 * std.f64.copysign(1.0e300, x)
+    }
+    if k > 0 {
+        return set_hi(x, (hx & (0x800fffffu32).to_i32()) | (k << 20))
+    }
+    if k <= -54 {
+        if n > 50000 {
+            return 1.0e300 * std.f64.copysign(1.0e300, x)
+        }
+        return 1.0e-300 * std.f64.copysign(1.0e-300, x)
+    }
+    k += 54
+    set_hi(x, (hx & (0x800fffffu32).to_i32()) | (k << 20)) * fb(0x3C90000000000000)
+}
+
+priv const TWO_OVER_PI: [i32; 66] = [
+    0xA2F983, 0x6E4E44, 0x1529FC, 0x2757D1, 0xF534DD, 0xC0DB62, 0x95993C, 0x439041, 0xFE5163,
+    0xABDEBB, 0xC561B7, 0x246E3A, 0x424DD2, 0xE00649, 0x2EEA09, 0xD1921C, 0xFE1DEB, 0x1CB129,
+    0xA73EE8, 0x8235F5, 0x2EBB44, 0x84E99C, 0x7026B4, 0x5F7E41, 0x3991D6, 0x398353, 0x39F49C,
+    0x845F8B, 0xBDF928, 0x3B1FF8, 0x97FFDE, 0x05980F, 0xEF2F11, 0x8B5A0A, 0x6D1F6D, 0x367ECF,
+    0x27CB09, 0xB74F46, 0x3F669E, 0x5FEA2D, 0x7527BA, 0xC7EBE5, 0xF17B3D, 0x0739F7, 0x8A5292,
+    0xEA6BFB, 0x5FB11F, 0x8D5D08, 0x560330, 0x46FC7B, 0x6BABF0, 0xCFBC20, 0x9AF436, 0x1DA9E3,
+    0x91615E, 0xE61B08, 0x659985, 0x5F14A0, 0x68408D, 0xFFD880, 0x4D7327, 0x310606, 0x1556CA,
+    0x73A8C9, 0x60E27B, 0xC08C6B,
+]
+
+priv const NPIO2_HW: [i32; 32] = [
+    0x3ff921fb, 0x400921fb, 0x4012d97c, 0x401921fb, 0x401f6a7a, 0x4022d97c, 0x4025fdbb, 0x402921fb,
+    0x402c463a, 0x402f6a7a, 0x4031475c, 0x4032d97c, 0x40346b9c, 0x4035fdbb, 0x40378fdb, 0x403921fb,
+    0x403ab41b, 0x403c463a, 0x403dd85a, 0x403f6a7a, 0x40407e4c, 0x4041475c, 0x4042106c, 0x4042d97c,
+    0x4043a28c, 0x40446b9c, 0x404534ac, 0x4045fdbb, 0x4046c6cb, 0x40478fdb, 0x404858eb, 0x404921fb,
+]
+
+priv const PIO2_PARTS: [u64; 8] = [
+    0x3FF921FB40000000, 0x3E74442D00000000, 0x3CF8469880000000, 0x3B78CC5160000000,
+    0x39F01B8380000000, 0x387A252040000000, 0x36E3822280000000, 0x3569F31D00000000,
+]
+
+/// __kernel_rem_pio2 for prec 2 (53 bit). x has nx 24-bit chunks.
+@overflow(wrap)
+priv fn kernel_rem_pio2(x: [f64], e0: i32, nx: i32) -> (f64, f64, i32) {
+    let two24 = fb(0x4170000000000000)
+    let twon24 = fb(0x3E70000000000000)
+    let jk: i32 = 4
+    let jp = jk
+    let jx = nx - 1
+    let jv = (e0 - 3) / 24
+    if jv < 0 {
+        jv = 0
+    }
+    let q0 = e0 - 24 * (jv + 1)
+    let f: Vec<f64> = Vec.filled(20, 0.0)
+    let q: Vec<f64> = Vec.filled(20, 0.0)
+    let fq: Vec<f64> = Vec.filled(20, 0.0)
+    let iq: Vec<i32> = Vec.filled(20, 0)
+    let j = jv - jx
+    let m = jx + jk
+    for i in 0..(m + 1).to_u64() {
+        f[i] = if j < 0 { 0.0 } else { TWO_OVER_PI[j.to_u64()].to_f64() }
+        j += 1
+    }
+    for i in 0..(jk + 1).to_u64() {
+        let fw: f64 = 0.0
+        for jj in 0..(jx + 1).to_u64() {
+            fw += x[jj] * f[jx.to_u64() + i - jj]
+        }
+        q[i] = fw
+    }
+    let jz = jk
+    let z: f64 = 0.0
+    let n: i32 = 0
+    let ih: i32 = 0
+    loop {
+        // distill q[] into iq[] reversingly
+        let i: u64 = 0
+        let jj = jz
+        z = q[jz.to_u64()]
+        while jj > 0 {
+            let fw = (twon24 * z).to_i32().to_f64()
+            iq[i] = (z - two24 * fw).to_i32()
+            z = q[(jj - 1).to_u64()] + fw
+            i += 1
+            jj -= 1
+        }
+        z = fl_scalbn(z, q0)
+        z -= 8.0 * std.f64.floor(z * 0.125)
+        n = z.to_i32()
+        z -= n.to_f64()
+        ih = 0
+        if q0 > 0 {
+            let t = iq[(jz - 1).to_u64()] >> (24 - q0)
+            n += t
+            iq[(jz - 1).to_u64()] -= t << (24 - q0)
+            ih = iq[(jz - 1).to_u64()] >> (23 - q0)
+        } else if q0 == 0 {
+            ih = iq[(jz - 1).to_u64()] >> 23
+        } else if z >= 0.5 {
+            ih = 2
+        }
+        if ih > 0 {
+            n += 1
+            let carry: i32 = 0
+            for k in 0..jz.to_u64() {
+                let v = iq[k]
+                if carry == 0 {
+                    if v != 0 {
+                        carry = 1
+                        iq[k] = 0x1000000 - v
+                    }
+                } else {
+                    iq[k] = 0xffffff - v
+                }
+            }
+            if q0 > 0 {
+                if q0 == 1 {
+                    iq[(jz - 1).to_u64()] &= 0x7fffff
+                } else if q0 == 2 {
+                    iq[(jz - 1).to_u64()] &= 0x3fffff
+                }
+            }
+            if ih == 2 {
+                z = 1.0 - z
+                if carry != 0 {
+                    z -= fl_scalbn(1.0, q0)
+                }
+            }
+        }
+        if z == 0.0 {
+            let acc: i32 = 0
+            let k = jz - 1
+            while k >= jk {
+                acc |= iq[k.to_u64()]
+                k -= 1
+            }
+            if acc == 0 {
+                let kk: i32 = 1
+                while jk >= kk && iq[(jk - kk).to_u64()] == 0 {
+                    kk += 1
+                }
+                let ii = jz + 1
+                while ii <= jz + kk {
+                    f[(jx + ii).to_u64()] = TWO_OVER_PI[(jv + ii).to_u64()].to_f64()
+                    let fw: f64 = 0.0
+                    for jj2 in 0..(jx + 1).to_u64() {
+                        fw += x[jj2] * f[(jx + ii).to_u64() - jj2]
+                    }
+                    q[ii.to_u64()] = fw
+                    ii += 1
+                }
+                jz += kk
+                continue
+            }
+        }
+        break
+    }
+    if z == 0.0 {
+        jz -= 1
+        q0 -= 24
+        while iq[jz.to_u64()] == 0 {
+            jz -= 1
+            q0 -= 24
+        }
+    } else {
+        z = fl_scalbn(z, -q0)
+        if z >= two24 {
+            let fw = (twon24 * z).to_i32().to_f64()
+            iq[jz.to_u64()] = (z - two24 * fw).to_i32()
+            jz += 1
+            q0 += 24
+            iq[jz.to_u64()] = fw.to_i32()
+        } else {
+            iq[jz.to_u64()] = z.to_i32()
+        }
+    }
+    let fw = fl_scalbn(1.0, q0)
+    let i = jz
+    while i >= 0 {
+        q[i.to_u64()] = fw * iq[i.to_u64()].to_f64()
+        fw *= twon24
+        i -= 1
+    }
+    i = jz
+    while i >= 0 {
+        let acc: f64 = 0.0
+        let k: i32 = 0
+        while k <= jp && k <= jz - i {
+            acc += fb(PIO2_PARTS[k.to_u64()]) * q[(i + k).to_u64()]
+            k += 1
+        }
+        fq[(jz - i).to_u64()] = acc
+        i -= 1
+    }
+    let acc: f64 = 0.0
+    i = jz
+    while i >= 0 {
+        acc += fq[i.to_u64()]
+        i -= 1
+    }
+    let y0 = if ih == 0 { acc } else { -acc }
+    acc = fq[0] - acc
+    i = 1
+    while i <= jz {
+        acc += fq[i.to_u64()]
+        i += 1
+    }
+    let y1 = if ih == 0 { acc } else { -acc }
+    (y0, y1, n & 7)
+}
+
+/// __ieee754_rem_pio2: x = n * pi/2 + (y0 + y1).
+@overflow(wrap)
+priv fn rem_pio2(x: f64) -> (f64, f64, i32) {
+    let pio2_1 = fb(0x3FF921FB54400000)
+    let pio2_1t = fb(0x3DD0B4611A626331)
+    let pio2_2 = fb(0x3DD0B4611A600000)
+    let pio2_2t = fb(0x3BA3198A2E037073)
+    let pio2_3 = fb(0x3BA3198A2E000000)
+    let pio2_3t = fb(0x397B839A252049C1)
+    let invpio2 = fb(0x3FE45F306DC9C883)
+    let hx = hi_of(x)
+    let ix = hx & 0x7fffffff
+    if ix <= 0x3fe921fb {
+        return (x, 0.0, 0)
+    }
+    if ix < 0x4002d97c {
+        if hx > 0 {
+            let z = x - pio2_1
+            if ix != 0x3ff921fb {
+                let y0 = z - pio2_1t
+                return (y0, (z - y0) - pio2_1t, 1)
+            }
+            z -= pio2_2
+            let y0 = z - pio2_2t
+            return (y0, (z - y0) - pio2_2t, 1)
+        }
+        let z = x + pio2_1
+        if ix != 0x3ff921fb {
+            let y0 = z + pio2_1t
+            return (y0, (z - y0) + pio2_1t, -1)
+        }
+        z += pio2_2
+        let y0 = z + pio2_2t
+        return (y0, (z - y0) + pio2_2t, -1)
+    }
+    if ix <= 0x413921fb {
+        let t = std.f64.abs(x)
+        let n = (t * invpio2 + 0.5).to_i32()
+        let fnv = n.to_f64()
+        let r = t - fnv * pio2_1
+        let w = fnv * pio2_1t
+        let y0: f64 = 0.0
+        if n < 32 && ix != NPIO2_HW[(n - 1).to_u64()] {
+            y0 = r - w
+        } else {
+            let j = ix >> 20
+            y0 = r - w
+            let high = hi_of(y0)
+            let i = j - ((high >> 20) & 0x7ff)
+            if i > 16 {
+                let t2 = r
+                w = fnv * pio2_2
+                r = t2 - w
+                w = fnv * pio2_2t - ((t2 - r) - w)
+                y0 = r - w
+                let high2 = hi_of(y0)
+                let i2 = j - ((high2 >> 20) & 0x7ff)
+                if i2 > 49 {
+                    let t3 = r
+                    w = fnv * pio2_3
+                    r = t3 - w
+                    w = fnv * pio2_3t - ((t3 - r) - w)
+                    y0 = r - w
+                }
+            }
+        }
+        let y1 = (r - y0) - w
+        if hx < 0 {
+            return (-y0, -y1, -n)
+        }
+        return (y0, y1, n)
+    }
+    if ix >= 0x7ff00000 {
+        let v = x - x
+        return (v, v, 0)
+    }
+    let low = lo_of(x)
+    let e0 = (ix >> 20) - 1046
+    let z = from_words(ix - (e0 << 20), low)
+    let tx: Vec<f64> = [0.0, 0.0, 0.0]
+    for i in 0..2 {
+        tx[i] = z.to_i32().to_f64()
+        z = (z - tx[i]) * fb(0x4170000000000000)
+    }
+    tx[2] = z
+    let nx: i32 = 3
+    while tx[(nx - 1).to_u64()] == 0.0 {
+        nx -= 1
+    }
+    let r = kernel_rem_pio2(tx, e0, nx)
+    if hx < 0 {
+        return (-r.0, -r.1, -r.2)
+    }
+    r
+}
+
+priv fn kernel_sin(x: f64, y: f64, iy: i32) -> f64 {
+    let ix = hi_of(x) & 0x7fffffff
+    if ix < 0x3e400000 {
+        if x.to_i32() == 0 {
+            return x
+        }
+    }
+    let z = x * x
+    let v = z * x
+    let r = fb(0x3F8111111110F8A6) + z * (fb(0xBF2A01A019C161D5) + z * (fb(0x3EC71DE357B1FE7D) + z * (fb(0xBE5AE5E68A2B9CEB) + z * fb(0x3DE5D93A5ACFD57C))))
+    let s1 = fb(0xBFC5555555555549)
+    if iy == 0 {
+        return x + v * (s1 + z * r)
+    }
+    x - ((z * (0.5 * y - v * r) - y) - v * s1)
+}
+
+priv fn kernel_cos(x: f64, y: f64) -> f64 {
+    let ix = hi_of(x) & 0x7fffffff
+    if ix < 0x3e400000 {
+        if x.to_i32() == 0 {
+            return 1.0
+        }
+    }
+    let z = x * x
+    let r = z * (fb(0x3FA555555555554C) + z * (fb(0xBF56C16C16C15177) + z * (fb(0x3EFA01A019CB1590) + z * (fb(0xBE927E4F809C52AD) + z * (fb(0x3E21EE9EBDB4B1C4) + z * fb(0xBDA8FAE9BE8838D4))))))
+    if ix < 0x3FD33333 {
+        return 1.0 - (0.5 * z - (z * r - x * y))
+    }
+    let qx = if ix > 0x3fe90000 { 0.28125 } else { from_words(ix - 0x00200000, 0) }
+    let hz = 0.5 * z - qx
+    let a = 1.0 - qx
+    a - (hz - (z * r - x * y))
+}
+
+priv const TAN_T: [u64; 13] = [
+    0x3FD5555555555563, 0x3FC111111110FE7A, 0x3FABA1BA1BB341FE, 0x3F9664F48406D637,
+    0x3F8226E3E96E8493, 0x3F6D6D22C9560328, 0x3F57DBC8FEE08315, 0x3F4344D8F2F26501,
+    0x3F3026F71A8D1068, 0x3F147E88A03792A6, 0x3F12B80F32F0A7E9, 0xBEF375CBDB605373,
+    0x3EFB2A7074BF7AD4,
+]
+
+priv fn tt(i: u64) -> f64 {
+    fb(TAN_T[i])
+}
+
+priv fn kernel_tan(x0: f64, y0: f64, iy: i32) -> f64 {
+    let x = x0
+    let y = y0
+    let hx = hi_of(x)
+    let ix = hx & 0x7fffffff
+    if ix < 0x3e300000 {
+        if x.to_i32() == 0 {
+            let low = lo_of(x)
+            if ((ix.to_u32() | low) | (iy + 1).to_u32()) == 0 {
+                return 1.0 / std.f64.abs(x)
+            }
+            if iy == 1 {
+                return x
+            }
+            let w = x + y
+            let z = set_lo(w, 0)
+            let v = y - (z - x)
+            let a = -1.0 / w
+            let t = set_lo(a, 0)
+            let s = 1.0 + t * z
+            return t + a * (s + t * v)
+        }
+    }
+    if ix >= 0x3FE59428 {
+        if hx < 0 {
+            x = -x
+            y = -y
+        }
+        let z = fb(0x3FE921FB54442D18) - x
+        let w = fb(0x3C81A62633145C07) - y
+        x = z + w
+        y = 0.0
+    }
+    let z = x * x
+    let w = z * z
+    let r = tt(1) + w * (tt(3) + w * (tt(5) + w * (tt(7) + w * (tt(9) + w * tt(11)))))
+    let v = z * (tt(2) + w * (tt(4) + w * (tt(6) + w * (tt(8) + w * (tt(10) + w * tt(12))))))
+    let s = z * x
+    r = y + z * (s * (r + v) + y)
+    r += tt(0) * s
+    w = x + r
+    if ix >= 0x3FE59428 {
+        let vv = iy.to_f64()
+        return (1 - ((hx >> 30) & 2)).to_f64() * (vv - 2.0 * (x - (w * w / (w + vv) - r)))
+    }
+    if iy == 1 {
+        return w
+    }
+    let z2 = set_lo(w, 0)
+    let v2 = r - (z2 - x)
+    let a = -1.0 / w
+    let t = set_lo(a, 0)
+    let s2 = 1.0 + t * z2
+    t + a * (s2 + t * v2)
+}
+
+/// Math.sin.
+pub fn math_sin(x: f64) -> f64 {
+    let ix = hi_of(x) & 0x7fffffff
+    if ix <= 0x3fe921fb {
+        return kernel_sin(x, 0.0, 0)
+    }
+    if ix >= 0x7ff00000 {
+        return x - x
+    }
+    let r = rem_pio2(x)
+    let n = r.2 & 3
+    if n == 0 {
+        kernel_sin(r.0, r.1, 1)
+    } else if n == 1 {
+        kernel_cos(r.0, r.1)
+    } else if n == 2 {
+        -kernel_sin(r.0, r.1, 1)
+    } else {
+        -kernel_cos(r.0, r.1)
+    }
+}
+
+/// Math.cos.
+pub fn math_cos(x: f64) -> f64 {
+    let ix = hi_of(x) & 0x7fffffff
+    if ix <= 0x3fe921fb {
+        return kernel_cos(x, 0.0)
+    }
+    if ix >= 0x7ff00000 {
+        return x - x
+    }
+    let r = rem_pio2(x)
+    let n = r.2 & 3
+    if n == 0 {
+        kernel_cos(r.0, r.1)
+    } else if n == 1 {
+        -kernel_sin(r.0, r.1, 1)
+    } else if n == 2 {
+        -kernel_cos(r.0, r.1)
+    } else {
+        kernel_sin(r.0, r.1, 1)
+    }
+}
+
+/// Math.tan.
+pub fn math_tan(x: f64) -> f64 {
+    let ix = hi_of(x) & 0x7fffffff
+    if ix <= 0x3fe921fb {
+        return kernel_tan(x, 0.0, 1)
+    }
+    if ix >= 0x7ff00000 {
+        return x - x
+    }
+    let r = rem_pio2(x)
+    kernel_tan(r.0, r.1, 1 - ((r.2 & 1) << 1))
+}
+
+priv fn asin_pq(t: f64) -> (f64, f64) {
+    let p = t * (fb(0x3FC5555555555555) + t * (fb(0xBFD4D61203EB6F7D) + t * (fb(0x3FC9C1550E884455) + t * (fb(0xBFA48228B5688F3B) + t * (fb(0x3F49EFE07501B288) + t * fb(0x3F023DE10DFDF709))))))
+    let q = 1.0 + t * (fb(0xC0033A271C8A2D4B) + t * (fb(0x40002AE59C598AC8) + t * (fb(0xBFE6066C1B8D0159) + t * fb(0x3FB3B8C5B12E9282))))
+    (p, q)
+}
+
+/// Math.asin.
+pub fn math_asin(x: f64) -> f64 {
+    let pio2_hi = fb(0x3FF921FB54442D18)
+    let pio2_lo = fb(0x3C91A62633145C07)
+    let pio4_hi = fb(0x3FE921FB54442D18)
+    let hx = hi_of(x)
+    let ix = hx & 0x7fffffff
+    if ix >= 0x3ff00000 {
+        let lx = lo_of(x)
+        if ((ix - 0x3ff00000).to_u32() | lx) == 0 {
+            return x * pio2_hi + x * pio2_lo
+        }
+        return (x - x) / (x - x)
+    }
+    if ix < 0x3fe00000 {
+        let t: f64 = 0.0
+        if ix < 0x3e400000 {
+            if 1.0e300 + x > 1.0 {
+                return x
+            }
+        } else {
+            t = x * x
+        }
+        let pq = asin_pq(t)
+        let w = pq.0 / pq.1
+        return x + x * w
+    }
+    let w = 1.0 - std.f64.abs(x)
+    let t = w * 0.5
+    let pq = asin_pq(t)
+    let p = pq.0
+    let q = pq.1
+    let s = std.f64.sqrt(t)
+    let res: f64 = 0.0
+    if ix >= 0x3FEF3333 {
+        let w2 = p / q
+        res = pio2_hi - (2.0 * (s + s * w2) - pio2_lo)
+    } else {
+        let w2 = set_lo(s, 0)
+        let c = (t - w2 * w2) / (s + w2)
+        let r = p / q
+        let p2 = 2.0 * s * r - (pio2_lo - 2.0 * c)
+        let q2 = pio4_hi - 2.0 * w2
+        res = pio4_hi - (p2 - q2)
+    }
+    if hx > 0 { res } else { -res }
+}
+
+/// Math.acos.
+pub fn math_acos(x: f64) -> f64 {
+    let pi = fb(0x400921FB54442D18)
+    let pio2_hi = fb(0x3FF921FB54442D18)
+    let pio2_lo = fb(0x3C91A62633145C07)
+    let hx = hi_of(x)
+    let ix = hx & 0x7fffffff
+    if ix >= 0x3ff00000 {
+        let lx = lo_of(x)
+        if ((ix - 0x3ff00000).to_u32() | lx) == 0 {
+            if hx > 0 {
+                return 0.0
+            }
+            return pi + 2.0 * pio2_lo
+        }
+        return (x - x) / (x - x)
+    }
+    if ix < 0x3fe00000 {
+        if ix <= 0x3c600000 {
+            return pio2_hi + pio2_lo
+        }
+        let z = x * x
+        let pq = asin_pq(z)
+        let r = pq.0 / pq.1
+        return pio2_hi - (x - (pio2_lo - x * r))
+    }
+    if hx < 0 {
+        let z = (1.0 + x) * 0.5
+        let pq = asin_pq(z)
+        let s = std.f64.sqrt(z)
+        let r = pq.0 / pq.1
+        let w = r * s - pio2_lo
+        return pi - 2.0 * (s + w)
+    }
+    let z = (1.0 - x) * 0.5
+    let s = std.f64.sqrt(z)
+    let df = set_lo(s, 0)
+    let c = (z - df * df) / (s + df)
+    let pq = asin_pq(z)
+    let r = pq.0 / pq.1
+    let w = r * s + c
+    2.0 * (df + w)
+}
+
+priv const ATAN_HI: [u64; 4] = [0x3FDDAC670561BB4F, 0x3FE921FB54442D18, 0x3FEF730BD281F69B, 0x3FF921FB54442D18]
+priv const ATAN_LO: [u64; 4] = [0x3C7A2B7F222F65E2, 0x3C81A62633145C07, 0x3C7007887AF0CBBD, 0x3C91A62633145C07]
+priv const ATAN_T: [u64; 11] = [
+    0x3FD555555555550D, 0xBFC999999998EBC4, 0x3FC24924920083FF, 0xBFBC71C6FE231671,
+    0x3FB745CDC54C206E, 0xBFB3B0F2AF749A6D, 0x3FB10D66A0D03D51, 0xBFADDE2D52DEFD9A,
+    0x3FA97B4B24760DEB, 0xBFA2B4442C6A6C2F, 0x3F90AD3AE322DA11,
+]
+
+priv fn at(i: u64) -> f64 {
+    fb(ATAN_T[i])
+}
+
+/// Math.atan.
+pub fn math_atan(x0: f64) -> f64 {
+    let x = x0
+    let hx = hi_of(x)
+    let ix = hx & 0x7fffffff
+    if ix >= 0x44100000 {
+        if x != x {
+            return x + x
+        }
+        if hx > 0 {
+            return fb(ATAN_HI[3]) + fb(ATAN_LO[3])
+        }
+        return -fb(ATAN_HI[3]) - fb(ATAN_LO[3])
+    }
+    let id: i64 = -1
+    if ix < 0x3fdc0000 {
+        if ix < 0x3e400000 {
+            if 1.0e300 + x > 1.0 {
+                return x
+            }
+        }
+    } else {
+        x = std.f64.abs(x)
+        if ix < 0x3ff30000 {
+            if ix < 0x3fe60000 {
+                id = 0
+                x = (2.0 * x - 1.0) / (2.0 + x)
+            } else {
+                id = 1
+                x = (x - 1.0) / (x + 1.0)
+            }
+        } else if ix < 0x40038000 {
+            id = 2
+            x = (x - 1.5) / (1.0 + 1.5 * x)
+        } else {
+            id = 3
+            x = -1.0 / x
+        }
+    }
+    let z = x * x
+    let w = z * z
+    let s1 = z * (at(0) + w * (at(2) + w * (at(4) + w * (at(6) + w * (at(8) + w * at(10))))))
+    let s2 = w * (at(1) + w * (at(3) + w * (at(5) + w * (at(7) + w * at(9)))))
+    if id < 0 {
+        return x - x * (s1 + s2)
+    }
+    let k = id.to_u64()
+    let r = fb(ATAN_HI[k]) - ((x * (s1 + s2) - fb(ATAN_LO[k])) - x)
+    if hx < 0 { -r } else { r }
+}
+
+/// Math.atan2(y, x).
+pub fn math_atan2(y: f64, x: f64) -> f64 {
+    let tiny: f64 = 1.0e-300
+    let pi_o_4 = fb(0x3FE921FB54442D18)
+    let pi_o_2 = fb(0x3FF921FB54442D18)
+    let pi = fb(0x400921FB54442D18)
+    let pi_lo = fb(0x3CA1A62633145C07)
+    if x != x || y != y {
+        return x + y
+    }
+    let hx = hi_of(x)
+    let lx = lo_of(x)
+    let ix = hx & 0x7fffffff
+    let hy = hi_of(y)
+    let ly = lo_of(y)
+    let iy = hy & 0x7fffffff
+    if hx == 0x3ff00000 && lx == 0 {
+        return math_atan(y)
+    }
+    let m = ((hy >> 31) & 1) | ((hx >> 30) & 2)
+    if (iy.to_u32() | ly) == 0 {
+        if m == 0 || m == 1 {
+            return y
+        }
+        if m == 2 {
+            return pi + tiny
+        }
+        return -pi - tiny
+    }
+    if (ix.to_u32() | lx) == 0 {
+        return if hy < 0 { -pi_o_2 - tiny } else { pi_o_2 + tiny }
+    }
+    if ix == 0x7ff00000 {
+        if iy == 0x7ff00000 {
+            if m == 0 {
+                return pi_o_4 + tiny
+            }
+            if m == 1 {
+                return -pi_o_4 - tiny
+            }
+            if m == 2 {
+                return 3.0 * pi_o_4 + tiny
+            }
+            return -3.0 * pi_o_4 - tiny
+        }
+        if m == 0 {
+            return 0.0
+        }
+        if m == 1 {
+            return -0.0
+        }
+        if m == 2 {
+            return pi + tiny
+        }
+        return -pi - tiny
+    }
+    if iy == 0x7ff00000 {
+        return if hy < 0 { -pi_o_2 - tiny } else { pi_o_2 + tiny }
+    }
+    let k = (iy - ix) >> 20
+    let z: f64 = 0.0
+    let mm = m
+    if k > 60 {
+        z = pi_o_2 + 0.5 * pi_lo
+        mm = m & 1
+    } else if hx < 0 && k < -60 {
+        z = 0.0
+    } else {
+        z = math_atan(std.f64.abs(y / x))
+    }
+    if mm == 0 {
+        z
+    } else if mm == 1 {
+        -z
+    } else if mm == 2 {
+        pi - (z - pi_lo)
+    } else {
+        (z - pi_lo) - pi
+    }
+}
+
+/// Math.exp.
+@overflow(wrap)
+pub fn math_exp(x0: f64) -> f64 {
+    let x = x0
+    let ln2hi = fb(0x3fe62e42fee00000)
+    let ln2lo = fb(0x3dea39ef35793c76)
+    let invln2 = fb(0x3ff71547652b82fe)
+    let hxs = hi_of(x).to_u32()
+    let xsb = ((hxs >> 31) & 1).to_i32()
+    let hx = hxs & 0x7fffffff
+    if hx >= 0x40862E42 {
+        if hx >= 0x7ff00000 {
+            if x != x {
+                return x + x
+            }
+            return if xsb == 0 { x } else { 0.0 }
+        }
+        if x > fb(0x40862E42FEFA39EF) {
+            return std.f64.INFINITY
+        }
+        if x < fb(0xc0874910D52D3051) {
+            return 0.0
+        }
+    }
+    let hi: f64 = 0.0
+    let lo: f64 = 0.0
+    let k: i32 = 0
+    if hx > 0x3fd62e42 {
+        if hx < 0x3FF0A2B2 {
+            if x == 1.0 {
+                return fb(0x4005bf0a8b145769)
+            }
+            if xsb == 0 {
+                hi = x - ln2hi
+                lo = ln2lo
+            } else {
+                hi = x + ln2hi
+                lo = -ln2lo
+            }
+            k = 1 - xsb - xsb
+        } else {
+            let half = if xsb == 0 { 0.5 } else { -0.5 }
+            k = (invln2 * x + half).to_i32()
+            let t = k.to_f64()
+            hi = x - t * ln2hi
+            lo = t * ln2lo
+        }
+        x = hi - lo
+    } else if hx < 0x3e300000 {
+        if 1.0e300 + x > 1.0 {
+            return 1.0 + x
+        }
+    } else {
+        k = 0
+    }
+    let t = x * x
+    let twopk = if k >= -1021 { from_words(0x3ff00000 + (k << 20), 0) } else { from_words(0x3ff00000 + ((k + 1000) << 20), 0) }
+    let c = x - t * (fb(0x3FC555555555553E) + t * (fb(0xBF66C16C16BEBD93) + t * (fb(0x3F11566AAF25DE2C) + t * (fb(0xBEBBBD41C5D26BF1) + t * fb(0x3E66376972BEA4D0)))))
+    if k == 0 {
+        return 1.0 - ((x * c) / (c - 2.0) - x)
+    }
+    let y = 1.0 - ((lo - (x * c) / (2.0 - c)) - hi)
+    if k >= -1021 {
+        if k == 1024 {
+            return y * 2.0 * fb(0x7FE0000000000000)
+        }
+        return y * twopk
+    }
+    y * twopk * fb(0x0170000000000000)
+}
+
+priv const LG: [u64; 7] = [
+    0x3FE5555555555593, 0x3FD999999997FA04, 0x3FD2492494229359, 0x3FCC71C51D8E78AF,
+    0x3FC7466496CB03DE, 0x3FC39A09D078C69F, 0x3FC2F112DF3E5244,
+]
+
+priv fn lg(i: u64) -> f64 {
+    fb(LG[i])
+}
+
+/// Math.log.
+@overflow(wrap)
+pub fn math_log(x0: f64) -> f64 {
+    let x = x0
+    let ln2_hi = fb(0x3fe62e42fee00000)
+    let ln2_lo = fb(0x3dea39ef35793c76)
+    let hx = hi_of(x)
+    let lx = lo_of(x)
+    let k: i32 = 0
+    if hx < 0x00100000 {
+        if ((hx & 0x7fffffff).to_u32() | lx) == 0 {
+            return std.f64.NEG_INFINITY
+        }
+        if hx < 0 {
+            return std.f64.NAN
+        }
+        k -= 54
+        x *= fb(0x4350000000000000)
+        hx = hi_of(x)
+    }
+    if hx >= 0x7ff00000 {
+        return x + x
+    }
+    k += (hx >> 20) - 1023
+    hx &= 0x000fffff
+    let i = (hx + 0x95f64) & 0x100000
+    x = set_hi(x, hx | (i ^ 0x3ff00000))
+    k += i >> 20
+    let f = x - 1.0
+    if (0x000fffff & (2 + hx)) < 3 {
+        if f == 0.0 {
+            if k == 0 {
+                return 0.0
+            }
+            let dk = k.to_f64()
+            return dk * ln2_hi + dk * ln2_lo
+        }
+        let r = f * f * (0.5 - 0.33333333333333333 * f)
+        if k == 0 {
+            return f - r
+        }
+        let dk = k.to_f64()
+        return dk * ln2_hi - ((r - dk * ln2_lo) - f)
+    }
+    let s = f / (2.0 + f)
+    let dk = k.to_f64()
+    let z = s * s
+    let ii = hx - 0x6147a
+    let w = z * z
+    let j = 0x6b851 - hx
+    let t1 = w * (lg(1) + w * (lg(3) + w * lg(5)))
+    let t2 = z * (lg(0) + w * (lg(2) + w * (lg(4) + w * lg(6))))
+    ii |= j
+    let r = t2 + t1
+    if ii > 0 {
+        let hfsq = 0.5 * f * f
+        if k == 0 {
+            return f - (hfsq - s * (hfsq + r))
+        }
+        return dk * ln2_hi - ((hfsq - (s * (hfsq + r) + dk * ln2_lo)) - f)
+    }
+    if k == 0 {
+        return f - s * (f - r)
+    }
+    dk * ln2_hi - ((s * (f - r) - dk * ln2_lo) - f)
+}
+
+/// Math.log1p.
+@overflow(wrap)
+pub fn math_log1p(x: f64) -> f64 {
+    let ln2_hi = fb(0x3fe62e42fee00000)
+    let ln2_lo = fb(0x3dea39ef35793c76)
+    let two54 = fb(0x4350000000000000)
+    let hx = hi_of(x)
+    let ax = hx & 0x7fffffff
+    let k: i32 = 1
+    let f: f64 = 0.0
+    let hu: i32 = 0
+    let c: f64 = 0.0
+    if hx < 0x3FDA827A {
+        if ax >= 0x3ff00000 {
+            if x == -1.0 {
+                return std.f64.NEG_INFINITY
+            }
+            return (x - x) / (x - x)
+        }
+        if ax < 0x3e200000 {
+            if two54 + x > 0.0 && ax < 0x3c900000 {
+                return x
+            }
+            return x - x * x * 0.5
+        }
+        if hx > 0 || hx <= -1076707644 {
+            k = 0
+            f = x
+            hu = 1
+        }
+    }
+    if hx >= 0x7ff00000 {
+        return x + x
+    }
+    if k != 0 {
+        let u: f64 = 0.0
+        if hx < 0x43400000 {
+            u = 1.0 + x
+            hu = hi_of(u)
+            k = (hu >> 20) - 1023
+            c = if k > 0 { 1.0 - (u - x) } else { x - (u - 1.0) }
+            c /= u
+        } else {
+            u = x
+            hu = hi_of(u)
+            k = (hu >> 20) - 1023
+            c = 0.0
+        }
+        hu &= 0x000fffff
+        if hu < 0x6a09e {
+            u = set_hi(u, hu | 0x3ff00000)
+        } else {
+            k += 1
+            u = set_hi(u, hu | 0x3fe00000)
+            hu = (0x00100000 - hu) >> 2
+        }
+        f = u - 1.0
+    }
+    let hfsq = 0.5 * f * f
+    let dk = k.to_f64()
+    if hu == 0 {
+        if f == 0.0 {
+            if k == 0 {
+                return 0.0
+            }
+            c += dk * ln2_lo
+            return dk * ln2_hi + c
+        }
+        let r = hfsq * (1.0 - 0.66666666666666666 * f)
+        if k == 0 {
+            return f - r
+        }
+        return dk * ln2_hi - ((r - (dk * ln2_lo + c)) - f)
+    }
+    let s = f / (2.0 + f)
+    let z = s * s
+    let r = z * (lg(0) + z * (lg(1) + z * (lg(2) + z * (lg(3) + z * (lg(4) + z * (lg(5) + z * lg(6)))))))
+    if k == 0 {
+        return f - (hfsq - s * (hfsq + r))
+    }
+    dk * ln2_hi - ((hfsq - (s * (hfsq + r) + (dk * ln2_lo + c))) - f)
+}
+
+priv fn k_log1p(f: f64) -> f64 {
+    let s = f / (2.0 + f)
+    let z = s * s
+    let w = z * z
+    let t1 = w * (lg(1) + w * (lg(3) + w * lg(5)))
+    let t2 = z * (lg(0) + w * (lg(2) + w * (lg(4) + w * lg(6))))
+    let r = t2 + t1
+    let hfsq = 0.5 * f * f
+    s * (hfsq + r)
+}
+
+/// Math.log2.
+@overflow(wrap)
+pub fn math_log2(x0: f64) -> f64 {
+    let x = x0
+    let ivln2hi = fb(0x3ff7154765200000)
+    let ivln2lo = fb(0x3de705fc2eefa200)
+    let hx = hi_of(x)
+    let lx = lo_of(x)
+    let k: i32 = 0
+    if hx < 0x00100000 {
+        if ((hx & 0x7fffffff).to_u32() | lx) == 0 {
+            return std.f64.NEG_INFINITY
+        }
+        if hx < 0 {
+            return std.f64.NAN
+        }
+        k -= 54
+        x *= fb(0x4350000000000000)
+        hx = hi_of(x)
+    }
+    if hx >= 0x7ff00000 {
+        return x + x
+    }
+    if hx == 0x3ff00000 && lx == 0 {
+        return 0.0
+    }
+    k += (hx >> 20) - 1023
+    hx &= 0x000fffff
+    let i = (hx + 0x95f64) & 0x100000
+    x = set_hi(x, hx | (i ^ 0x3ff00000))
+    k += i >> 20
+    let y = k.to_f64()
+    let f = x - 1.0
+    let hfsq = 0.5 * f * f
+    let r = k_log1p(f)
+    let hi = set_lo(f - hfsq, 0)
+    let lo = (f - hi) - hfsq + r
+    let val_hi = hi * ivln2hi
+    let val_lo = (lo + hi) * ivln2lo + lo * ivln2hi
+    let w = y + val_hi
+    val_lo += (y - w) + val_hi
+    val_hi = w
+    val_lo + val_hi
+}
+
+/// Math.log10.
+@overflow(wrap)
+pub fn math_log10(x0: f64) -> f64 {
+    let x = x0
+    let ivln10 = fb(0x3FDBCB7B1526E50E)
+    let log10_2hi = fb(0x3FD34413509F6000)
+    let log10_2lo = fb(0x3D59FEF311F12B36)
+    let hx = hi_of(x)
+    let lx = lo_of(x)
+    let k: i32 = 0
+    if hx < 0x00100000 {
+        if ((hx & 0x7fffffff).to_u32() | lx) == 0 {
+            return std.f64.NEG_INFINITY
+        }
+        if hx < 0 {
+            return std.f64.NAN
+        }
+        k -= 54
+        x *= fb(0x4350000000000000)
+        hx = hi_of(x)
+        lx = lo_of(x)
+    }
+    if hx >= 0x7ff00000 {
+        return x + x
+    }
+    if hx == 0x3ff00000 && lx == 0 {
+        return 0.0
+    }
+    k += (hx >> 20) - 1023
+    let i: i32 = if k < 0 { 1 } else { 0 }
+    hx = (hx & 0x000fffff) | ((0x3ff - i) << 20)
+    let y = (k + i).to_f64()
+    x = from_words(hx, lx)
+    let z = y * log10_2lo + ivln10 * math_log(x)
+    z + y * log10_2hi
+}
+
+/// Math.expm1.
+@overflow(wrap)
+pub fn math_expm1(x0: f64) -> f64 {
+    let x = x0
+    let ln2_hi = fb(0x3fe62e42fee00000)
+    let ln2_lo = fb(0x3dea39ef35793c76)
+    let invln2 = fb(0x3ff71547652b82fe)
+    let hxu = hi_of(x).to_u32()
+    let xsb = hxu & 0x80000000
+    let hx = hxu & 0x7fffffff
+    if hx >= 0x4043687A {
+        if hx >= 0x40862E42 {
+            if hx >= 0x7ff00000 {
+                if x != x {
+                    return x + x
+                }
+                return if xsb == 0 { x } else { -1.0 }
+            }
+            if x > fb(0x40862E42FEFA39EF) {
+                return std.f64.INFINITY
+            }
+        }
+        if xsb != 0 {
+            if x + 1.0e-300 < 0.0 {
+                return 1.0e-300 - 1.0
+            }
+        }
+    }
+    let k: i32 = 0
+    let c: f64 = 0.0
+    if hx > 0x3fd62e42 {
+        let hi: f64 = 0.0
+        let lo: f64 = 0.0
+        if hx < 0x3FF0A2B2 {
+            if xsb == 0 {
+                hi = x - ln2_hi
+                lo = ln2_lo
+                k = 1
+            } else {
+                hi = x + ln2_hi
+                lo = -ln2_lo
+                k = -1
+            }
+        } else {
+            k = (invln2 * x + (if xsb == 0 { 0.5 } else { -0.5 })).to_i32()
+            let t = k.to_f64()
+            hi = x - t * ln2_hi
+            lo = t * ln2_lo
+        }
+        x = hi - lo
+        c = (hi - x) - lo
+    } else if hx < 0x3c900000 {
+        return x
+    } else {
+        k = 0
+    }
+    let hfx = 0.5 * x
+    let hxs = x * hfx
+    let r1 = 1.0 + hxs * (fb(0xBFA11111111110F4) + hxs * (fb(0x3F5A01A019FE5585) + hxs * (fb(0xBF14CE199EAADBB7) + hxs * (fb(0x3ED0CFCA86E65239) + hxs * fb(0xBE8AFDB76E09C32D)))))
+    let t = 3.0 - r1 * hfx
+    let e = hxs * ((r1 - t) / (6.0 - x * t))
+    if k == 0 {
+        return x - (x * e - hxs)
+    }
+    let twopk = from_words(0x3ff00000 + (k << 20), 0)
+    e = x * (e - c) - c
+    e -= hxs
+    if k == -1 {
+        return 0.5 * (x - e) - 0.5
+    }
+    if k == 1 {
+        if x < -0.25 {
+            return -2.0 * (e - (x + 0.5))
+        }
+        return 1.0 + 2.0 * (x - e)
+    }
+    if k <= -2 || k > 56 {
+        let y = 1.0 - (e - x)
+        if k == 1024 {
+            y = y * 2.0 * fb(0x7FE0000000000000)
+        } else {
+            y = y * twopk
+        }
+        return y - 1.0
+    }
+    if k < 20 {
+        let t2 = from_words(0x3ff00000 - (0x200000 >> k), 0)
+        let y = t2 - (e - x)
+        return y * twopk
+    }
+    let t2 = from_words((0x3ff - k) << 20, 0)
+    let y = x - (e + t2)
+    y += 1.0
+    y * twopk
+}
+
+/// Math.sinh.
+pub fn math_sinh(x: f64) -> f64 {
+    let h = if x < 0.0 { -0.5 } else { 0.5 }
+    let ax = std.f64.abs(x)
+    if ax < 22.0 {
+        if ax < 3.725290298461914e-9 {
+            return x
+        }
+        let t = math_expm1(ax)
+        if ax < 1.0 {
+            return h * (2.0 * t - t * t / (t + 1.0))
+        }
+        return h * (t + t / (t + 1.0))
+    }
+    if ax < 709.7822265625 {
+        return h * math_exp(ax)
+    }
+    if ax <= 710.4758600739439 {
+        let w = math_exp(0.5 * ax)
+        let t = h * w
+        return t * w
+    }
+    x * 1.0e307
+}
+
+/// Math.cosh.
+pub fn math_cosh(x: f64) -> f64 {
+    let ix = hi_of(x) & 0x7fffffff
+    if ix < 0x3fd62e43 {
+        let t = math_expm1(std.f64.abs(x))
+        let w = 1.0 + t
+        if ix < 0x3c800000 {
+            return w
+        }
+        return 1.0 + (t * t) / (w + w)
+    }
+    if ix < 0x40360000 {
+        let t = math_exp(std.f64.abs(x))
+        return 0.5 * t + 0.5 / t
+    }
+    if ix < 0x40862e42 {
+        return 0.5 * math_exp(std.f64.abs(x))
+    }
+    if std.f64.abs(x) <= 710.4758600739439 {
+        let w = math_exp(0.5 * std.f64.abs(x))
+        let t = 0.5 * w
+        return t * w
+    }
+    if ix >= 0x7ff00000 {
+        return x * x
+    }
+    std.f64.INFINITY
+}
+
+/// Math.tanh.
+pub fn math_tanh(x: f64) -> f64 {
+    let jx = hi_of(x)
+    let ix = jx & 0x7fffffff
+    if ix >= 0x7ff00000 {
+        if jx >= 0 {
+            return 1.0 / x + 1.0
+        }
+        return 1.0 / x - 1.0
+    }
+    let z: f64 = 0.0
+    if ix < 0x40360000 {
+        if ix < 0x3e300000 {
+            if 1.0e300 + x > 1.0 {
+                return x
+            }
+        }
+        if ix >= 0x3ff00000 {
+            let t = math_expm1(2.0 * std.f64.abs(x))
+            z = 1.0 - 2.0 / (t + 2.0)
+        } else {
+            let t = math_expm1(-2.0 * std.f64.abs(x))
+            z = -t / (t + 2.0)
+        }
+    } else {
+        z = 1.0 - 1.0e-300
+    }
+    if jx >= 0 { z } else { -z }
+}
+
+/// Math.asinh.
+pub fn math_asinh(x: f64) -> f64 {
+    let ln2 = fb(0x3FE62E42FEFA39EF)
+    let hx = hi_of(x)
+    let ix = hx & 0x7fffffff
+    if ix >= 0x7ff00000 {
+        return x + x
+    }
+    if ix < 0x3e300000 {
+        if 1.0e300 + x > 1.0 {
+            return x
+        }
+    }
+    let w: f64 = 0.0
+    if ix > 0x41b00000 {
+        w = math_log(std.f64.abs(x)) + ln2
+    } else if ix > 0x40000000 {
+        let t = std.f64.abs(x)
+        w = math_log(2.0 * t + 1.0 / (std.f64.sqrt(x * x + 1.0) + t))
+    } else {
+        let t = x * x
+        w = math_log1p(std.f64.abs(x) + t / (1.0 + std.f64.sqrt(1.0 + t)))
+    }
+    if hx > 0 { w } else { -w }
+}
+
+/// Math.acosh.
+pub fn math_acosh(x: f64) -> f64 {
+    let ln2 = fb(0x3FE62E42FEFA39EF)
+    let hx = hi_of(x)
+    let lx = lo_of(x)
+    if hx < 0x3ff00000 {
+        return (x - x) / (x - x)
+    }
+    if hx >= 0x41b00000 {
+        if hx >= 0x7ff00000 {
+            return x + x
+        }
+        return math_log(x) + ln2
+    }
+    if hx == 0x3ff00000 && lx == 0 {
+        return 0.0
+    }
+    if hx > 0x40000000 {
+        let t = x * x
+        return math_log(2.0 * x - 1.0 / (x + std.f64.sqrt(t - 1.0)))
+    }
+    let t = x - 1.0
+    math_log1p(t + std.f64.sqrt(2.0 * t + t * t))
+}
+
+/// Math.atanh.
+pub fn math_atanh(x0: f64) -> f64 {
+    let x = x0
+    let hx = hi_of(x)
+    let ix = hx & 0x7fffffff
+    if x != x || std.f64.abs(x) > 1.0 {
+        return std.f64.NAN
+    }
+    if ix == 0x3ff00000 {
+        return if x > 0.0 { std.f64.INFINITY } else { std.f64.NEG_INFINITY }
+    }
+    if ix < 0x3e300000 && (1.0e300 + x) > 0.0 {
+        return x
+    }
+    x = set_hi(x, ix)
+    let t: f64 = 0.0
+    if ix < 0x3fe00000 {
+        t = x + x
+        t = 0.5 * math_log1p(t + t * x / (1.0 - x))
+    } else {
+        t = 0.5 * math_log1p((x + x) / (1.0 - x))
+    }
+    if hx >= 0 { t } else { -t }
+}
+
+/// Math.cbrt.
+@overflow(wrap)
+pub fn math_cbrt(x: f64) -> f64 {
+    let b1: u32 = 715094163
+    let b2: u32 = 696219795
+    let hxs = hi_of(x).to_u32()
+    let low = lo_of(x)
+    let sign = hxs & 0x80000000
+    let hx = hxs ^ sign
+    if hx >= 0x7ff00000 {
+        return x + x
+    }
+    let t: f64 = 0.0
+    if hx < 0x00100000 {
+        if (hx | low) == 0 {
+            return x
+        }
+        t = fb(0x4350000000000000) * x
+        let high = hi_of(t).to_u32()
+        t = from_words((sign | ((high & 0x7fffffff) / 3 + b2)).to_i32(), 0)
+    } else {
+        t = from_words((sign | (hx / 3 + b1)).to_i32(), 0)
+    }
+    let r = (t * t) * (t / x)
+    t = t * ((fb(0x3ffe03e60f61e692) + r * (fb(0xbffe28e092f02420) + r * fb(0x3ff9f1604a49d6c2))) + ((r * r) * r) * (fb(0xbfe844cbbee751d9) + r * fb(0x3fc2b000d4e4edd7)))
+    t = std.f64.from_bits((t.to_bits() + 0x80000000) & 0xffffffffc0000000)
+    let s = t * t
+    let r2 = x / s
+    let w = t + t
+    r2 = (r2 - t) / (w + r2)
+    t + t * r2
+}
+
+/// Math.pow and **: fdlibm pow with the JS rules for NaN and +-1 ** Infinity.
+@overflow(wrap)
+pub fn math_pow(x: f64, y: f64) -> f64 {
+    if y != y {
+        return std.f64.NAN
+    }
+    if std.f64.is_infinite(y) && (x == 1.0 || x == -1.0) {
+        return std.f64.NAN
+    }
+    let huge: f64 = 1.0e300
+    let tiny: f64 = 1.0e-300
+    let hx = hi_of(x)
+    let lx = lo_of(x)
+    let hy = hi_of(y)
+    let ly = lo_of(y)
+    let ix = hx & 0x7fffffff
+    let iy = hy & 0x7fffffff
+    if (iy.to_u32() | ly) == 0 {
+        return 1.0
+    }
+    if x != x {
+        return x + y
+    }
+    let yisint: i32 = 0
+    if hx < 0 {
+        if iy >= 0x43400000 {
+            yisint = 2
+        } else if iy >= 0x3ff00000 {
+            let k = (iy >> 20) - 0x3ff
+            if k > 20 {
+                let j = ly >> (52 - k).to_u32()
+                if (j << (52 - k).to_u32()) == ly {
+                    yisint = 2 - (j & 1).to_i32()
+                }
+            } else if ly == 0 {
+                let j = iy >> (20 - k)
+                if (j << (20 - k)) == iy {
+                    yisint = 2 - (j & 1)
+                }
+            }
+        }
+    }
+    if ly == 0 {
+        if iy == 0x7ff00000 {
+            if ((ix - 0x3ff00000).to_u32() | lx) == 0 {
+                return y - y
+            }
+            if ix >= 0x3ff00000 {
+                return if hy >= 0 { y } else { 0.0 }
+            }
+            return if hy < 0 { -y } else { 0.0 }
+        }
+        if iy == 0x3ff00000 {
+            if hy < 0 {
+                return 1.0 / x
+            }
+            return x
+        }
+        if hy == 0x40000000 {
+            return x * x
+        }
+        if hy == 0x3fe00000 {
+            if hx >= 0 {
+                return std.f64.sqrt(x)
+            }
+        }
+    }
+    let ax = std.f64.abs(x)
+    if lx == 0 {
+        if ix == 0x7ff00000 || ix == 0 || ix == 0x3ff00000 {
+            let z = ax
+            if hy < 0 {
+                z = 1.0 / z
+            }
+            if hx < 0 {
+                if ((ix - 0x3ff00000) | yisint) == 0 {
+                    z = std.f64.NAN
+                } else if yisint == 1 {
+                    z = -z
+                }
+            }
+            return z
+        }
+    }
+    let n: i32 = ((hx.to_u32() >> 31) - 1).to_i32()
+    if (n | yisint) == 0 {
+        return std.f64.NAN
+    }
+    let s: f64 = 1.0
+    if (n | (yisint - 1)) == 0 {
+        s = -1.0
+    }
+    s * pow_positive(ax, y)
+}
+
+// Pow core. V8 calls the C library pow, which is correctly rounded in nearly all cases, so this
+// computes log and exp in double-double (about 2^-85 relative error) and rounds once.
+
+// log(1 + j/64) for j in -32..=32 as (hi, lo) pairs.
+priv const POW_LOG_TAB: [u64; 130] = [
+    0xBFE62E42FEFA39EF, 0xBC7ABC9E3B39803F, 0xBFE5322E26867857, 0xBC7988BA4AEA614D,
+    0xBFE43D9FF2F923C5, 0x3C784F481051F71A, 0xBFE35028AD9D8C86, 0x3C7F01AB6065515C,
+    0xBFE269621134DB92, 0xBC8E0EFADD9DB02B, 0xBFE188EE40F23CA6, 0xBC889DF1568CA0B0,
+    0xBFE0AE76E2D054FA, 0xBC80D710FCFC4E0D, 0xBFDFB358AF7A4884, 0xBC67E8F05924D259,
+    0xBFDE148A1A2726CE, 0x3C7AC81CC8A4DFB8, 0xBFDC7FF9C74554C9, 0xBC6223EADB651B4A,
+    0xBFDAF5295248CDD0, 0xBC79D56C45DD3E86, 0xBFD973A3431356AE, 0x3C689D2816CF838F,
+    0xBFD7FAFA3BD8151C, 0x3C5219024ACD3B77, 0xBFD68AC83E9C6A14, 0xBC5A64EADD740178,
+    0xBFD522AE0738A3D8, 0x3C68F7E9B38A6979, 0xBFD3C25277333184, 0x3C72AD27E50A8EC6,
+    0xBFD269621134DB92, 0xBC7E0EFADD9DB02B, 0xBFD1178E8227E47C, 0x3C60E63A5F01C691,
+    0xBFCF991C6CB3B379, 0xBC6F665066F980A2, 0xBFCD1037F2655E7B, 0xBC660629242471A2,
+    0xBFCA93ED3C8AD9E3, 0xBC6BCAFA9DE97203, 0xBFC823C16551A3C2, 0x3C61232CE70BE781,
+    0xBFC5BF406B543DB2, 0x3C21F5B44C0DF7E7, 0xBFC365FCB0159016, 0xBC57D411A5B944AD,
+    0xBFC1178E8227E47C, 0x3C50E63A5F01C691, 0xBFBDA727638446A2, 0xBC5401FA71733019,
+    0xBFB9335E5D594989, 0x3C5478A85704CCB7, 0xBFB4D3115D207EAC, 0xBC5769F42C7842CC,
+    0xBFB08598B59E3A07, 0x3C5DD7009902BF32, 0xBFA894AA149FB343, 0xBC3A8BE97660A23D,
+    0xBFA0415D89E74444, 0xBC4C05CF1D753622, 0xBF90205658935847, 0xBC327C8E8416E71F,
+    0x0000000000000000, 0x0000000000000000, 0x3F8FC0A8B0FC03E4, 0xBC183092C59642A1,
+    0x3F9F829B0E783300, 0x3C333E3F04F1EF23, 0x3FA77458F632DCFC, 0x3C418D3CA87B9296,
+    0x3FAF0A30C01162A6, 0x3C485F325C5BBACD, 0x3FB341D7961BD1D1, 0xBC5B599F227BECBB,
+    0x3FB6F0D28AE56B4C, 0xBC5906D99184B992, 0x3FBA926D3A4AD563, 0x3C5942F48AA70EA9,
+    0x3FBE27076E2AF2E6, 0xBC361578001E0162, 0x3FC0D77E7CD08E59, 0x3C69A5DC5E9030AC,
+    0x3FC29552F81FF523, 0x3C6301771C407DBF, 0x3FC44D2B6CCB7D1E, 0x3C69F4F6543E1F88,
+    0x3FC5FF3070A793D4, 0xBC5BC60EFAFC6F6E, 0x3FC7AB890210D909, 0x3C4BE36B2D6A0608,
+    0x3FC9525A9CF456B4, 0x3C6D904C1D4E2E26, 0x3FCAF3C94E80BFF3, 0xBC5398CFF3641985,
+    0x3FCC8FF7C79A9A22, 0xBC64F689F8434012, 0x3FCE27076E2AF2E6, 0xBC461578001E0162,
+    0x3FCFB9186D5E3E2B, 0xBC6CAAAE64F21ACB, 0x3FD0A324E27390E3, 0x3C77DCFDE8061C03,
+    0x3FD1675CABABA60E, 0x3C2CE63EAB883717, 0x3FD22941FBCF7966, 0xBC776F5EB09628AF,
+    0x3FD2E8E2BAE11D31, 0xBC78F4CDB95EBDF9, 0x3FD3A64C556945EA, 0xBC6C68651945F97C,
+    0x3FD4618BC21C5EC2, 0x3C7F42DECDECCF1D, 0x3FD51AAD872DF82D, 0x3C43927AC19F55E3,
+    0x3FD5D1BDBF5809CA, 0x3C74236383DC7FE1, 0x3FD686C81E9B14AF, 0xBC6DDEA0F7F58E3D,
+    0x3FD739D7F6BBD007, 0xBC78C76CEB014B04, 0x3FD7EAF83B82AFC3, 0x3C792CE979ED2950,
+    0x3FD89A3386C1425B, 0xBC729639DFBBF0FB, 0x3FD947941C2116FB, 0xBC716CC8BAE0BBE4,
+    0x3FD9F323ECBF984C, 0xBC4A92E513217F5C,
+]
+
+// 2^(j/64) for j in 0..64 as (hi, lo) pairs.
+priv const POW_EXP_TAB: [u64; 128] = [
+    0x3FF0000000000000, 0x0000000000000000, 0x3FF02C9A3E778061, 0xBC719083535B085D,
+    0x3FF059B0D3158574, 0x3C8D73E2A475B465, 0x3FF0874518759BC8, 0x3C6186BE4BB284FF,
+    0x3FF0B5586CF9890F, 0x3C98A62E4ADC610B, 0x3FF0E3EC32D3D1A2, 0x3C403A1727C57B53,
+    0x3FF11301D0125B51, 0xBC96C51039449B3A, 0x3FF1429AAEA92DE0, 0xBC932FBF9AF1369E,
+    0x3FF172B83C7D517B, 0xBC819041B9D78A76, 0x3FF1A35BEB6FCB75, 0x3C8E5B4C7B4968E4,
+    0x3FF1D4873168B9AA, 0x3C9E016E00A2643C, 0x3FF2063B88628CD6, 0x3C8DC775814A8495,
+    0x3FF2387A6E756238, 0x3C99B07EB6C70573, 0x3FF26B4565E27CDD, 0x3C82BD339940E9D9,
+    0x3FF29E9DF51FDEE1, 0x3C8612E8AFAD1255, 0x3FF2D285A6E4030B, 0x3C90024754DB41D5,
+    0x3FF306FE0A31B715, 0x3C86F46AD23182E4, 0x3FF33C08B26416FF, 0x3C932721843659A6,
+    0x3FF371A7373AA9CB, 0xBC963AEABF42EAE2, 0x3FF3A7DB34E59FF7, 0xBC75E436D661F5E3,
+    0x3FF3DEA64C123422, 0x3C8ADA0911F09EBC, 0x3FF4160A21F72E2A, 0xBC5EF3691C309278,
+    0x3FF44E086061892D, 0x3C489B7A04EF80D0, 0x3FF486A2B5C13CD0, 0x3C73C1A3B69062F0,
+    0x3FF4BFDAD5362A27, 0x3C7D4397AFEC42E2, 0x3FF4F9B2769D2CA7, 0xBC94B309D25957E3,
+    0x3FF5342B569D4F82, 0xBC807ABE1DB13CAD, 0x3FF56F4736B527DA, 0x3C99BB2C011D93AD,
+    0x3FF5AB07DD485429, 0x3C96324C054647AD, 0x3FF5E76F15AD2148, 0x3C9BA6F93080E65E,
+    0x3FF6247EB03A5585, 0xBC9383C17E40B497, 0x3FF6623882552225, 0xBC9BB60987591C34,
+    0x3FF6A09E667F3BCD, 0xBC9BDD3413B26456, 0x3FF6DFB23C651A2F, 0xBC6BBE3A683C88AB,
+    0x3FF71F75E8EC5F74, 0xBC816E4786887A99, 0x3FF75FEB564267C9, 0xBC90245957316DD3,
+    0x3FF7A11473EB0187, 0xBC841577EE04992F, 0x3FF7E2F336CF4E62, 0x3C705D02BA15797E,
+    0x3FF82589994CCE13, 0xBC9D4C1DD41532D8, 0x3FF868D99B4492ED, 0xBC9FC6F89BD4F6BA,
+    0x3FF8ACE5422AA0DB, 0x3C96E9F156864B27, 0x3FF8F1AE99157736, 0x3C85CC13A2E3976C,
+    0x3FF93737B0CDC5E5, 0xBC675FC781B57EBC, 0x3FF97D829FDE4E50, 0xBC9D185B7C1B85D1,
+    0x3FF9C49182A3F090, 0x3C7C7C46B071F2BE, 0x3FFA0C667B5DE565, 0xBC9359495D1CD533,
+    0x3FFA5503B23E255D, 0xBC9D2F6EDB8D41E1, 0x3FFA9E6B5579FDBF, 0x3C90FAC90EF7FD31,
+    0x3FFAE89F995AD3AD, 0x3C97A1CD345DCC81, 0x3FFB33A2B84F15FB, 0xBC62805E3084D708,
+    0x3FFB7F76F2FB5E47, 0xBC75584F7E54AC3B, 0x3FFBCC1E904BC1D2, 0x3C823DD07A2D9E84,
+    0x3FFC199BDD85529C, 0x3C811065895048DD, 0x3FFC67F12E57D14B, 0x3C92884DFF483CAD,
+    0x3FFCB720DCEF9069, 0x3C7503CBD1E949DB, 0x3FFD072D4A07897C, 0xBC9CBC3743797A9C,
+    0x3FFD5818DCFBA487, 0x3C82ED02D75B3707, 0x3FFDA9E603DB3285, 0x3C9C2300696DB532,
+    0x3FFDFC97337B9B5F, 0xBC91A5CD4F184B5C, 0x3FFE502EE78B3FF6, 0x3C839E8980A9CC8F,
+    0x3FFEA4AFA2A490DA, 0xBC9E9C23179C2893, 0x3FFEFA1BEE615A27, 0x3C9DC7F486A4B6B0,
+    0x3FFF50765B6E4540, 0x3C99D3E12DD8A18B, 0x3FFFA7C1819E90D8, 0x3C874853F3A5931E,
+]
+
+priv const POW_LN2_HI: u64 = 0x3FE62E42FEFA39EF
+priv const POW_LN2_LO: u64 = 0x3C7ABC9E3B39803F
+priv const POW_LN2_64_HI: u64 = 0x3F862E42FEFA39EF
+priv const POW_LN2_64_LO: u64 = 0x3C1ABC9E3B39803F
+priv const POW_INV_LN2_64: u64 = 0x40571547652B82FE
+
+priv fn dd_two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b
+    let bb = s - a
+    (s, (a - (s - bb)) + (b - bb))
+}
+
+priv fn dd_fast(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b
+    (s, b - (s - a))
+}
+
+priv fn dd_add(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let r = dd_two_sum(a.0, b.0)
+    dd_fast(r.0, r.1 + a.1 + b.1)
+}
+
+priv fn dd_mul(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let p = a.0 * b.0
+    let e = std.f64.fma(a.0, b.0, -p)
+    dd_fast(p, e + a.0 * b.1 + a.1 * b.0)
+}
+
+priv fn dd_mul_d(a: (f64, f64), b: f64) -> (f64, f64) {
+    let p = a.0 * b
+    let e = std.f64.fma(a.0, b, -p)
+    dd_fast(p, e + a.1 * b)
+}
+
+priv fn dd_div(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let q1 = a.0 / b.0
+    let p = dd_mul_d(b, q1)
+    let r = dd_add(a, (-p.0, -p.1))
+    let q2 = r.0 / b.0
+    dd_fast(q1, q2)
+}
+
+priv fn dd_tab(t: [u64], i: u64) -> (f64, f64) {
+    (fb(t[2 * i]), fb(t[2 * i + 1]))
+}
+
+/// Natural log of a positive finite x in double-double.
+priv fn pow_log(x0: f64) -> (f64, f64) {
+    let x = x0
+    let k: i64 = 0
+    if x < 2.2250738585072014e-308 {
+        x *= 18014398509481984.0
+        k = -54
+    }
+    let bits = std.f64.to_bits(x)
+    k += ((bits >> 52) & 0x7ff).to_i64() - 1023
+    let m = std.f64.from_bits((bits & 0x000FFFFFFFFFFFFF) | 0x3FF0000000000000)
+    if m > 1.4142135623730951 {
+        m *= 0.5
+        k += 1
+    }
+    let j = std.f64.round((m - 1.0) * 64.0)
+    let c = 1.0 + j / 64.0
+    let num = m - c
+    let den = dd_two_sum(m, c)
+    let sv = dd_div((num, 0.0), den)
+    let t = dd_mul(sv, sv)
+    let th = t.0
+    let a = 0.2 + th * (1.0 / 7.0 + th * (1.0 / 9.0 + th * (1.0 / 11.0 + th / 13.0)))
+    let third = (fb(0x3FD5555555555555), fb(0x3C75555555555555))
+    let pp = dd_add((1.0, 0.0), dd_mul(t, dd_add(third, dd_mul_d(t, a))))
+    let lm = dd_mul((2.0 * sv.0, 2.0 * sv.1), pp)
+    let kf = k.to_f64()
+    let kh = kf * fb(POW_LN2_HI)
+    let kl = std.f64.fma(kf, fb(POW_LN2_HI), -kh) + kf * fb(POW_LN2_LO)
+    let idx = (j.to_i64() + 32).to_u64()
+    dd_add(dd_add((kh, kl), dd_tab(POW_LOG_TAB, idx)), lm)
+}
+
+/// exp of a double-double, rounded once to f64.
+priv fn pow_exp(z: (f64, f64)) -> f64 {
+    if z.0 > 709.8 {
+        return std.f64.INFINITY
+    }
+    if z.0 < -745.2 {
+        return 0.0
+    }
+    let nf = std.f64.round(z.0 * fb(POW_INV_LN2_64))
+    let ph = nf * fb(POW_LN2_64_HI)
+    let pl = std.f64.fma(nf, fb(POW_LN2_64_HI), -ph) + nf * fb(POW_LN2_64_LO)
+    let r = dd_add(z, (-ph, -pl))
+    let rh = r.0
+    let tail = 1.0 / 120.0 + rh * (1.0 / 720.0 + rh * (1.0 / 5040.0 + rh * (1.0 / 40320.0 + rh * (1.0 / 362880.0 + rh / 3628800.0))))
+    let q = dd_add((fb(0x3FA5555555555555), fb(0x3C45555555555555)), (rh * tail, 0.0))
+    q = dd_add((fb(0x3FC5555555555555), fb(0x3C65555555555555)), dd_mul(r, q))
+    q = dd_add((0.5, 0.0), dd_mul(r, q))
+    q = dd_add((1.0, 0.0), dd_mul(r, q))
+    q = dd_add((1.0, 0.0), dd_mul(r, q))
+    let n = nf.to_i64()
+    let jj = n & 63
+    let e = (n - jj) / 64
+    let v = dd_mul(q, dd_tab(POW_EXP_TAB, jj.to_u64()))
+    // Exact halfway results (5 ** 23, 10 ** 23) round to even here; the C library under V8
+    // picks either side, so about one in a thousand integer powers can differ by one ulp.
+    let h = v.0 + v.1
+    if e < -1021 {
+        // Subnormal result: round once at 2^-1074 instead of rounding twice.
+        let sc = 1074 + e
+        if sc < 52 {
+            let q = fl_scalbn(v.0, sc.to_i32())
+            let ql = fl_scalbn(v.1, sc.to_i32())
+            let n = std.f64.floor(q)
+            let frac = (q - n) + ql
+            if frac > 0.5 || (frac == 0.5 && std.f64.floor(n * 0.5) * 2.0 != n) {
+                n += 1.0
+            } else if frac < -0.5 {
+                n -= 1.0
+            }
+            return fl_scalbn(n, -1074)
+        }
+    }
+    fl_scalbn(h, e.to_i32())
+}
+
+/// x^y for finite x > 0 and finite non-zero y.
+priv fn pow_positive(x: f64, y: f64) -> f64 {
+    if x == 1.0 {
+        return 1.0
+    }
+    // Small integer powers of integers are exact in double-double, so halfway cases round to even.
+    if y >= 2.0 && y <= 64.0 && std.f64.floor(y) == y && x < 9007199254740992.0 && std.f64.floor(x) == x {
+        let ebits = ((std.f64.to_bits(x) >> 52) & 0x7ff).to_i64() - 1022
+        if ebits * y.to_i64() <= 104 {
+            let r: (f64, f64) = (1.0, 0.0)
+            let b: (f64, f64) = (x, 0.0)
+            let n = y.to_u64()
+            while n > 0 {
+                if (n & 1) == 1 {
+                    r = dd_mul(r, b)
+                }
+                n >>= 1
+                if n > 0 {
+                    b = dd_mul(b, b)
+                }
+            }
+            return r.0 + r.1
+        }
+    }
+    let l = pow_log(x)
+    pow_exp(dd_mul_d(l, y))
+}

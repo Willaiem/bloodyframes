@@ -1,0 +1,51 @@
+withResolvers -> "function"
+0 sync start
+1 executor sync
+2 resolve identity true
+3 async body 1
+4 async body 2
+5 sync end
+6 then1 1
+7 catch boom
+8 executor value ex
+9 executor throw TypeError
+10 A1
+11 B1
+12 thenable then called
+13 all empty 0
+14 finally runs
+15 finally on reject
+16 after await 1
+17 after await 2
+18 await catch aw
+19 async finally
+20 thenable then called
+21 loop 0
+22 microtask
+23 withResolvers ok
+24 then2 2
+25 after catch r
+26 A2
+27 B2
+28 thenable tv
+29 all 1,2,3
+30 all reject no
+31 allSettled fulfilled:1 rejected:x
+32 race fast
+33 any 2
+34 any reject AggregateError 1
+35 async result 2
+36 await thenable tv
+37 loop 1
+38 A3
+39 B3
+40 resolved with promise same
+41 loop 2
+42 finally passes f
+43 finally keeps reason fr
+44 for await 1,2
+45 timeout 0
+46 micro inside timeout
+47 timeout 0 second
+48 timeout 5
+49 timeout 10

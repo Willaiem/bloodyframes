@@ -1,0 +1,361 @@
+namespace js
+
+// Generators and async functions: a suspended call keeps its registers in a GenState.
+
+// resume modes
+pub const RM_NEXT: u8 = 0
+pub const RM_THROW: u8 = 1
+pub const RM_RETURN: u8 = 2
+
+/// Calls a generator or async function: makes the coroutine; async functions run at once.
+pub fn Vm.start_coroutine<H>(mut vm: Vm<H>, f: Value, nb: u64, argc: u64) -> Value {
+    let fo = f.index().to_u64()
+    let fid = vm.heap.objs[fo].a
+    let fl = vm.prog.funcs[fid].flags
+    let is_async = (fl & FN_ASYNC) != 0
+    let is_gen = (fl & FN_GEN) != 0
+    if vm.frames.len() > 0 {
+        let top = vm.frames.len() - 1
+        vm.frames[top].pc = vm.cur_pc
+    }
+    let sp0 = vm.sp
+    if !vm.enter(f, nb, argc, 0, FR_GEN, Value.undefined()) { return Value.undefined() }
+    let fr = vm.frames.len() - 1
+    let nregs = vm.prog.funcs[fid].nregs.to_u64()
+    let regs: Vec<Value> = Vec.with_capacity(nregs + 1)
+    for i in 0..(nregs + 1) { regs.push(vm.stack[nb - 1 + i]) }
+    let gs = GenState { func: fid.to_u32(), regs, pc: vm.frames[fr].pc, env: vm.frames[fr].env, is_async }
+    vm.frames.truncate(fr)
+    // the caller's registers end at sp0 (nb lies inside them)
+    vm.sp = if sp0 > nb { sp0 } else { nb - 1 }
+    let gi = vm.alloc_gen(move gs)
+    if is_gen {
+        vm.gens[gi.to_u64()].agen = is_async
+        let p = vm.get_prop(f, AT_PROTOTYPE, f)
+        let dflt = if is_async { PR_ASYNC_GENERATOR } else { PR_GENERATOR }
+        let proto = if p.is_object() { p } else { Value { bits: vm.protos[dflt].bits } }
+        let o = vm.new_object_with_proto(proto)
+        let oi = o.index().to_u64()
+        vm.heap.objs[oi].kind = K_GEN
+        vm.heap.objs[oi].a = gi.to_u64()
+        vm.gens[gi.to_u64()].obj = o.index()
+        return o
+    }
+    let pr = vm.new_promise()
+    vm.gens[gi.to_u64()].promise = pr
+    vm.gen_resume(gi, Value.undefined(), RM_NEXT)
+    pr
+}
+
+pub fn Vm.alloc_gen<H>(mut vm: Vm<H>, move gs: GenState) -> u32 {
+    if (try vm.gen_free.pop()).ok() is .Some(i) {
+        vm.gens[i.to_u64()] = gs
+        return i
+    }
+    vm.gens.push(gs)
+    (vm.gens.len() - 1).to_u32()
+}
+
+/// Resumes coroutine gi. For generators gives the iterator result; for async functions
+/// settles their promise when they finish.
+pub fn Vm.gen_resume<H>(mut vm: Vm<H>, gi: u32, v: Value, mode: u8) -> Value {
+    let g = gi.to_u64()
+    let st = vm.gens[g].state
+    if st == GS_RUNNING {
+        let _ = vm.type_error("Generator is already running")
+        return Value.undefined()
+    }
+    if st == GS_DONE || (st == GS_START && mode != RM_NEXT) {
+        vm.gens[g].state = GS_DONE
+        if mode == RM_THROW {
+            let _ = vm.throw_value(v)
+            return Value.undefined()
+        }
+        let rv = if mode == RM_RETURN { v } else { Value.undefined() }
+        return vm.iter_result(rv, true)
+    }
+    let fid = vm.gens[g].func.to_u64()
+    let nregs = vm.prog.funcs[fid].nregs.to_u64()
+    let nb = vm.sp + 1
+    if nb + nregs + 8 >= STACK_SIZE || vm.frames.len() >= MAX_FRAMES {
+        let _ = vm.stack_overflow()
+        return Value.undefined()
+    }
+    if vm.frames.len() > 0 {
+        let top = vm.frames.len() - 1
+        vm.frames[top].pc = vm.cur_pc
+    }
+    for i in 0..(nregs + 1) { vm.stack[nb - 1 + i] = vm.gens[g].regs[i] }
+    let fr = vm.frames.len()
+    vm.frames.push(Frame {
+        func: fid.to_u32(),
+        pc: vm.gens[g].pc,
+        base: nb,
+        env: vm.gens[g].env,
+        flags: FR_GEN,
+        handlers: vm.handlers.len().to_u32(),
+        gen: gi,
+    })
+    let hs = std.mem.take(mut vm.gens[g].handlers)
+    for h in hs { vm.handlers.push(Handler { frame: fr.to_u32(), pc: h.pc, env: h.env }) }
+    vm.sp = nb + nregs
+    vm.gens[g].state = GS_RUNNING
+    vm.gens[g].awaiting = false
+    if st == GS_YIELD {
+        let dst = vm.gens[g].dst.to_u64()
+        vm.stack[nb + dst] = v
+        if !vm.gens[g].delegate.is_undefined() {
+            vm.gens[g].mode = mode
+        } else if mode == RM_RETURN {
+            vm.resume_return = true
+        } else if mode == RM_THROW {
+            let _ = vm.throw_value(v)
+        }
+    }
+    vm.exec_depth += 1
+    let r = vm.exec(fr)
+    vm.exec_depth -= 1
+    vm.sp = nb - 1
+    if vm.gens[g].agen {
+        vm.agen_after(gi, r)
+        return Value.undefined()
+    }
+    if !vm.gens[g].is_async {
+        if vm.gens[g].state == GS_DONE {
+            vm.free_gen(gi)
+            if vm.has_exc { return Value.undefined() }
+            return vm.iter_result(r, true)
+        }
+        return r
+    }
+    // async function
+    let pr = Value { bits: vm.gens[g].promise.bits }
+    if vm.gens[g].state == GS_DONE {
+        vm.free_gen(gi)
+        if vm.has_exc {
+            vm.has_exc = false
+            let e = Value { bits: vm.exc.bits }
+            vm.exc = Value.undefined()
+            vm.reject_promise(pr, e)
+        } else {
+            vm.resolve_promise(pr, r)
+        }
+    }
+    Value.undefined()
+}
+
+pub fn Vm.free_gen<H>(mut vm: Vm<H>, gi: u32) {
+    let g = gi.to_u64()
+    vm.gens[g].regs = []
+    vm.gens[g].handlers = []
+    vm.gens[g].state = GS_DONE
+    if vm.gens[g].obj == NONE && !vm.gens[g].freed {
+        vm.gens[g].freed = true
+        vm.gen_free.push(gi)
+    }
+}
+
+/// Saves the running coroutine at YIELD, AWAIT or YIELDSTAR and leaves exec.
+pub fn Vm.suspend<H>(mut vm: Vm<H>, fr: u64, op: u32, a: u64, v: Value) -> Value {
+    let gi = vm.frames[fr].gen
+    let g = gi.to_u64()
+    let base = vm.frames[fr].base
+    let fid = vm.frames[fr].func.to_u64()
+    let nregs = vm.prog.funcs[fid].nregs.to_u64()
+    let regs: Vec<Value> = Vec.with_capacity(nregs + 1)
+    for i in 0..(nregs + 1) { regs.push(vm.stack[base - 1 + i]) }
+    vm.gens[g].regs = regs
+    vm.gens[g].pc = vm.frames[fr].pc
+    vm.gens[g].env = vm.frames[fr].env
+    vm.gens[g].dst = a.to_u32()
+    vm.gens[g].state = GS_YIELD
+    let hb = vm.frames[fr].handlers.to_u64()
+    let hs: Vec<Handler> = []
+    while vm.handlers.len() > hb {
+        let h = vm.handlers.pop() ?? Handler { frame: 0, pc: 0, env: NONE }
+        hs.push(h)
+    }
+    let ordered: Vec<Handler> = []
+    while (try hs.pop()).ok() is .Some(h) { ordered.push(h) }
+    vm.gens[g].handlers = ordered
+    vm.frames.truncate(fr)
+    if op == OP_AWAIT {
+        vm.gens[g].awaiting = true
+        vm.await_value(gi, v)
+        return Value.undefined()
+    }
+    if op == OP_YIELDSTAR { return v }
+    vm.iter_result(v, false)
+}
+
+/// The coroutine of frame fr returned v.
+pub fn Vm.gen_finish<H>(mut vm: Vm<H>, fr: u64, v: Value) {
+    let g = vm.frames[fr].gen.to_u64()
+    vm.gens[g].state = GS_DONE
+}
+
+/// The coroutine of frame fr threw.
+pub fn Vm.gen_abort<H>(mut vm: Vm<H>, fr: u64) {
+    let g = vm.frames[fr].gen.to_u64()
+    vm.gens[g].state = GS_DONE
+}
+
+/// One step of yield*. True when the delegate produced a value to yield: the inner
+/// result object is left in r[a]. False when it finished (its value is in r[a]) or threw.
+pub fn Vm.yield_star<H>(mut vm: Vm<H>, fr: u64, a: u64, v: Value) -> bool {
+    let g = vm.frames[fr].gen.to_u64()
+    if vm.gens[g].agen {
+        let _ = vm.type_error("yield* in async generators is not supported")
+        return false
+    }
+    let base = vm.frames[fr].base
+    let received = Value.undefined()
+    let mode = RM_NEXT
+    if vm.gens[g].delegate.is_undefined() {
+        let at = vm.sp
+        vm.sp += 3
+        vm.iter_init(at, v, false)
+        vm.sp = at
+        if vm.has_exc { return false }
+        let it = vm.stack[at]
+        let nx = vm.stack[at + 1]
+        if nx.is_number() {
+            // an array: use its real iterator so that resuming works the same
+            let m = Value { bits: vm.orig_array_values.bits }
+            let it2 = vm.call_value(m, it, [])
+            if vm.has_exc { return false }
+            let nx2 = vm.get_prop(it2, AT_NEXT, it2)
+            vm.gens[g].delegate = it2
+            vm.gens[g].delegate_next = nx2
+        } else {
+            vm.gens[g].delegate = it
+            vm.gens[g].delegate_next = nx
+        }
+    } else {
+        received = vm.stack[base + a]
+        mode = vm.gens[g].mode
+        vm.gens[g].mode = RM_NEXT
+    }
+    let it = Value { bits: vm.gens[g].delegate.bits }
+    let r = Value.undefined()
+    if mode == RM_NEXT {
+        let nx = Value { bits: vm.gens[g].delegate_next.bits }
+        r = vm.call_value(nx, it, [received])
+    } else {
+        let key = if mode == RM_THROW { AT_THROW } else { AT_RETURN }
+        let m = vm.get_prop(it, key, it)
+        if vm.has_exc { return vm.end_delegate(g) }
+        if m.is_nullish() {
+            vm.end_delegate(g)
+            if mode == RM_RETURN {
+                vm.stack[base + a] = received
+                vm.resume_return = true
+                return false
+            }
+            let rm = vm.get_prop(it, AT_RETURN, it)
+            if !vm.has_exc && rm.is_object() { vm.call_value(rm, it, []) }
+            let _ = vm.type_error("The iterator does not provide a 'throw' method")
+            return false
+        }
+        r = vm.call_value(m, it, [received])
+    }
+    if vm.has_exc { return vm.end_delegate(g) }
+    if !r.is_object() {
+        vm.end_delegate(g)
+        let _ = vm.type_error("Iterator result ${vm.to_str(r)} is not an object")
+        return false
+    }
+    let d = vm.get_prop(r, AT_DONE, r)
+    if vm.has_exc { return vm.end_delegate(g) }
+    if vm.truthy(d) {
+        let val = vm.get_prop(r, AT_VALUE, r)
+        vm.end_delegate(g)
+        vm.stack[base + a] = val
+        if mode == RM_RETURN { vm.resume_return = true }
+        return false
+    }
+    vm.stack[base + a] = r
+    true
+}
+
+fn Vm.end_delegate<H>(mut vm: Vm<H>, g: u64) -> bool {
+    vm.gens[g].delegate = Value.undefined()
+    vm.gens[g].delegate_next = Value.undefined()
+    false
+}
+
+// ---------------------------------------------------------------- async generators
+
+/// next, return or throw on an async generator: queues the request and gives its promise.
+pub fn Vm.agen_request<H>(mut vm: Vm<H>, o: Value, mode: u8, v: Value) -> Value {
+    let p = vm.new_promise()
+    let oi = o.index().to_u64()
+    vm.heap.objs[oi].elems.push(Value.num(mode.to_f64()))
+    vm.heap.objs[oi].elems.push(v)
+    vm.heap.objs[oi].elems.push(p)
+    let gi = vm.heap.objs[oi].a.to_u32()
+    vm.agen_drain(gi)
+    p
+}
+
+/// Takes the oldest request off the queue and gives its promise.
+fn Vm.agen_take<H>(mut vm: Vm<H>, gi: u32) -> Value {
+    let oi = vm.gens[gi.to_u64()].obj.to_u64()
+    let p = vm.heap.objs[oi].elems[2]
+    let rest: Vec<Value> = []
+    let n = vm.heap.objs[oi].elems.len()
+    for i in 3..n { rest.push(vm.heap.objs[oi].elems[i]) }
+    vm.heap.objs[oi].elems = rest
+    p
+}
+
+/// Serves queued requests while the generator is not running or awaiting.
+pub fn Vm.agen_drain<H>(mut vm: Vm<H>, gi: u32) {
+    let g = gi.to_u64()
+    loop {
+        let oi = vm.gens[g].obj.to_u64()
+        if vm.heap.objs[oi].elems.len() < 3 { return }
+        let st = vm.gens[g].state
+        if st == GS_RUNNING || vm.gens[g].awaiting { return }
+        let mode = vm.heap.objs[oi].elems[0].as_num().to_u8()
+        let v = vm.heap.objs[oi].elems[1]
+        if st == GS_DONE || (st == GS_START && mode != RM_NEXT) {
+            if st == GS_START { vm.free_gen(gi) }
+            vm.gens[g].state = GS_DONE
+            let p = vm.agen_take(gi)
+            if mode == RM_THROW {
+                vm.reject_promise(p, v)
+            } else {
+                let r = vm.iter_result(if mode == RM_RETURN { v } else { Value.undefined() }, true)
+                vm.resolve_promise(p, r)
+            }
+            continue
+        }
+        // gen_resume settles the request through agen_after
+        let _ = vm.gen_resume(gi, v, mode)
+        return
+    }
+}
+
+/// The async generator stopped: at an await (nothing to do yet), a yield (r is the
+/// iterator result), a return or a throw.
+fn Vm.agen_after<H>(mut vm: Vm<H>, gi: u32, r: Value) {
+    let g = gi.to_u64()
+    if vm.gens[g].awaiting { return }
+    let p = vm.agen_take(gi)
+    if vm.gens[g].state == GS_DONE {
+        vm.free_gen(gi)
+        if vm.has_exc {
+            vm.has_exc = false
+            let e = Value { bits: vm.exc.bits }
+            vm.exc = Value.undefined()
+            vm.reject_promise(p, e)
+        } else {
+            let res = vm.iter_result(r, true)
+            vm.resolve_promise(p, res)
+        }
+    } else {
+        vm.resolve_promise(p, r)
+    }
+    vm.agen_drain(gi)
+}

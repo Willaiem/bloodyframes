@@ -1,0 +1,1184 @@
+namespace js
+
+// Object, Function, Error, Symbol, Boolean, Reflect and the global functions.
+
+pub const B_NOOP: u64 = 1
+pub const B_OBJECT: u64 = 2
+pub const B_OBJ_KEYS: u64 = 3
+pub const B_OBJ_VALUES: u64 = 4
+pub const B_OBJ_ENTRIES: u64 = 5
+pub const B_OBJ_ASSIGN: u64 = 6
+pub const B_OBJ_FREEZE: u64 = 7
+pub const B_OBJ_ISFROZEN: u64 = 8
+pub const B_OBJ_SEAL: u64 = 9
+pub const B_OBJ_ISSEALED: u64 = 10
+pub const B_OBJ_PREVENTEXT: u64 = 11
+pub const B_OBJ_ISEXT: u64 = 12
+pub const B_OBJ_CREATE: u64 = 13
+pub const B_OBJ_DEFPROP: u64 = 14
+pub const B_OBJ_DEFPROPS: u64 = 15
+pub const B_OBJ_GOPN: u64 = 16
+pub const B_OBJ_GOPS: u64 = 17
+pub const B_OBJ_GOPD: u64 = 18
+pub const B_OBJ_GOPDS: u64 = 19
+pub const B_OBJ_GETPROTO: u64 = 20
+pub const B_OBJ_SETPROTO: u64 = 21
+pub const B_OBJ_IS: u64 = 22
+pub const B_OBJ_FROMENTRIES: u64 = 23
+pub const B_OBJ_HASOWN: u64 = 24
+pub const B_OP_HASOWN: u64 = 30
+pub const B_OP_ISPROTO: u64 = 31
+pub const B_OP_PROPENUM: u64 = 32
+pub const B_OP_TOSTRING: u64 = 33
+pub const B_OP_TOLOCALE: u64 = 34
+pub const B_OP_VALUEOF: u64 = 35
+pub const B_OP_PROTO_GET: u64 = 36
+pub const B_OP_PROTO_SET: u64 = 37
+pub const B_FUNCTION: u64 = 40
+pub const B_FP_CALL: u64 = 41
+pub const B_FP_APPLY: u64 = 42
+pub const B_FP_BIND: u64 = 43
+pub const B_FP_TOSTRING: u64 = 44
+pub const B_FP_HASINSTANCE: u64 = 45
+pub const B_PARSEINT: u64 = 50
+pub const B_PARSEFLOAT: u64 = 51
+pub const B_ISNAN: u64 = 52
+pub const B_ISFINITE: u64 = 53
+pub const B_EVAL: u64 = 54
+pub const B_ENCURIC: u64 = 55
+pub const B_DECURIC: u64 = 56
+pub const B_ENCURI: u64 = 57
+pub const B_DECURI: u64 = 58
+pub const B_QUEUEMICRO: u64 = 59
+pub const B_ESCAPE: u64 = 46
+pub const B_UNESCAPE: u64 = 47
+pub const B_ERROR: u64 = 60
+pub const B_ERR_TOSTRING: u64 = 68
+pub const B_ERR_CAPTURE: u64 = 69
+pub const B_SYMBOL: u64 = 70
+pub const B_SYM_FOR: u64 = 71
+pub const B_SYM_KEYFOR: u64 = 72
+pub const B_SYMP_TOSTRING: u64 = 73
+pub const B_SYMP_VALUEOF: u64 = 74
+pub const B_SYMP_DESC: u64 = 75
+pub const B_BOOLEAN: u64 = 80
+pub const B_BOOLP_TOSTRING: u64 = 81
+pub const B_BOOLP_VALUEOF: u64 = 82
+pub const B_REFLECT: u64 = 85
+pub const B_THROWER: u64 = 98
+
+pub const ERROR_NAMES: [str; 8] = ["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "EvalError", "URIError", "AggregateError"]
+pub const ERROR_PROTOS: [u64; 8] = [PR_ERROR, PR_TYPE_ERROR, PR_RANGE_ERROR, PR_REFERENCE_ERROR, PR_SYNTAX_ERROR, PR_EVAL_ERROR, PR_URI_ERROR, PR_AGGREGATE_ERROR]
+pub const REFLECT_NAMES: [str; 13] = ["apply", "construct", "defineProperty", "deleteProperty", "get", "getOwnPropertyDescriptor", "getPrototypeOf", "has", "isExtensible", "ownKeys", "preventExtensions", "set", "setPrototypeOf"]
+pub const REFLECT_LENGTHS: [u64; 13] = [3, 2, 3, 2, 2, 2, 1, 2, 1, 1, 1, 3, 2]
+
+pub fn Vm.init_object_builtins<H>(mut vm: Vm<H>) {
+    let g = Value { bits: vm.global.bits }
+    let op = Value { bits: vm.protos[PR_OBJECT].bits }
+    let fp = Value { bits: vm.protos[PR_FUNCTION].bits }
+    // Function.prototype is a function with name "" and length 0
+    vm.materialize(fp.index())
+    let o = vm.def_ctor("Object", 1, B_OBJECT, PR_OBJECT)
+    vm.def_fn(o, "keys", 1, B_OBJ_KEYS)
+    vm.def_fn(o, "values", 1, B_OBJ_VALUES)
+    vm.def_fn(o, "entries", 1, B_OBJ_ENTRIES)
+    vm.def_fn(o, "assign", 2, B_OBJ_ASSIGN)
+    vm.def_fn(o, "freeze", 1, B_OBJ_FREEZE)
+    vm.def_fn(o, "isFrozen", 1, B_OBJ_ISFROZEN)
+    vm.def_fn(o, "seal", 1, B_OBJ_SEAL)
+    vm.def_fn(o, "isSealed", 1, B_OBJ_ISSEALED)
+    vm.def_fn(o, "preventExtensions", 1, B_OBJ_PREVENTEXT)
+    vm.def_fn(o, "isExtensible", 1, B_OBJ_ISEXT)
+    vm.def_fn(o, "create", 2, B_OBJ_CREATE)
+    vm.def_fn(o, "defineProperty", 3, B_OBJ_DEFPROP)
+    vm.def_fn(o, "defineProperties", 2, B_OBJ_DEFPROPS)
+    vm.def_fn(o, "getOwnPropertyNames", 1, B_OBJ_GOPN)
+    vm.def_fn(o, "getOwnPropertySymbols", 1, B_OBJ_GOPS)
+    vm.def_fn(o, "getOwnPropertyDescriptor", 2, B_OBJ_GOPD)
+    vm.def_fn(o, "getOwnPropertyDescriptors", 1, B_OBJ_GOPDS)
+    vm.def_fn(o, "getPrototypeOf", 1, B_OBJ_GETPROTO)
+    vm.def_fn(o, "setPrototypeOf", 2, B_OBJ_SETPROTO)
+    vm.def_fn(o, "is", 2, B_OBJ_IS)
+    vm.def_fn(o, "fromEntries", 1, B_OBJ_FROMENTRIES)
+    vm.def_fn(o, "hasOwn", 2, B_OBJ_HASOWN)
+    vm.def_fn(op, "hasOwnProperty", 1, B_OP_HASOWN)
+    vm.def_fn(op, "isPrototypeOf", 1, B_OP_ISPROTO)
+    vm.def_fn(op, "propertyIsEnumerable", 1, B_OP_PROPENUM)
+    vm.def_fn(op, "toString", 0, B_OP_TOSTRING)
+    vm.def_fn(op, "toLocaleString", 0, B_OP_TOLOCALE)
+    vm.def_fn(op, "valueOf", 0, B_OP_VALUEOF)
+    let pg = vm.bfn("get __proto__", 0, B_OP_PROTO_GET)
+    let ps = vm.bfn("set __proto__", 1, B_OP_PROTO_SET)
+    vm.define_accessor_atom(op, AT_PROTO_KEY, pg, ps, A_C)
+    let f = vm.def_ctor("Function", 1, B_FUNCTION, PR_FUNCTION)
+    vm.def_fn(fp, "call", 1, B_FP_CALL)
+    vm.def_fn(fp, "apply", 2, B_FP_APPLY)
+    vm.def_fn(fp, "bind", 1, B_FP_BIND)
+    vm.def_fn(fp, "toString", 0, B_FP_TOSTRING)
+    let hi = vm.bfn("[Symbol.hasInstance]", 1, B_FP_HASINSTANCE)
+    vm.define_own(fp, SYM_HAS_INSTANCE, hi, 0)
+    vm.orig_has_instance = hi
+    // globals
+    vm.def_val(g, "globalThis", g, A_W | A_C)
+    vm.def_val(g, "NaN", Value.num(std.f64.NAN), 0)
+    vm.def_val(g, "Infinity", Value.num(std.f64.INFINITY), 0)
+    vm.def_val(g, "undefined", Value.undefined(), 0)
+    let pi = vm.def_fn(g, "parseInt", 2, B_PARSEINT)
+    let pf = vm.def_fn(g, "parseFloat", 1, B_PARSEFLOAT)
+    vm.def_fn(g, "isNaN", 1, B_ISNAN)
+    vm.def_fn(g, "isFinite", 1, B_ISFINITE)
+    vm.def_fn(g, "eval", 1, B_EVAL)
+    vm.def_fn(g, "encodeURIComponent", 1, B_ENCURIC)
+    vm.def_fn(g, "decodeURIComponent", 1, B_DECURIC)
+    vm.def_fn(g, "encodeURI", 1, B_ENCURI)
+    vm.def_fn(g, "decodeURI", 1, B_DECURI)
+    vm.def_fn(g, "queueMicrotask", 1, B_QUEUEMICRO)
+    vm.def_fn(g, "escape", 1, B_ESCAPE)
+    vm.def_fn(g, "unescape", 1, B_UNESCAPE)
+    vm.saved_parse_int = pi
+    vm.saved_parse_float = pf
+    // errors
+    let base_err = Value.undefined()
+    for i in 0..8 {
+        let c = vm.def_ctor(ERROR_NAMES[i], if i == 7 { 2 } else { 1 }, B_ERROR + i, ERROR_PROTOS[i])
+        let p = Value { bits: vm.protos[ERROR_PROTOS[i]].bits }
+        vm.def_val(p, "name", vm.new_string(ERROR_NAMES[i]), A_W | A_C)
+        vm.def_val(p, "message", Value.str_ref(0), A_W | A_C)
+        if i == 0 {
+            base_err = c
+            vm.def_fn(p, "toString", 0, B_ERR_TOSTRING)
+            vm.def_fn(c, "captureStackTrace", 2, B_ERR_CAPTURE)
+            vm.def_val(c, "stackTraceLimit", Value.num(10.0), A_DATA)
+        } else {
+            vm.heap.set_proto(c.index(), base_err)
+        }
+    }
+    // Symbol
+    let sy = vm.def_ctor("Symbol", 0, B_SYMBOL, PR_SYMBOL)
+    vm.heap.objs[sy.index().to_u64()].flags = vm.heap.objs[sy.index().to_u64()].flags & (0xFF ^ F_CTOR)
+    let syms = ["iterator", "asyncIterator", "hasInstance", "toPrimitive", "toStringTag", "species", "isConcatSpreadable", "unscopables", "match", "replace", "search", "split", "matchAll"]
+    for i in 0..13 {
+        vm.def_val(sy, syms[i], Value.sym_ref(SYM_ITERATOR + i.to_u32()), 0)
+    }
+    vm.def_fn(sy, "for", 1, B_SYM_FOR)
+    vm.def_fn(sy, "keyFor", 1, B_SYM_KEYFOR)
+    let syp = Value { bits: vm.protos[PR_SYMBOL].bits }
+    vm.def_fn(syp, "toString", 0, B_SYMP_TOSTRING)
+    vm.def_fn(syp, "valueOf", 0, B_SYMP_VALUEOF)
+    vm.def_getter_id(syp, "description", B_SYMP_DESC)
+    vm.def_sym_fn(syp, SYM_TO_PRIMITIVE, "[Symbol.toPrimitive]", 1, B_SYMP_VALUEOF)
+    vm.set_tag_name(syp, "Symbol")
+    // Boolean
+    vm.def_ctor("Boolean", 1, B_BOOLEAN, PR_BOOLEAN)
+    let bp = Value { bits: vm.protos[PR_BOOLEAN].bits }
+    vm.def_fn(bp, "toString", 0, B_BOOLP_TOSTRING)
+    vm.def_fn(bp, "valueOf", 0, B_BOOLP_VALUEOF)
+    // Reflect
+    let r = vm.new_object()
+    for i in 0..13 { vm.def_fn(r, REFLECT_NAMES[i], REFLECT_LENGTHS[i], B_REFLECT + i) }
+    vm.set_tag_name(r, "Reflect")
+    vm.def_val(g, "Reflect", r, A_W | A_C)
+    let _ = f
+}
+
+// ---------------------------------------------------------------- helpers
+
+/// Arguments as a Vec (for forwarding).
+pub fn Vm.args_vec<H>(vm: Vm<H>, args: Args) -> Vec<Value> {
+    let out: Vec<Value> = Vec.with_capacity(args.count)
+    for i in 0..args.count { out.push(vm.stack[args.base + i]) }
+    out
+}
+
+/// Elements of an array-like as a Vec.
+pub fn Vm.list_from_array_like<H>(mut vm: Vm<H>, v: Value) -> Vec<Value> {
+    let out: Vec<Value> = []
+    if v.is_nullish() { return out }
+    if !v.is_object() {
+        let _ = vm.type_error("CreateListFromArrayLike called on non-object")
+        return out
+    }
+    let oi = v.index().to_u64()
+    let k = vm.heap.objs[oi].kind
+    if k == K_ARRAY || k == K_ARGS {
+        let n = vm.heap.objs[oi].elems.len()
+        for i in 0..n {
+            let e = vm.heap.objs[oi].elems[i]
+            out.push(if e.is_hole() { Value.undefined() } else { e })
+        }
+        return out
+    }
+    let lv = vm.get_prop(v, AT_LENGTH, v)
+    let n = vm.to_length(lv)
+    for i in 0..n {
+        let e = vm.get_elem(v, Value.num(i.to_f64()))
+        if vm.has_exc { return out }
+        out.push(e)
+    }
+    out
+}
+
+pub fn Vm.require_object<H>(mut vm: Vm<H>, v: Value, what: str) -> bool {
+    if v.is_object() { return true }
+    let _ = vm.type_error("$what called on non-object")
+    false
+}
+
+/// Property descriptor fields.
+pub struct Desc {
+    pub value: Value = Value { bits: V_HOLE }
+    pub get: Value = Value { bits: V_HOLE }
+    pub set: Value = Value { bits: V_HOLE }
+    /// -1 absent, 0 false, 1 true
+    pub w: i8 = -1
+    pub e: i8 = -1
+    pub c: i8 = -1
+}
+
+pub fn Vm.to_desc<H>(mut vm: Vm<H>, d: Value) -> Desc {
+    let r = Desc {}
+    if !d.is_object() {
+        let _ = vm.type_error("Property description must be an object: ${vm.to_str(d)}")
+        return r
+    }
+    let flags = [AT_ENUMERABLE, AT_CONFIGURABLE, AT_VALUE, AT_WRITABLE, AT_GET, AT_SET]
+    for k in flags {
+        if !vm.has_property(d, k) { continue }
+        let v = vm.get_prop(d, k, d)
+        if vm.has_exc { return r }
+        if k == AT_ENUMERABLE { r.e = if vm.truthy(v) { 1 } else { 0 } }
+        else if k == AT_CONFIGURABLE { r.c = if vm.truthy(v) { 1 } else { 0 } }
+        else if k == AT_VALUE { r.value = v }
+        else if k == AT_WRITABLE { r.w = if vm.truthy(v) { 1 } else { 0 } }
+        else if k == AT_GET {
+            if !v.is_undefined() && !(v.is_object() && vm.is_callable_obj(v.index())) {
+                let _ = vm.type_error("Getter must be a function: ${vm.to_str(v)}")
+                return r
+            }
+            r.get = v
+        } else {
+            if !v.is_undefined() && !(v.is_object() && vm.is_callable_obj(v.index())) {
+                let _ = vm.type_error("Setter must be a function: ${vm.to_str(v)}")
+                return r
+            }
+            r.set = v
+        }
+    }
+    if (!r.get.is_hole() || !r.set.is_hole()) && (!r.value.is_hole() || r.w >= 0) {
+        let _ = vm.type_error("Invalid property descriptor. Cannot both specify accessors and a value or writable attribute")
+    }
+    r
+}
+
+/// Own property attributes and value: (found, attrs, value or accessor object).
+pub fn Vm.own_prop<H>(mut vm: Vm<H>, ov: Value, key: u32) -> (bool, u8, Value) {
+    let o = ov.index()
+    let oi = o.to_u64()
+    let kind = vm.heap.objs[oi].kind
+    if Vm.is_exotic(kind) {
+        let v = vm.exotic_get(o, key)
+        if !v.is_hole() {
+            let fl = vm.heap.objs[oi].flags
+            if key == AT_LENGTH {
+                let w: u8 = if kind == K_ARRAY && (fl & F_FROZEN) == 0 { A_W } else { 0 }
+                return (true, w, v)
+            }
+            if kind == K_BOXED { return (true, A_E, v) }
+            let at: u8 = if (fl & F_FROZEN) != 0 { A_E } else if (fl & F_SEALED) != 0 { A_E | A_W } else { A_DATA }
+            return (true, at, v)
+        }
+    }
+    let s = vm.own_slot(o, key)
+    if s == NONE { return (false, 0, Value.undefined()) }
+    (true, vm.slot_attrs(o, s), vm.heap.objs[oi].slots[s.to_u64()])
+}
+
+/// [[DefineOwnProperty]] from a descriptor. False (and a TypeError when throws) on failure.
+pub fn Vm.define_from_desc<H>(mut vm: Vm<H>, ov: Value, key: u32, d: Desc, throws: bool) -> bool {
+    let cur = vm.own_prop(ov, key)
+    let is_acc = !d.get.is_hole() || !d.set.is_hole()
+    let oi = ov.index().to_u64()
+    if !cur.0 {
+        if (vm.heap.objs[oi].flags & F_NOEXT) != 0 {
+            if throws { let _ = vm.type_error("Cannot define property ${vm.key_text(key)}, object is not extensible") }
+            return false
+        }
+        let at: u8 = (if d.e == 1 { A_E } else { 0 }) | (if d.c == 1 { A_C } else { 0 })
+        if is_acc {
+            let gf = if d.get.is_hole() { Value.undefined() } else { d.get }
+            let sf = if d.set.is_hole() { Value.undefined() } else { d.set }
+            vm.define_accessor_atom(ov, key, gf, sf, at)
+        } else {
+            let v = if d.value.is_hole() { Value.undefined() } else { d.value }
+            vm.define_own(ov, key, v, at | (if d.w == 1 { A_W } else { 0 }))
+        }
+        return true
+    }
+    let old = cur.1
+    if (old & A_C) == 0 {
+        // non-configurable: only compatible changes
+        let bad = d.c == 1 || (d.e >= 0 && (d.e == 1) != ((old & A_E) != 0))
+        let bad2 = if (old & A_ACC) != 0 { !d.value.is_hole() || d.w >= 0 } else {
+            is_acc || ((old & A_W) == 0 && (d.w == 1 || (!d.value.is_hole() && !vm.same_value(d.value, cur.2))))
+        }
+        if bad || bad2 {
+            if throws { let _ = vm.type_error("Cannot redefine property: ${vm.key_text(key)}") }
+            return false
+        }
+    }
+    let e: u8 = if d.e >= 0 { if d.e == 1 { A_E } else { 0 } } else { old & A_E }
+    let c: u8 = if d.c >= 0 { if d.c == 1 { A_C } else { 0 } } else { old & A_C }
+    if is_acc {
+        if (old & A_ACC) == 0 {
+            let gf = if d.get.is_hole() { Value.undefined() } else { d.get }
+            let sf = if d.set.is_hole() { Value.undefined() } else { d.set }
+            // replace a data property: redefine from scratch
+            vm.define_accessor_atom(ov, key, gf, sf, e | c)
+            let acc = vm.get_acc_obj(ov, key)
+            if acc != NONE {
+                vm.heap.objs[acc.to_u64()].a = gf.bits
+                vm.heap.objs[acc.to_u64()].b = sf.bits
+            }
+        } else {
+            let gf = if d.get.is_hole() { Value.undefined() } else { d.get }
+            let sf = if d.set.is_hole() { Value.undefined() } else { d.set }
+            vm.define_accessor_atom(ov, key, gf, sf, e | c)
+        }
+        return true
+    }
+    if (old & A_ACC) != 0 && (d.w >= 0 || !d.value.is_hole()) {
+        let v = if d.value.is_hole() { Value.undefined() } else { d.value }
+        let w: u8 = if d.w == 1 { A_W } else { 0 }
+        vm.define_own(ov, key, v, e | c | w)
+        return true
+    }
+    if (old & A_ACC) != 0 {
+        let s = vm.own_slot(ov.index(), key)
+        if s != NONE { vm.heap.set_attrs(ov.index(), s, (old & A_ACC) | e | c) }
+        return true
+    }
+    let w: u8 = if d.w >= 0 { if d.w == 1 { A_W } else { 0 } } else { old & A_W }
+    let v = if d.value.is_hole() { cur.2 } else { d.value }
+    let kind = vm.heap.objs[oi].kind
+    if kind == K_ARRAY && key == AT_LENGTH {
+        if !d.value.is_hole() { vm.set_array_length(ov.index(), v, true) }
+        if w == 0 { vm.heap.objs[oi].flags = vm.heap.objs[oi].flags | F_FROZEN }
+        return true
+    }
+    vm.define_own(ov, key, v, e | c | w)
+    true
+}
+
+/// The accessor object of an own accessor property, or NONE.
+pub fn Vm.get_acc_obj<H>(mut vm: Vm<H>, ov: Value, key: u32) -> u32 {
+    let s = vm.own_slot(ov.index(), key)
+    if s == NONE || (vm.slot_attrs(ov.index(), s) & A_ACC) == 0 { return NONE }
+    vm.heap.objs[ov.index().to_u64()].slots[s.to_u64()].index()
+}
+
+pub fn Vm.from_desc<H>(mut vm: Vm<H>, ov: Value, key: u32) -> Value {
+    let cur = vm.own_prop(ov, key)
+    if !cur.0 { return Value.undefined() }
+    let at = cur.1
+    let d = vm.new_object()
+    if (at & A_ACC) != 0 {
+        let acc = cur.2.index().to_u64()
+        let gf = Value { bits: vm.heap.objs[acc].a }
+        let sf = Value { bits: vm.heap.objs[acc].b }
+        vm.define_own(d, AT_GET, gf, A_DATA)
+        vm.define_own(d, AT_SET, sf, A_DATA)
+    } else {
+        vm.define_own(d, AT_VALUE, cur.2, A_DATA)
+        vm.define_own(d, AT_WRITABLE, Value.of_bool((at & A_W) != 0), A_DATA)
+    }
+    vm.define_own(d, AT_ENUMERABLE, Value.of_bool((at & A_E) != 0), A_DATA)
+    vm.define_own(d, AT_CONFIGURABLE, Value.of_bool((at & A_C) != 0), A_DATA)
+    d
+}
+
+pub fn Vm.array_of<H>(mut vm: Vm<H>, move items: Vec<Value>) -> Value {
+    let a = vm.new_array()
+    vm.heap.objs[a.index().to_u64()].elems = items
+    a
+}
+
+pub fn Vm.keys_array<H>(mut vm: Vm<H>, keys: [u32]) -> Value {
+    let items: Vec<Value> = []
+    for k in keys { items.push(vm.key_val(k)) }
+    vm.array_of(move items)
+}
+
+/// Object.prototype.toString.
+pub fn Vm.object_to_string<H>(mut vm: Vm<H>, v: Value) -> Value {
+    if v.is_undefined() { return vm.new_string("[object Undefined]") }
+    if v.is_null() { return vm.new_string("[object Null]") }
+    let o = vm.to_object(v)
+    let oi = o.index().to_u64()
+    let k = vm.heap.objs[oi].kind
+    let builtin = if k == K_ARRAY { "Array" }
+        else if Vm.is_fn_kind(k) { "Function" }
+        else if k == K_ERROR { "Error" }
+        else if k == K_ARGS { "Arguments" }
+        else if k == K_DATE { "Date" }
+        else if k == K_REGEXP { "RegExp" }
+        else if k == K_BOXED {
+            let p = Value { bits: vm.heap.objs[oi].a }
+            if p.is_string() { "String" } else if p.is_number() { "Number" } else if p.is_bool() { "Boolean" } else { "Object" }
+        } else { "Object" }
+    let t = vm.get_prop(o, SYM_TO_STRING_TAG, o)
+    if vm.has_exc { return Value.undefined() }
+    if t.is_string() { return vm.new_string("[object ${vm.to_str(t)}]") }
+    vm.new_string("[object $builtin]")
+}
+
+/// Calls f with this and the arguments (an array-like value).
+pub fn Vm.apply_list<H>(mut vm: Vm<H>, f: Value, this: Value, list: [Value]) -> Value {
+    vm.call_value(f, this, list)
+}
+
+pub fn Vm.bind_fn<H>(mut vm: Vm<H>, target: Value, this: Value, args: Args) -> Value {
+    if !target.is_object() || !vm.is_callable_obj(target.index()) {
+        let _ = vm.type_error("Bind must be called on a function")
+        return Value.undefined()
+    }
+    let p = vm.heap.proto_of(target.index())
+    let s = vm.heap.root_shape(p)
+    let b = vm.heap.alloc(K_BOUND, s)
+    let bi = b.to_u64()
+    vm.heap.objs[bi].a = target.bits
+    let bthis = vm.arg(args, 0)
+    vm.heap.objs[bi].b = bthis.bits
+    for i in 1..args.count { vm.heap.objs[bi].elems.push(vm.stack[args.base + i]) }
+    // length and name of the target
+    let tl = vm.get_prop(target, AT_LENGTH, target)
+    let n: f64 = if tl.is_number() { tl.as_num() } else { 0.0 }
+    let extra = if args.count > 1 { (args.count - 1).to_f64() } else { 0.0 }
+    let len = if n - extra > 0.0 { n - extra } else { 0.0 }
+    vm.heap.objs[bi].c = len.to_u64()
+    let tn = vm.get_prop(target, AT_NAME, target)
+    let u: Vec<u16> = []
+    push_ascii(mut u, "bound ")
+    if tn.is_string() { for x in vm.units_of(tn) { u.push(x) } }
+    let nm = vm.str_val(move u)
+    vm.heap.objs[bi].tag = nm.bits
+    if vm.is_constructor(target) { vm.heap.objs[bi].flags = vm.heap.objs[bi].flags | F_CTOR }
+    Value.obj_ref(b)
+}
+
+/// Function.prototype.toString.
+pub fn Vm.function_text<H>(mut vm: Vm<H>, f: Value) -> Value {
+    if !f.is_object() || !vm.is_callable_obj(f.index()) {
+        let _ = vm.type_error("Function.prototype.toString requires that 'this' be a Function")
+        return Value.undefined()
+    }
+    let fo = f.index().to_u64()
+    if vm.heap.objs[fo].kind == K_CLOSURE {
+        let fid = vm.heap.objs[fo].a
+        let file = vm.prog.funcs[fid].file.to_u64()
+        let a = vm.prog.funcs[fid].pos.to_u64()
+        let b = vm.prog.funcs[fid].end.to_u64()
+        if file < vm.prog.files.len() && b > a && b <= vm.prog.files[file].src.len() {
+            let u: Vec<u16> = []
+            utf8_push_units(mut u, vm.prog.files[file].src.slice(a, b))
+            return vm.str_val(move u)
+        }
+    }
+    let n = vm.get_prop(f, AT_NAME, f)
+    let name = if n.is_string() { vm.to_str(n) } else { "" }
+    vm.new_string("function $name() { [native code] }")
+}
+
+pub fn Vm.make_error_from<H>(mut vm: Vm<H>, p: u64, msg: Value, opts: Value) -> Value {
+    let proto = vm.nt_proto(p)
+    let e = vm.new_object_with_proto(proto)
+    vm.heap.objs[e.index().to_u64()].kind = K_ERROR
+    if !msg.is_undefined() {
+        let s = vm.to_string_val(msg)
+        if vm.has_exc { return Value.undefined() }
+        vm.define_own(e, AT_MESSAGE, s, A_W | A_C)
+    }
+    if opts.is_object() && vm.has_property(opts, AT_CAUSE) {
+        let c = vm.get_prop(opts, AT_CAUSE, opts)
+        vm.define_own(e, AT_CAUSE, c, A_W | A_C)
+    }
+    vm.attach_stack(e)
+    e
+}
+
+pub fn Vm.this_symbol<H>(mut vm: Vm<H>, this: Value) -> Value {
+    if this.is_symbol() { return this }
+    if this.is_object() {
+        let p = Value { bits: vm.heap.objs[this.index().to_u64()].a }
+        if vm.heap.objs[this.index().to_u64()].kind == K_BOXED && p.is_symbol() { return p }
+    }
+    let _ = vm.type_error("Symbol.prototype.valueOf requires that 'this' be a Symbol")
+    Value.undefined()
+}
+
+pub fn Vm.this_bool<H>(mut vm: Vm<H>, this: Value) -> Value {
+    if this.is_bool() { return this }
+    if this.is_object() {
+        let p = Value { bits: vm.heap.objs[this.index().to_u64()].a }
+        if vm.heap.objs[this.index().to_u64()].kind == K_BOXED && p.is_bool() { return p }
+    }
+    let _ = vm.type_error("Boolean.prototype.valueOf requires that 'this' be a Boolean")
+    Value.undefined()
+}
+
+// ---------------------------------------------------------------- URI
+
+fn uri_unreserved(c: u16, component: bool) -> bool {
+    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { return true }
+    let marks = "-_.!~*'()"
+    for m in marks.chars() { if c.to_u32() == m { return true } }
+    if !component {
+        let res = ";/?:@&=+$,#"
+        for m in res.chars() { if c.to_u32() == m { return true } }
+    }
+    false
+}
+
+fn uri_reserved(c: u16) -> bool {
+    let res = ";/?:@&=+$,#"
+    for m in res.chars() { if c.to_u32() == m { return true } }
+    false
+}
+
+pub fn Vm.uri_encode<H>(mut vm: Vm<H>, s: Value, component: bool) -> Value {
+    let u = vm.units_of(s).clone()
+    let out: Vec<u16> = []
+    let hex = "0123456789ABCDEF"
+    let i: u64 = 0
+    while i < u.len() {
+        let c = u[i]
+        if uri_unreserved(c, component) {
+            out.push(c)
+            i += 1
+            continue
+        }
+        let cp = c.to_u32()
+        if c >= 0xDC00 && c < 0xE000 {
+            let _ = vm.uri_error()
+            return Value.undefined()
+        }
+        if c >= 0xD800 && c < 0xDC00 {
+            if i + 1 >= u.len() || u[i + 1] < 0xDC00 || u[i + 1] >= 0xE000 {
+                let _ = vm.uri_error()
+                return Value.undefined()
+            }
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (u[i + 1].to_u32() - 0xDC00)
+            i += 1
+        }
+        i += 1
+        let bytes: Vec<u32> = []
+        if cp < 0x80 { bytes.push(cp) }
+        else if cp < 0x800 { bytes.push(0xC0 | (cp >> 6)); bytes.push(0x80 | (cp & 63)) }
+        else if cp < 0x10000 { bytes.push(0xE0 | (cp >> 12)); bytes.push(0x80 | ((cp >> 6) & 63)); bytes.push(0x80 | (cp & 63)) }
+        else { bytes.push(0xF0 | (cp >> 18)); bytes.push(0x80 | ((cp >> 12) & 63)); bytes.push(0x80 | ((cp >> 6) & 63)); bytes.push(0x80 | (cp & 63)) }
+        for b in bytes {
+            out.push('%')
+            out.push(hex.byte((b >> 4).to_u64()).to_u16())
+            out.push(hex.byte((b & 15).to_u64()).to_u16())
+        }
+    }
+    vm.str_val(move out)
+}
+
+pub fn Vm.uri_decode<H>(mut vm: Vm<H>, s: Value, component: bool) -> Value {
+    let u = vm.units_of(s).clone()
+    let out: Vec<u16> = []
+    let i: u64 = 0
+    while i < u.len() {
+        let c = u[i]
+        if c != '%' {
+            out.push(c)
+            i += 1
+            continue
+        }
+        let start = i
+        if i + 2 >= u.len() {
+            let _ = vm.uri_error()
+            return Value.undefined()
+        }
+        let h1 = hex16(u[i + 1])
+        let h2 = hex16(u[i + 2])
+        if h1 < 0 || h2 < 0 {
+            let _ = vm.uri_error()
+            return Value.undefined()
+        }
+        let b = (h1 * 16 + h2).to_u32()
+        i += 3
+        if b < 0x80 {
+            let ch = b.to_u16()
+            if !component && uri_reserved(ch) {
+                for k in start..i { out.push(u[k]) }
+            } else {
+                out.push(ch)
+            }
+            continue
+        }
+        let n: u64 = if (b & 0xE0) == 0xC0 { 1 } else if (b & 0xF0) == 0xE0 { 2 } else if (b & 0xF8) == 0xF0 { 3 } else { 9 }
+        if n == 9 {
+            let _ = vm.uri_error()
+            return Value.undefined()
+        }
+        let cp = b & (0x3F >> n.to_u32())
+        for k in 0..n {
+            if i + 2 >= u.len() || u[i] != '%' {
+                let _ = vm.uri_error()
+                return Value.undefined()
+            }
+            let x1 = hex16(u[i + 1])
+            let x2 = hex16(u[i + 2])
+            if x1 < 0 || x2 < 0 {
+                let _ = vm.uri_error()
+                return Value.undefined()
+            }
+            let cb = (x1 * 16 + x2).to_u32()
+            if (cb & 0xC0) != 0x80 {
+                let _ = vm.uri_error()
+                return Value.undefined()
+            }
+            cp = (cp << 6) | (cb & 0x3F)
+            i += 3
+            let _ = k
+        }
+        push_cp(mut out, cp)
+    }
+    vm.str_val(move out)
+}
+
+// ---------------------------------------------------------------- dispatch
+
+pub fn Vm.bi_object<H>(mut vm: Vm<H>, id: u64, this: Value, args: Args) -> Value {
+    let a0 = vm.arg(args, 0)
+    let a1 = vm.arg(args, 1)
+    match id {
+        B_NOOP => Value.undefined(),
+        B_OBJECT => {
+            if !vm.nt.is_undefined() && vm.nt.bits != vm.callee.bits {
+                let p = vm.nt_proto(PR_OBJECT)
+                return vm.new_object_with_proto(p)
+            }
+            if a0.is_nullish() { return vm.new_object() }
+            vm.to_object(a0)
+        },
+        B_OBJ_KEYS | B_OBJ_VALUES | B_OBJ_ENTRIES => {
+            let o = vm.to_object(a0)
+            if vm.has_exc { return Value.undefined() }
+            let keys = vm.own_keys(o, true, false)
+            if id == B_OBJ_KEYS { return vm.keys_array(keys) }
+            let items: Vec<Value> = []
+            for k in keys {
+                if !vm.own_enumerable(o.index(), k) { continue }
+                let v = vm.get_prop(o, k, o)
+                if vm.has_exc { return Value.undefined() }
+                if id == B_OBJ_VALUES {
+                    items.push(v)
+                } else {
+                    let kv = vm.key_val(k)
+                    let pair = vm.array_of([kv, v])
+                    items.push(pair)
+                }
+            }
+            vm.array_of(move items)
+        },
+        B_OBJ_ASSIGN => {
+            let t = vm.to_object(a0)
+            if vm.has_exc { return Value.undefined() }
+            for i in 1..args.count {
+                let src = vm.stack[args.base + i]
+                if src.is_nullish() { continue }
+                let so = vm.to_object(src)
+                let keys = vm.own_keys(so, false, true)
+                for k in keys {
+                    if !vm.own_enumerable(so.index(), k) { continue }
+                    let v = vm.get_prop(so, k, so)
+                    if vm.has_exc { return Value.undefined() }
+                    vm.put_prop(t, k, v, t, true)
+                    if vm.has_exc { return Value.undefined() }
+                }
+            }
+            t
+        },
+        B_OBJ_FREEZE => {
+            vm.freeze(a0)
+            a0
+        },
+        B_OBJ_ISFROZEN | B_OBJ_ISSEALED => {
+            if !a0.is_object() { return Value.of_bool(true) }
+            let oi = a0.index().to_u64()
+            if (vm.heap.objs[oi].flags & F_NOEXT) == 0 { return Value.of_bool(false) }
+            let k = vm.heap.objs[oi].kind
+            if (k == K_ARRAY || k == K_ARGS) && vm.heap.objs[oi].elems.len() > 0 {
+                let need = if id == B_OBJ_ISFROZEN { F_FROZEN } else { F_SEALED }
+                if (vm.heap.objs[oi].flags & need) == 0 { return Value.of_bool(false) }
+            }
+            let keys = vm.own_keys(a0, false, true)
+            for key in keys {
+                let p = vm.own_prop(a0, key)
+                if (p.1 & A_C) != 0 { return Value.of_bool(false) }
+                if id == B_OBJ_ISFROZEN && (p.1 & (A_ACC | A_W)) == A_W { return Value.of_bool(false) }
+            }
+            Value.of_bool(true)
+        },
+        B_OBJ_SEAL => {
+            if !a0.is_object() { return a0 }
+            let o = a0.index()
+            if Vm.is_fn_kind(vm.heap.objs[o.to_u64()].kind) { vm.materialize(o) }
+            vm.heap.objs[o.to_u64()].flags = vm.heap.objs[o.to_u64()].flags | F_SEALED | F_NOEXT
+            let n = vm.heap.shapes[vm.heap.objs[o.to_u64()].shape.to_u64()].keys.len()
+            for i in 0..n {
+                let s = vm.heap.objs[o.to_u64()].shape.to_u64()
+                let at = vm.heap.shapes[s].attrs[i]
+                vm.heap.set_attrs(o, i.to_u32(), at & (0xFF ^ A_C))
+            }
+            vm.heap.epoch += 1
+            a0
+        },
+        B_OBJ_PREVENTEXT => {
+            if a0.is_object() {
+                let o = a0.index().to_u64()
+                vm.heap.objs[o].flags = vm.heap.objs[o].flags | F_NOEXT
+                vm.heap.epoch += 1
+            }
+            a0
+        },
+        B_OBJ_ISEXT => Value.of_bool(a0.is_object() && (vm.heap.objs[a0.index().to_u64()].flags & F_NOEXT) == 0),
+        B_OBJ_CREATE => {
+            if !a0.is_object() && !a0.is_null() {
+                return vm.type_error("Object prototype may only be an Object or null: ${vm.to_str(a0)}")
+            }
+            let o = vm.new_object_with_proto(a0)
+            if !a1.is_undefined() { vm.define_props(o, a1) }
+            o
+        },
+        B_OBJ_DEFPROP => {
+            if !a0.is_object() { return vm.type_error("Object.defineProperty called on non-object") }
+            let key = vm.to_key(a1)
+            if vm.has_exc { return Value.undefined() }
+            let d = vm.to_desc(vm.arg(args, 2))
+            if vm.has_exc { return Value.undefined() }
+            vm.define_from_desc(a0, key, d, true)
+            a0
+        },
+        B_OBJ_DEFPROPS => {
+            if !a0.is_object() { return vm.type_error("Object.defineProperties called on non-object") }
+            vm.define_props(a0, a1)
+            a0
+        },
+        B_OBJ_GOPN | B_OBJ_GOPS => {
+            let o = vm.to_object(a0)
+            if vm.has_exc { return Value.undefined() }
+            let keys = vm.own_keys(o, false, id == B_OBJ_GOPS)
+            if id == B_OBJ_GOPN { return vm.keys_array(keys) }
+            let syms: Vec<u32> = []
+            for k in keys { if vm.heap.atoms[k.to_u64()].sym { syms.push(k) } }
+            vm.keys_array(syms)
+        },
+        B_OBJ_GOPD => {
+            let o = vm.to_object(a0)
+            if vm.has_exc { return Value.undefined() }
+            let key = vm.to_key(a1)
+            if vm.has_exc { return Value.undefined() }
+            vm.from_desc(o, key)
+        },
+        B_OBJ_GOPDS => {
+            let o = vm.to_object(a0)
+            if vm.has_exc { return Value.undefined() }
+            let r = vm.new_object()
+            let keys = vm.own_keys(o, false, true)
+            for k in keys {
+                let d = vm.from_desc(o, k)
+                vm.define_own(r, k, d, A_DATA)
+            }
+            r
+        },
+        B_OBJ_GETPROTO => {
+            let o = vm.to_object(a0)
+            if vm.has_exc { return Value.undefined() }
+            vm.heap.proto_of(o.index())
+        },
+        B_OBJ_SETPROTO => {
+            if a0.is_nullish() { return vm.type_error("Object.setPrototypeOf called on null or undefined") }
+            if !a1.is_object() && !a1.is_null() { return vm.type_error("Object prototype may only be an Object or null: ${vm.to_str(a1)}") }
+            if a0.is_object() { vm.heap.set_proto(a0.index(), a1) }
+            a0
+        },
+        B_OBJ_IS => Value.of_bool(vm.same_value(a0, a1)),
+        B_OBJ_FROMENTRIES => {
+            let o = vm.new_object()
+            let at = vm.sp
+            vm.sp += 3
+            vm.iter_init(at, a0, false)
+            if !vm.has_exc {
+                loop {
+                    let e = vm.iter_step(at)
+                    if vm.has_exc || e.is_hole() { break }
+                    let k = vm.get_elem(e, Value.num(0.0))
+                    let v = vm.get_elem(e, Value.num(1.0))
+                    if vm.has_exc { break }
+                    let key = vm.to_key(k)
+                    vm.define_own(o, key, v, A_DATA)
+                }
+            }
+            vm.sp = at
+            o
+        },
+        B_OBJ_HASOWN | B_OP_HASOWN => {
+            let target = if id == B_OBJ_HASOWN { a0 } else { this }
+            let kv = if id == B_OBJ_HASOWN { a1 } else { a0 }
+            let key = vm.to_key(kv)
+            if vm.has_exc { return Value.undefined() }
+            let o = vm.to_object(target)
+            if vm.has_exc { return Value.undefined() }
+            Value.of_bool(vm.has_own(o.index(), key))
+        },
+        B_OP_ISPROTO => {
+            if !a0.is_object() { return Value.of_bool(false) }
+            let o = vm.to_object(this)
+            if vm.has_exc { return Value.undefined() }
+            let p = vm.heap.proto_of(a0.index())
+            while p.is_object() {
+                if p.bits == o.bits { return Value.of_bool(true) }
+                p = vm.heap.proto_of(p.index())
+            }
+            Value.of_bool(false)
+        },
+        B_OP_PROPENUM => {
+            let key = vm.to_key(a0)
+            let o = vm.to_object(this)
+            if vm.has_exc { return Value.undefined() }
+            Value.of_bool(vm.own_enumerable(o.index(), key))
+        },
+        B_OP_TOSTRING => vm.object_to_string(this),
+        B_OP_TOLOCALE => {
+            let f = vm.get_value_prop(this, AT_TOSTRING)
+            if vm.has_exc { return Value.undefined() }
+            vm.call_value(f, this, [])
+        },
+        B_OP_VALUEOF => vm.to_object(this),
+        B_OP_PROTO_GET => {
+            let o = vm.to_object(this)
+            if vm.has_exc { return Value.undefined() }
+            vm.heap.proto_of(o.index())
+        },
+        B_OP_PROTO_SET => {
+            if this.is_object() && (a0.is_object() || a0.is_null()) { vm.heap.set_proto(this.index(), a0) }
+            Value.undefined()
+        },
+        B_FUNCTION => vm.type_error("Function constructor is not supported (code from strings is refused)"),
+        B_FP_CALL => {
+            if !this.is_object() || !vm.is_callable_obj(this.index()) { return vm.type_error("Function.prototype.call called on non-function") }
+            // shift the arguments down by one in place
+            let n = if args.count > 0 { args.count - 1 } else { 0 }
+            let at = vm.sp
+            if at + n + 8 >= STACK_SIZE { return vm.range_error("Maximum call stack size exceeded") }
+            vm.stack[at] = this
+            vm.stack[at + 1] = a0
+            for i in 0..n { vm.stack[at + 2 + i] = vm.stack[args.base + 1 + i] }
+            vm.sp = at + 2 + n
+            let r = vm.call_at(at, n, Value.undefined())
+            vm.sp = at
+            r
+        },
+        B_FP_APPLY => {
+            if !this.is_object() || !vm.is_callable_obj(this.index()) { return vm.type_error("Function.prototype.apply was called on ${vm.to_str(this)}, which is not a function") }
+            let list = vm.list_from_array_like(a1)
+            if vm.has_exc { return Value.undefined() }
+            vm.call_value(this, a0, list)
+        },
+        B_FP_BIND => vm.bind_fn(this, a0, args),
+        B_FP_TOSTRING => vm.function_text(this),
+        B_FP_HASINSTANCE => {
+            if !this.is_object() || !vm.is_callable_obj(this.index()) { return Value.of_bool(false) }
+            Value.of_bool(vm.ordinary_has_instance(this, a0))
+        },
+        B_PARSEINT => {
+            let s = vm.to_string_val(a0)
+            if vm.has_exc { return Value.undefined() }
+            let r = vm.to_int32(a1)
+            Value.num(num_parse_int(vm.units_of(s).view_of(), r))
+        },
+        B_PARSEFLOAT => {
+            let s = vm.to_string_val(a0)
+            if vm.has_exc { return Value.undefined() }
+            Value.num(num_parse_float(vm.units_of(s).view_of()))
+        },
+        B_ISNAN => {
+            let x = vm.to_number(a0)
+            Value.of_bool(x != x)
+        },
+        B_ISFINITE => {
+            let x = vm.to_number(a0)
+            Value.of_bool(x == x && !std.f64.is_infinite(x))
+        },
+        B_EVAL => vm.throw_error(.Error, "eval is not supported (code from strings is refused)"),
+        B_ENCURIC | B_ENCURI => {
+            let s = vm.to_string_val(a0)
+            if vm.has_exc { return Value.undefined() }
+            vm.uri_encode(s, id == B_ENCURIC)
+        },
+        B_DECURIC | B_DECURI => {
+            let s = vm.to_string_val(a0)
+            if vm.has_exc { return Value.undefined() }
+            vm.uri_decode(s, id == B_DECURIC)
+        },
+        B_QUEUEMICRO => {
+            if !a0.is_object() || !vm.is_callable_obj(a0.index()) {
+                return vm.type_error("The \"callback\" argument must be of type function. Received ${vm.to_str(a0)}")
+            }
+            vm.jobs.push(Job { kind: JOB_CALLBACK, a: a0, b: Value.undefined(), c: Value.undefined() })
+            Value.undefined()
+        },
+        B_ESCAPE | B_UNESCAPE => {
+            let s = vm.to_string_val(a0)
+            if vm.has_exc { return Value.undefined() }
+            if id == B_ESCAPE { vm.legacy_escape(s) } else { vm.legacy_unescape(s) }
+        },
+        B_ERR_TOSTRING => {
+            if !this.is_object() { return vm.type_error("Error.prototype.toString requires that 'this' be an Object") }
+            let n = vm.get_prop(this, AT_NAME, this)
+            if vm.has_exc { return Value.undefined() }
+            let m = vm.get_prop(this, AT_MESSAGE, this)
+            if vm.has_exc { return Value.undefined() }
+            let ns = if n.is_undefined() { vm.new_string("Error") } else { vm.to_string_val(n) }
+            let ms = if m.is_undefined() { Value.str_ref(0) } else { vm.to_string_val(m) }
+            if vm.str_len(ns) == 0 { return ms }
+            if vm.str_len(ms) == 0 { return ns }
+            let sep = vm.new_string(": ")
+            let t = vm.concat(ns, sep)
+            vm.concat(t, ms)
+        },
+        B_ERR_CAPTURE => {
+            if a0.is_object() { vm.attach_stack(a0) }
+            Value.undefined()
+        },
+        B_SYMBOL => {
+            if !vm.nt.is_undefined() { return vm.type_error("Symbol is not a constructor") }
+            let d = if a0.is_undefined() { NONE } else {
+                let s = vm.to_string_val(a0)
+                if vm.has_exc { return Value.undefined() }
+                s.index()
+            }
+            Value.sym_ref(vm.heap.new_symbol(d))
+        },
+        B_SYM_FOR => {
+            let s = vm.to_string_val(a0)
+            if vm.has_exc { return Value.undefined() }
+            let k = vm.heap.atom_of_str(s.index())
+            if vm.symbol_registry.lookup(k) is .Some(sy) { return Value.sym_ref(sy) }
+            let sy = vm.heap.new_symbol(vm.heap.atoms[k.to_u64()].str)
+            vm.symbol_registry.insert(k, sy)
+            vm.symbol_keys.insert(sy, k)
+            Value.sym_ref(sy)
+        },
+        B_SYM_KEYFOR => {
+            if !a0.is_symbol() { return vm.type_error("${vm.to_str(a0)} is not a symbol") }
+            if vm.symbol_keys.lookup(a0.index()) is .Some(k) { return vm.atom_str(k) }
+            Value.undefined()
+        },
+        B_SYMP_TOSTRING => {
+            let s = vm.this_symbol(this)
+            if vm.has_exc { return Value.undefined() }
+            vm.new_string("Symbol(${vm.heap.atom_text(s.index())})")
+        },
+        B_SYMP_VALUEOF => vm.this_symbol(this),
+        B_SYMP_DESC => {
+            let s = vm.this_symbol(this)
+            if vm.has_exc { return Value.undefined() }
+            let d = vm.heap.atoms[s.index().to_u64()].str
+            if d == NONE { Value.undefined() } else { Value.str_ref(d) }
+        },
+        B_BOOLEAN => {
+            let b = Value.of_bool(vm.truthy(a0))
+            if vm.nt.is_undefined() { return b }
+            let p = vm.nt_proto(PR_BOOLEAN)
+            let o = vm.new_object_with_proto(p)
+            vm.heap.objs[o.index().to_u64()].kind = K_BOXED
+            vm.heap.objs[o.index().to_u64()].a = b.bits
+            o
+        },
+        B_BOOLP_TOSTRING => {
+            let b = vm.this_bool(this)
+            if vm.has_exc { return Value.undefined() }
+            vm.to_string_val(b)
+        },
+        B_BOOLP_VALUEOF => vm.this_bool(this),
+        B_THROWER => vm.type_error("not supported"),
+        _ => {
+            if id >= B_ERROR && id < B_ERROR + 8 {
+                let k = id - B_ERROR
+                if k == 7 {
+                    let e = vm.make_error_from(ERROR_PROTOS[k], a1, vm.arg(args, 2))
+                    let list = vm.list_from_array_like_iter(a0)
+                    let arr = vm.array_of(move list)
+                    vm.define_own(e, AT_ERRORS, arr, A_W | A_C)
+                    return e
+                }
+                return vm.make_error_from(ERROR_PROTOS[k], a0, a1)
+            }
+            if id >= B_REFLECT && id < B_REFLECT + 13 { return vm.bi_reflect(id - B_REFLECT, args) }
+            vm.type_error("unknown builtin $id")
+        },
+    }
+}
+
+/// Values of an iterable as a Vec.
+pub fn Vm.list_from_array_like_iter<H>(mut vm: Vm<H>, v: Value) -> Vec<Value> {
+    let out: Vec<Value> = []
+    let at = vm.sp
+    vm.sp += 3
+    vm.iter_init(at, v, false)
+    if !vm.has_exc {
+        loop {
+            let e = vm.iter_step(at)
+            if vm.has_exc || e.is_hole() { break }
+            out.push(e)
+        }
+    }
+    vm.sp = at
+    out
+}
+
+pub fn Vm.define_props<H>(mut vm: Vm<H>, o: Value, props: Value) {
+    let p = vm.to_object(props)
+    if vm.has_exc { return }
+    let keys = vm.own_keys(p, false, true)
+    for k in keys {
+        if !vm.own_enumerable(p.index(), k) { continue }
+        let dv = vm.get_prop(p, k, p)
+        if vm.has_exc { return }
+        let d = vm.to_desc(dv)
+        if vm.has_exc { return }
+        vm.define_from_desc(o, k, d, true)
+        if vm.has_exc { return }
+    }
+}
+
+pub fn Vm.bi_reflect<H>(mut vm: Vm<H>, k: u64, args: Args) -> Value {
+    let t = vm.arg(args, 0)
+    if !t.is_object() { return vm.type_error("Reflect.${REFLECT_NAMES[k]} called on non-object") }
+    let a1 = vm.arg(args, 1)
+    let a2 = vm.arg(args, 2)
+    match k {
+        0 => {
+            let list = vm.list_from_array_like(a2)
+            if vm.has_exc { return Value.undefined() }
+            vm.call_value(t, a1, list)
+        },
+        1 => {
+            let list = vm.list_from_array_like(a1)
+            if vm.has_exc { return Value.undefined() }
+            let nt = if args.count > 2 { a2 } else { t }
+            vm.construct_value(t, list, nt)
+        },
+        2 => {
+            let key = vm.to_key(a1)
+            let d = vm.to_desc(a2)
+            if vm.has_exc { return Value.undefined() }
+            Value.of_bool(vm.define_from_desc(t, key, d, false))
+        },
+        3 => {
+            let key = vm.to_key(a1)
+            Value.of_bool(vm.delete_prop(t, key, false))
+        },
+        4 => {
+            let key = vm.to_key(a1)
+            let recv = if args.count > 2 { a2 } else { t }
+            vm.get_prop(t, key, recv)
+        },
+        5 => {
+            let key = vm.to_key(a1)
+            vm.from_desc(t, key)
+        },
+        6 => vm.heap.proto_of(t.index()),
+        7 => {
+            let key = vm.to_key(a1)
+            Value.of_bool(vm.has_property(t, key))
+        },
+        8 => Value.of_bool((vm.heap.objs[t.index().to_u64()].flags & F_NOEXT) == 0),
+        9 => {
+            let keys = vm.own_keys(t, false, true)
+            vm.keys_array(keys)
+        },
+        10 => {
+            let ti = t.index().to_u64()
+            vm.heap.objs[ti].flags = vm.heap.objs[ti].flags | F_NOEXT
+            Value.of_bool(true)
+        },
+        11 => {
+            let key = vm.to_key(a1)
+            let recv = if args.count > 3 { vm.arg(args, 3) } else { t }
+            vm.put_prop(t, key, a2, recv, false)
+            Value.of_bool(!vm.has_exc)
+        },
+        _ => {
+            if !a1.is_object() && !a1.is_null() { return vm.type_error("Object prototype may only be an Object or null: ${vm.to_str(a1)}") }
+            vm.heap.set_proto(t.index(), a1)
+            Value.of_bool(true)
+        },
+    }
+}
+
+fn Vm.uri_error<H>(mut vm: Vm<H>) -> Value {
+    let e = vm.make_error(PR_URI_ERROR, "URI malformed")
+    vm.throw_value(e)
+}
+
+/// escape(): Annex B percent-encoding.
+pub fn Vm.legacy_escape<H>(mut vm: Vm<H>, s: Value) -> Value {
+    let hex = "0123456789ABCDEF"
+    let out: Vec<u16> = []
+    for c in vm.units_of(s).to_owned() {
+        let keep = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '@' || c == '*' || c == '_' || c == '+' || c == '-' || c == '.' || c == '/'
+        if keep {
+            out.push(c)
+        } else if c < 256 {
+            out.push('%')
+            out.push(hex.byte((c >> 4).to_u64()).to_u16())
+            out.push(hex.byte((c & 15).to_u64()).to_u16())
+        } else {
+            out.push('%')
+            out.push('u')
+            for sh in [12u16, 8, 4, 0] { out.push(hex.byte(((c >> sh) & 15).to_u64()).to_u16()) }
+        }
+    }
+    vm.str_val(move out)
+}
+
+pub fn Vm.legacy_unescape<H>(mut vm: Vm<H>, s: Value) -> Value {
+    let u = vm.units_of(s).to_owned()
+    let out: Vec<u16> = []
+    let i: u64 = 0
+    while i < u.len() {
+        let c = u[i]
+        if c == '%' {
+            if i + 5 < u.len() + 0 && u[i + 1] == 'u' {
+                let ok = true
+                let v: u32 = 0
+                for k in 2..6 {
+                    let h = hex16(u[i + k])
+                    if h < 0 { ok = false } else { v = v * 16 + h.to_u32() }
+                }
+                if ok {
+                    out.push(v.to_u16())
+                    i += 6
+                    continue
+                }
+            }
+            if i + 2 < u.len() {
+                let h1 = hex16(u[i + 1])
+                let h2 = hex16(u[i + 2])
+                if h1 >= 0 && h2 >= 0 {
+                    out.push((h1 * 16 + h2).to_u16())
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push(c)
+        i += 1
+    }
+    vm.str_val(move out)
+}

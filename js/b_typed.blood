@@ -1,0 +1,314 @@
+namespace js
+
+// Typed arrays, simplified: each typed array owns its elements (stored as numbers in elems,
+// b = TA_* type). ArrayBuffer is a byte count only; views over an ArrayBuffer and DataView
+// are not supported and say so by name.
+
+pub const PR_TYPED_BASE: u64 = 38
+pub const B_TYPED: u64 = 900
+// constructors 900..908 by TA_* type
+pub const B_BUFFER: u64 = 910
+pub const B_BUF_ISVIEW: u64 = 911
+pub const B_BUF_BYTELENGTH: u64 = 912
+pub const B_BUF_SLICE: u64 = 913
+pub const B_TP_SET: u64 = 920
+pub const B_TP_SUBARRAY: u64 = 921
+pub const B_TP_SLICE: u64 = 922
+pub const B_TP_MAP: u64 = 923
+pub const B_TP_FILTER: u64 = 924
+pub const B_TP_SORT: u64 = 925
+pub const B_TP_LENGTH: u64 = 926
+pub const B_TP_BYTELENGTH: u64 = 927
+pub const B_TP_BYTEOFFSET: u64 = 928
+pub const B_TP_BUFFER: u64 = 929
+pub const B_TP_TAG: u64 = 930
+pub const B_TA_FROM: u64 = 931
+pub const B_TA_OF: u64 = 932
+pub const B_TP_TOSORTED: u64 = 933
+pub const B_TP_TOREVERSED: u64 = 934
+pub const B_TP_WITH: u64 = 935
+pub const B_DATAVIEW: u64 = 940
+pub const B_TYPED_ABSTRACT: u64 = 941
+
+pub const TA_NAMES: [str; 9] = ["Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float32Array", "Float64Array"]
+pub const TA_SIZES: [u64; 9] = [1, 1, 1, 2, 2, 4, 4, 4, 8]
+/// Array.prototype methods (indices into AP_NAMES) shared by %TypedArray%.prototype.
+pub const TA_SHARED: [u64; 20] = [0, 2, 3, 4, 5, 7, 8, 9, 10, 13, 14, 15, 16, 17, 18, 22, 23, 24, 27, 36]
+
+pub fn Vm.init_typed_builtins<H>(mut vm: Vm<H>) {
+    let tp = Value { bits: vm.protos[PR_TYPED].bits }
+    // %TypedArray%
+    let ta = vm.bfn("TypedArray", 0, B_TYPED_ABSTRACT)
+    vm.materialize(ta.index())
+    vm.define_own(ta, AT_PROTOTYPE, tp, 0)
+    vm.define_own(tp, AT_CONSTRUCTOR, ta, A_W | A_C)
+    vm.def_fn(ta, "from", 1, B_TA_FROM)
+    vm.def_fn(ta, "of", 0, B_TA_OF)
+    for i in 0..20 {
+        let k = TA_SHARED[i]
+        let f = vm.def_fn(tp, AP_NAMES[k], AP_LENGTHS[k], B_AP_AT + k)
+        if B_AP_AT + k == B_AP_VALUES { vm.define_own(tp, SYM_ITERATOR, f, A_W | A_C) }
+    }
+    vm.def_fn(tp, "toString", 0, B_AP_TOSTRING)
+    vm.def_fn(tp, "toLocaleString", 0, B_AP_TOLOCALE)
+    vm.def_fn(tp, "set", 1, B_TP_SET)
+    vm.def_fn(tp, "subarray", 2, B_TP_SUBARRAY)
+    vm.def_fn(tp, "slice", 2, B_TP_SLICE)
+    vm.def_fn(tp, "map", 1, B_TP_MAP)
+    vm.def_fn(tp, "filter", 1, B_TP_FILTER)
+    vm.def_fn(tp, "sort", 1, B_TP_SORT)
+    vm.def_fn(tp, "toSorted", 1, B_TP_TOSORTED)
+    vm.def_fn(tp, "toReversed", 0, B_TP_TOREVERSED)
+    vm.def_fn(tp, "with", 2, B_TP_WITH)
+    vm.def_getter_id(tp, "length", B_TP_LENGTH)
+    vm.def_getter_id(tp, "byteLength", B_TP_BYTELENGTH)
+    vm.def_getter_id(tp, "byteOffset", B_TP_BYTEOFFSET)
+    vm.def_getter_id(tp, "buffer", B_TP_BUFFER)
+    let tag = vm.bfn("get [Symbol.toStringTag]", 0, B_TP_TAG)
+    vm.define_accessor_atom(tp, SYM_TO_STRING_TAG, tag, Value.undefined(), A_C)
+    for t in 0..9 {
+        let p = vm.new_object_with_proto(tp)
+        vm.heap.mark_proto(p)
+        vm.protos[PR_TYPED_BASE + t] = p
+        let c = vm.def_ctor(TA_NAMES[t], 3, B_TYPED + t, PR_TYPED_BASE + t)
+        vm.heap.set_proto(c.index(), ta)
+        vm.def_val(c, "BYTES_PER_ELEMENT", Value.num(TA_SIZES[t].to_f64()), 0)
+        vm.def_val(p, "BYTES_PER_ELEMENT", Value.num(TA_SIZES[t].to_f64()), 0)
+    }
+    let b = vm.def_ctor("ArrayBuffer", 1, B_BUFFER, PR_BUFFER)
+    vm.def_fn(b, "isView", 1, B_BUF_ISVIEW)
+    let bp = Value { bits: vm.protos[PR_BUFFER].bits }
+    vm.def_getter_id(bp, "byteLength", B_BUF_BYTELENGTH)
+    vm.def_fn(bp, "slice", 2, B_BUF_SLICE)
+    vm.set_tag_name(bp, "ArrayBuffer")
+    let _ = vm.def_ctor("DataView", 1, B_DATAVIEW, PR_DATAVIEW)
+}
+
+fn Vm.is_typed<H>(vm: Vm<H>, v: Value) -> bool {
+    v.is_object() && vm.heap.objs[v.index().to_u64()].kind == K_TYPED
+}
+
+pub fn Vm.new_typed<H>(mut vm: Vm<H>, t: u64, n: u64, proto: Value) -> Value {
+    let o = vm.new_object_with_proto(proto)
+    let oi = o.index().to_u64()
+    vm.heap.objs[oi].kind = K_TYPED
+    vm.heap.objs[oi].b = t
+    vm.heap.objs[oi].elems = Vec.filled(n, Value.num(0.0))
+    o
+}
+
+fn Vm.typed_from_list<H>(mut vm: Vm<H>, t: u64, xs: [Value], proto: Value) -> Value {
+    let o = vm.new_typed(t, xs.len(), proto)
+    for i in 0..xs.len() {
+        let x = vm.to_number(xs[i])
+        if vm.has_exc { return Value.undefined() }
+        vm.heap.objs[o.index().to_u64()].elems[i] = Value.num(typed_coerce(t, x))
+    }
+    o
+}
+
+fn Vm.typed_proto<H>(vm: Vm<H>, t: u64) -> Value { Value { bits: vm.protos[PR_TYPED_BASE + t].bits } }
+
+fn Vm.typed_with<H>(mut vm: Vm<H>, t: u64, move items: Vec<Value>) -> Value {
+    let p = vm.typed_proto(t)
+    let r = vm.new_typed(t, 0, p)
+    vm.heap.objs[r.index().to_u64()].elems = items
+    r
+}
+
+pub fn Vm.bi_typed<H>(mut vm: Vm<H>, id: u64, this: Value, args: Args) -> Value {
+    let a0 = vm.arg(args, 0)
+    let a1 = vm.arg(args, 1)
+    if id < B_TYPED + 9 {
+        let t = id - B_TYPED
+        if vm.nt.is_undefined() { return vm.type_error("Constructor ${TA_NAMES[t]} requires 'new'") }
+        let proto = vm.nt_proto(PR_TYPED_BASE + t)
+        if !a0.is_object() {
+            let x = if a0.is_undefined() { 0.0 } else { vm.to_integer(a0) }
+            if vm.has_exc { return Value.undefined() }
+            if x < 0.0 || x > 4294967295.0 { return vm.range_error("Invalid typed array length: ${vm.to_str(a0)}") }
+            return vm.new_typed(t, x.to_u64(), proto)
+        }
+        let k = vm.heap.objs[a0.index().to_u64()].kind
+        if k == K_BUFFER { return vm.type_error("${TA_NAMES[t]} views over an ArrayBuffer are not supported") }
+        let items: Vec<Value> = []
+        if k == K_TYPED || k == K_ARRAY {
+            items = vm.list_from_array_like(a0)
+        } else {
+            let m = vm.get_prop(a0, SYM_ITERATOR, a0)
+            if vm.has_exc { return Value.undefined() }
+            items = if m.is_nullish() { vm.list_from_array_like(a0) } else { vm.list_from_array_like_iter(a0) }
+        }
+        if vm.has_exc { return Value.undefined() }
+        return vm.typed_from_list(t, items.view_of(), proto)
+    }
+    if id == B_BUFFER {
+        if vm.nt.is_undefined() { return vm.type_error("Constructor ArrayBuffer requires 'new'") }
+        let x = vm.to_integer(a0)
+        if vm.has_exc { return Value.undefined() }
+        if x < 0.0 || x > 4294967295.0 { return vm.range_error("Array buffer allocation failed") }
+        let proto = vm.nt_proto(PR_BUFFER)
+        let o = vm.new_object_with_proto(proto)
+        vm.heap.objs[o.index().to_u64()].kind = K_BUFFER
+        vm.heap.objs[o.index().to_u64()].b = x.to_u64()
+        return o
+    }
+    if id == B_BUF_ISVIEW { return Value.of_bool(vm.is_typed(a0)) }
+    if id == B_BUF_BYTELENGTH {
+        if !this.is_object() || vm.heap.objs[this.index().to_u64()].kind != K_BUFFER { return vm.type_error("not an ArrayBuffer") }
+        return Value.num(vm.heap.objs[this.index().to_u64()].b.to_f64())
+    }
+    if id == B_BUF_SLICE { return vm.type_error("ArrayBuffer.prototype.slice is not supported") }
+    if id == B_DATAVIEW { return vm.type_error("DataView is not supported") }
+    if id == B_TYPED_ABSTRACT { return vm.type_error("Abstract class TypedArray not directly constructable") }
+    if id == B_TA_FROM || id == B_TA_OF {
+        let t = vm.ctor_typed_kind(this)
+        if t > 8 { return vm.type_error("${vm.describe_short(this)} is not a typed array constructor") }
+        let items: Vec<Value> = []
+        if id == B_TA_OF {
+            items = vm.args_vec(args)
+        } else {
+            let m = if a0.is_object() { vm.get_prop(a0, SYM_ITERATOR, a0) } else { Value.undefined() }
+            items = if a0.is_string() || !m.is_nullish() { vm.list_from_array_like_iter(a0) } else { vm.list_from_array_like(a0) }
+        }
+        if vm.has_exc { return Value.undefined() }
+        if id == B_TA_FROM && !a1.is_undefined() {
+            let ta = vm.arg(args, 2)
+            for i in 0..items.len() {
+                let r = vm.call_value(a1, ta, [items[i], Value.num(i.to_f64())])
+                if vm.has_exc { return Value.undefined() }
+                items[i] = r
+            }
+        }
+        let p = vm.typed_proto(t)
+        return vm.typed_from_list(t, items.view_of(), p)
+    }
+    if id == B_TP_TAG {
+        if !vm.is_typed(this) { return Value.undefined() }
+        return vm.new_string(TA_NAMES[vm.heap.objs[this.index().to_u64()].b])
+    }
+    if !vm.is_typed(this) { return vm.type_error("this is not a typed array.") }
+    let oi = this.index().to_u64()
+    let t = vm.heap.objs[oi].b
+    let n = vm.heap.objs[oi].elems.len()
+    match id {
+        B_TP_LENGTH => Value.num(n.to_f64()),
+        B_TP_BYTELENGTH => Value.num((n * TA_SIZES[t]).to_f64()),
+        B_TP_BYTEOFFSET => Value.num(0.0),
+        B_TP_BUFFER => vm.type_error("TypedArray.prototype.buffer is not supported"),
+        B_TP_SET => {
+            let off = if a1.is_undefined() { 0.0 } else { vm.to_integer(a1) }
+            let src: Vec<Value> = []
+            if vm.is_typed(a0) {
+                src = vm.heap.objs[a0.index().to_u64()].elems.clone()
+            } else {
+                let o = vm.to_object(a0)
+                if vm.has_exc { return Value.undefined() }
+                src = vm.list_from_array_like(o)
+            }
+            if vm.has_exc { return Value.undefined() }
+            if off < 0.0 || off + src.len().to_f64() > n.to_f64() { return vm.range_error("offset is out of bounds") }
+            let o = off.to_u64()
+            for i in 0..src.len() {
+                let x = vm.to_number(src[i])
+                if vm.has_exc { return Value.undefined() }
+                vm.heap.objs[oi].elems[o + i] = Value.num(typed_coerce(t, x))
+            }
+            Value.undefined()
+        },
+        B_TP_SUBARRAY | B_TP_SLICE => {
+            // subarray copies: no shared storage
+            let s = vm.rel_index(a0, n, 0)
+            let e = if a1.is_undefined() { n } else { vm.rel_index(a1, n, n) }
+            let items: Vec<Value> = []
+            let k = s
+            while k < e {
+                items.push(vm.heap.objs[oi].elems[k])
+                k += 1
+            }
+            vm.typed_with(t, move items)
+        },
+        B_TP_MAP | B_TP_FILTER => {
+            if !a0.is_object() || !vm.is_callable_obj(a0.index()) { return vm.type_error("${vm.describe_short(a0)} is not a function") }
+            let items: Vec<Value> = []
+            for k in 0..n {
+                let v = vm.heap.objs[oi].elems[k]
+                let r = vm.call_value(a0, a1, [v, Value.num(k.to_f64()), this])
+                if vm.has_exc { return Value.undefined() }
+                if id == B_TP_MAP { items.push(r) } else if vm.truthy(r) { items.push(v) }
+            }
+            let p = vm.typed_proto(t)
+            vm.typed_from_list(t, items.view_of(), p)
+        },
+        B_TP_SORT | B_TP_TOSORTED => {
+            let items = vm.heap.objs[oi].elems.clone()
+            if a0.is_undefined() {
+                sort_numbers(mut items)
+            } else {
+                if !a0.is_object() || !vm.is_callable_obj(a0.index()) { return vm.type_error("The comparison function must be either a function or undefined") }
+                vm.sort_values(mut items, a0)
+                if vm.has_exc { return Value.undefined() }
+            }
+            if id == B_TP_TOSORTED { return vm.typed_with(t, move items) }
+            vm.heap.objs[oi].elems = items
+            this
+        },
+        B_TP_TOREVERSED => {
+            let items = vm.heap.objs[oi].elems.clone()
+            items.reverse()
+            vm.typed_with(t, move items)
+        },
+        B_TP_WITH => {
+            let x = vm.to_integer(a0)
+            let k = if x < 0.0 { n.to_f64() + x } else { x }
+            let v = vm.to_number(a1)
+            if vm.has_exc { return Value.undefined() }
+            if k < 0.0 || k >= n.to_f64() { return vm.range_error("Invalid typed array index") }
+            let items = vm.heap.objs[oi].elems.clone()
+            items[k.to_u64()] = Value.num(typed_coerce(t, v))
+            vm.typed_with(t, move items)
+        },
+        _ => vm.type_error("unknown builtin $id"),
+    }
+}
+
+/// Numeric order: -0 before +0, NaN last. Binary insertion sort (stable).
+fn sort_numbers(mut xs: Vec<Value>) {
+    let n = xs.len()
+    let i: u64 = 1
+    while i < n {
+        let x = xs[i]
+        let lo: u64 = 0
+        let hi = i
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if num_before(x.as_num(), xs[mid].as_num()) { hi = mid } else { lo = mid + 1 }
+        }
+        let j = i
+        while j > lo {
+            xs[j] = xs[j - 1]
+            j -= 1
+        }
+        xs[lo] = x
+        i += 1
+    }
+}
+
+/// Strict "a sorts before b" for numbers.
+fn num_before(a: f64, b: f64) -> bool {
+    if a != a { return false }
+    if b != b { return true }
+    if a < b { return true }
+    if a > b { return false }
+    a == 0.0 && b == 0.0 && std.f64.to_bits(a) != 0 && std.f64.to_bits(b) == 0
+}
+
+/// Which typed array constructor c is (9 for none).
+fn Vm.ctor_typed_kind<H>(mut vm: Vm<H>, c: Value) -> u64 {
+    if !c.is_object() { return 9 }
+    let ci = c.index().to_u64()
+    if vm.heap.objs[ci].kind != K_NATIVE { return 9 }
+    let id = vm.heap.objs[ci].a
+    if id >= B_TYPED && id < B_TYPED + 9 { return id - B_TYPED }
+    9
+}

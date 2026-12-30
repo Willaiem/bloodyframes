@@ -1,0 +1,1452 @@
+namespace js
+
+// Numbers as JavaScript prints, parses and rounds them.
+//
+// Printing: num_to_string (String(x), shortest round trip), num_to_radix, num_to_fixed,
+// num_to_precision, num_to_exponential. num_push appends String(x) to a Vec<u16> without
+// building a str. Parsing: num_from_text (Number(s)), num_parse_float, num_parse_int,
+// num_scan_literal (source literals for the lexer). Conversions: num_to_int32, num_to_uint32,
+// num_to_uint16, num_rem (the % operator). Math functions whose rules differ from std.f64 are
+// math_* here and in number_math.blood (fdlibm ports, as V8).
+
+/// A digits argument out of range: the caller throws RangeError with `msg`.
+pub struct NumRangeError {
+    pub msg: str
+}
+
+/// Result of scanning a numeric literal in source text.
+@derive(Copy)
+pub struct NumScan {
+    pub value: f64
+    /// Byte position just after the literal.
+    pub end: u64
+    /// 0 ok, 1 malformed (SyntaxError), 2 BigInt literal (ends in n, not supported),
+    /// 3 legacy octal or 08/09 (allowed in sloppy code, value is correct; strict code refuses).
+    pub kind: u8
+}
+
+priv const POW10_F64: [f64; 23] = [
+    1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0, 100000000.0,
+    1000000000.0, 10000000000.0, 100000000000.0, 1000000000000.0, 10000000000000.0,
+    100000000000000.0, 1000000000000000.0, 10000000000000000.0, 100000000000000000.0,
+    1000000000000000000.0, 10000000000000000000.0, 100000000000000000000.0,
+    1000000000000000000000.0, 10000000000000000000000.0,
+]
+
+priv const POW10_U64: [u64; 20] = [
+    1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000, 10000000000,
+    100000000000, 1000000000000, 10000000000000, 100000000000000, 1000000000000000,
+    10000000000000000, 100000000000000000, 1000000000000000000, 10000000000000000000,
+]
+
+// ---------------------------------------------------------------- shortest digits (Ryu)
+
+priv fn ryu_pow5bits(e: i64) -> i64 {
+    ((e * 1217359) >> 19) + 1
+}
+
+priv fn ryu_log10_pow2(e: i64) -> i64 {
+    (e * 78913) >> 18
+}
+
+priv fn ryu_log10_pow5(e: i64) -> i64 {
+    (e * 732923) >> 20
+}
+
+priv fn ryu_mult5(v: u64, p: i64) -> bool {
+    let x = v
+    let n: i64 = 0
+    while x % 5 == 0 {
+        x = x / 5
+        n += 1
+        if n >= p {
+            return true
+        }
+    }
+    n >= p
+}
+
+priv fn ryu_mult2(v: u64, p: i64) -> bool {
+    (v & ((1u64 << p.to_u64()) - 1)) == 0
+}
+
+priv fn ryu_mul_shift(m: u64, lo: u64, hi: u64, j: i64) -> u64 {
+    let b0_hi = std.u64.mul_hi(m, lo)
+    let b2_lo = std.u64.wrapping_mul(m, hi)
+    let b2_hi = std.u64.mul_hi(m, hi)
+    let sum_lo = std.u64.wrapping_add(b0_hi, b2_lo)
+    let carry: u64 = if sum_lo < b0_hi { 1 } else { 0 }
+    let sum_hi = b2_hi + carry
+    let s = (j - 64).to_u64()
+    if s == 0 {
+        return sum_lo
+    }
+    if s >= 64 {
+        return sum_hi >> (s - 64)
+    }
+    (sum_lo >> s) | (sum_hi << (64 - s))
+}
+
+/// Shortest digits of finite x > 0: x is digits * 10^exponent after rounding back.
+priv fn ryu_shortest(x: f64) -> (u64, i64) {
+    let bits = x.to_bits()
+    let ieee_m = bits & 0xfffffffffffff
+    let ieee_e = ((bits >> 52) & 0x7ff).to_i64()
+    let e2: i64 = 0
+    let m2: u64 = 0
+    if ieee_e == 0 {
+        e2 = 1 - 1023 - 52 - 2
+        m2 = ieee_m
+    } else {
+        e2 = ieee_e - 1023 - 52 - 2
+        m2 = (1u64 << 52) | ieee_m
+    }
+    let accept = (m2 & 1) == 0
+    let mv = 4 * m2
+    let mm_shift: u64 = if ieee_m != 0 || ieee_e <= 1 { 1 } else { 0 }
+    let vr: u64 = 0
+    let vp: u64 = 0
+    let vm: u64 = 0
+    let e10: i64 = 0
+    let vm_tz = false
+    let vr_tz = false
+    if e2 >= 0 {
+        let q = ryu_log10_pow2(e2) - (if e2 > 3 { 1 } else { 0 })
+        e10 = q
+        let k = 125 + ryu_pow5bits(q) - 1
+        let i = -e2 + q + k
+        let lo = RYU_POW5_INV[(2 * q).to_u64()]
+        let hi = RYU_POW5_INV[(2 * q + 1).to_u64()]
+        vr = ryu_mul_shift(mv, lo, hi, i)
+        vp = ryu_mul_shift(mv + 2, lo, hi, i)
+        vm = ryu_mul_shift(mv - 1 - mm_shift, lo, hi, i)
+        if q <= 21 {
+            if mv % 5 == 0 {
+                vr_tz = ryu_mult5(mv, q)
+            } else if accept {
+                vm_tz = ryu_mult5(mv - 1 - mm_shift, q)
+            } else if ryu_mult5(mv + 2, q) {
+                vp -= 1
+            }
+        }
+    } else {
+        let q = ryu_log10_pow5(-e2) - (if -e2 > 1 { 1 } else { 0 })
+        e10 = q + e2
+        let i = -e2 - q
+        let k = ryu_pow5bits(i) - 125
+        let j = q - k
+        let lo = RYU_POW5[(2 * i).to_u64()]
+        let hi = RYU_POW5[(2 * i + 1).to_u64()]
+        vr = ryu_mul_shift(mv, lo, hi, j)
+        vp = ryu_mul_shift(mv + 2, lo, hi, j)
+        vm = ryu_mul_shift(mv - 1 - mm_shift, lo, hi, j)
+        if q <= 1 {
+            vr_tz = true
+            if accept {
+                vm_tz = mm_shift == 1
+            } else {
+                vp -= 1
+            }
+        } else if q < 63 {
+            vr_tz = ryu_mult2(mv, q)
+        }
+    }
+    let removed: i64 = 0
+    let last: u64 = 0
+    let output: u64 = 0
+    if vm_tz || vr_tz {
+        while vp / 10 > vm / 10 {
+            vm_tz = vm_tz && vm % 10 == 0
+            vr_tz = vr_tz && last == 0
+            last = vr % 10
+            vr /= 10
+            vp /= 10
+            vm /= 10
+            removed += 1
+        }
+        if vm_tz {
+            while vm % 10 == 0 {
+                vr_tz = vr_tz && last == 0
+                last = vr % 10
+                vr /= 10
+                vp /= 10
+                vm /= 10
+                removed += 1
+            }
+        }
+        if vr_tz && last == 5 && vr % 2 == 0 {
+            last = 4
+        }
+        let up = (vr == vm && (!accept || !vm_tz)) || last >= 5
+        output = vr + (if up { 1 } else { 0 })
+    } else {
+        let round_up = false
+        while vp / 10 > vm / 10 {
+            round_up = vr % 10 >= 5
+            vr /= 10
+            vp /= 10
+            vm /= 10
+            removed += 1
+        }
+        let up = vr == vm || round_up
+        output = vr + (if up { 1 } else { 0 })
+    }
+    (output, e10 + removed)
+}
+
+priv fn dec_len(v: u64) -> u64 {
+    let k: u64 = 1
+    while k < 20 && v >= POW10_U64[k] {
+        k += 1
+    }
+    k
+}
+
+/// Pushes digits [from, to) of the k digit number v.
+priv fn push_digit_range(mut out: Vec<u16>, v: u64, k: u64, from: u64, to: u64) {
+    for i in from..to {
+        let d = (v / POW10_U64[k - 1 - i]) % 10
+        out.push(('0' + d).to_u16())
+    }
+}
+
+priv fn push_ascii16(mut out: Vec<u16>, s: str) {
+    for i in 0..s.len() {
+        out.push(s.byte(i).to_u16())
+    }
+}
+
+priv fn push_u64_16(mut out: Vec<u16>, v: u64) {
+    let k = dec_len(v)
+    push_digit_range(mut out, v, k, 0, k)
+}
+
+/// Appends String(x) as UTF-16 units.
+pub fn num_push(mut out: Vec<u16>, x: f64) {
+    if x != x {
+        push_ascii16(mut out, "NaN")
+        return
+    }
+    if x == 0.0 {
+        out.push('0')
+        return
+    }
+    let a = x
+    if x < 0.0 {
+        out.push('-')
+        a = -x
+    }
+    if a == std.f64.INFINITY {
+        push_ascii16(mut out, "Infinity")
+        return
+    }
+    if a < 9007199254740992.0 && a == std.f64.floor(a) {
+        push_u64_16(mut out, a.to_u64())
+        return
+    }
+    let r = ryu_shortest(a)
+    let v = r.0
+    let k = dec_len(v)
+    let n = r.1 + k.to_i64()
+    if k.to_i64() <= n && n <= 21 {
+        push_digit_range(mut out, v, k, 0, k)
+        for _ in 0..(n - k.to_i64()).to_u64() {
+            out.push('0')
+        }
+    } else if 0 < n && n <= 21 {
+        let nu = n.to_u64()
+        push_digit_range(mut out, v, k, 0, nu)
+        out.push('.')
+        push_digit_range(mut out, v, k, nu, k)
+    } else if -6 < n && n <= 0 {
+        out.push('0')
+        out.push('.')
+        for _ in 0..(-n).to_u64() {
+            out.push('0')
+        }
+        push_digit_range(mut out, v, k, 0, k)
+    } else {
+        push_digit_range(mut out, v, k, 0, 1)
+        if k > 1 {
+            out.push('.')
+            push_digit_range(mut out, v, k, 1, k)
+        }
+        out.push('e')
+        let e = n - 1
+        if e >= 0 {
+            out.push('+')
+            push_u64_16(mut out, e.to_u64())
+        } else {
+            out.push('-')
+            push_u64_16(mut out, (-e).to_u64())
+        }
+    }
+}
+
+priv fn ascii16_to_str(v: Vec<u16>) -> str {
+    let s: str = ""
+    let b = std.bytes.Bytes.with_capacity(v.len())
+    for c in v {
+        b.push_byte(c.to_u8())
+    }
+    b.to_str() ?? s
+}
+
+priv fn ascii8_to_str(v: Vec<u8>) -> str {
+    std.text.from_utf8(v) ?? ""
+}
+
+/// String(x).
+pub fn num_to_string(x: f64) -> str {
+    let out: Vec<u16> = []
+    num_push(mut out, x)
+    ascii16_to_str(out)
+}
+
+// ---------------------------------------------------------------- exact digits
+
+/// x = m * 2^e for finite x >= 0.
+priv fn f64_parts(x: f64) -> (u64, i64) {
+    let bits = x.to_bits()
+    let m = bits & 0xfffffffffffff
+    let e = ((bits >> 52) & 0x7ff).to_i64()
+    if e == 0 {
+        (m, -1074)
+    } else {
+        (m | (1u64 << 52), e - 1075)
+    }
+}
+
+/// n = round half up (a * 10^f), a >= 0 finite.
+priv fn exact_scaled(a: f64, f: u64) -> Vec<u32> {
+    let p = f64_parts(a)
+    let n = big_from_u64(p.0)
+    big_mul_pow10(mut n, f)
+    if p.1 >= 0 {
+        big_shl(mut n, p.1.to_u64())
+    } else {
+        let sh = (-p.1).to_u64()
+        let up = big_bit(n, sh - 1)
+        big_shr(mut n, sh)
+        if up {
+            big_add_small(mut n, 1)
+        }
+    }
+    n
+}
+
+/// f + 1 significant digits of a > 0, rounded half up, and the decimal exponent.
+priv fn exact_digits(a: f64, f: u64) -> (Vec<u8>, i64) {
+    let p = f64_parts(a)
+    let e = std.f64.floor(std.f64.log10(a)).to_i64()
+    let lo = big_from_u64(1)
+    big_mul_pow10(mut lo, f)
+    let hi = lo.clone()
+    big_mul_small(mut hi, 10)
+    loop {
+        let t = f.to_i64() - e
+        let num = big_from_u64(p.0)
+        let den = big_from_u64(1)
+        if t >= 0 {
+            big_mul_pow10(mut num, t.to_u64())
+        } else {
+            big_mul_pow10(mut den, (-t).to_u64())
+        }
+        if p.1 >= 0 {
+            big_shl(mut num, p.1.to_u64())
+        } else {
+            big_shl(mut den, (-p.1).to_u64())
+        }
+        let q = big_divmod(mut num, den)
+        big_shl(mut num, 1)
+        if big_cmp(num, den) >= 0 {
+            big_add_small(mut q, 1)
+        }
+        if big_cmp(q, hi) >= 0 {
+            e += 1
+            continue
+        }
+        if big_cmp(q, lo) < 0 {
+            e -= 1
+            continue
+        }
+        let out: Vec<u8> = []
+        big_push_decimal(mut out, q)
+        break (out, e)
+    }
+}
+
+priv fn push_exp(mut out: Vec<u8>, e: i64) {
+    out.push('e')
+    if e >= 0 {
+        out.push('+')
+        push_u64_ascii(mut out, e.to_u64())
+    } else {
+        out.push('-')
+        push_u64_ascii(mut out, (-e).to_u64())
+    }
+}
+
+/// x.toFixed(digits), digits 0 to 100.
+pub fn num_to_fixed(x: f64, digits: i64) -> str fails { NumRangeError } {
+    if digits < 0 || digits > 100 {
+        fail NumRangeError { msg: "toFixed() digits argument must be between 0 and 100" }
+    }
+    if x != x {
+        return "NaN"
+    }
+    if std.f64.abs(x) >= 1.0e21 {
+        return num_to_string(x)
+    }
+    let f = digits.to_u64()
+    let out: Vec<u8> = []
+    let a = x
+    if x < 0.0 {
+        out.push('-')
+        a = -x
+    }
+    let n = exact_scaled(a, f)
+    let s: Vec<u8> = []
+    if f > 0 {
+        let d: Vec<u8> = []
+        big_push_decimal(mut d, n)
+        if d.len() <= f {
+            for _ in 0..(f + 1 - d.len()) {
+                s.push('0')
+            }
+        }
+        for c in d {
+            s.push(c)
+        }
+    } else {
+        big_push_decimal(mut s, n)
+    }
+    let len = s.len()
+    for i in 0..len {
+        if f > 0 && i == len - f {
+            out.push('.')
+        }
+        out.push(s[i])
+    }
+    ascii8_to_str(out)
+}
+
+/// x.toExponential(digits), digits 0 to 100, or -1 for undefined (as many as needed).
+pub fn num_to_exponential(x: f64, digits: i64) -> str fails { NumRangeError } {
+    if x != x || std.f64.is_infinite(x) {
+        return num_to_string(x)
+    }
+    if digits < -1 || digits > 100 {
+        fail NumRangeError { msg: "toExponential() argument must be between 0 and 100" }
+    }
+    let out: Vec<u8> = []
+    let a = x
+    if x < 0.0 {
+        out.push('-')
+        a = -x
+    }
+    let d: Vec<u8> = []
+    let e: i64 = 0
+    if a == 0.0 {
+        let f: u64 = if digits < 0 { 0 } else { digits.to_u64() }
+        for _ in 0..(f + 1) {
+            d.push('0')
+        }
+    } else if digits < 0 {
+        let r = ryu_shortest(a)
+        push_u64_ascii(mut d, r.0)
+        e = r.1 + d.len().to_i64() - 1
+    } else {
+        let r = exact_digits(a, digits.to_u64())
+        d = r.0
+        e = r.1
+    }
+    out.push(d[0])
+    if d.len() > 1 {
+        out.push('.')
+        for i in 1..d.len() {
+            out.push(d[i])
+        }
+    }
+    push_exp(mut out, e)
+    ascii8_to_str(out)
+}
+
+/// x.toPrecision(p), p 1 to 100.
+pub fn num_to_precision(x: f64, p: i64) -> str fails { NumRangeError } {
+    if x != x || std.f64.is_infinite(x) {
+        return num_to_string(x)
+    }
+    if p < 1 || p > 100 {
+        fail NumRangeError { msg: "toPrecision() argument must be between 1 and 100" }
+    }
+    let pu = p.to_u64()
+    let out: Vec<u8> = []
+    let a = x
+    if x < 0.0 {
+        out.push('-')
+        a = -x
+    }
+    let d: Vec<u8> = []
+    let e: i64 = 0
+    if a == 0.0 {
+        for _ in 0..pu {
+            d.push('0')
+        }
+    } else {
+        let r = exact_digits(a, pu - 1)
+        d = r.0
+        e = r.1
+    }
+    if e < -6 || e >= p {
+        out.push(d[0])
+        if pu > 1 {
+            out.push('.')
+            for i in 1..pu {
+                out.push(d[i])
+            }
+        }
+        push_exp(mut out, e)
+    } else if e == p - 1 {
+        for c in d {
+            out.push(c)
+        }
+    } else if e >= 0 {
+        let eu = e.to_u64()
+        for i in 0..pu {
+            if i == eu + 1 {
+                out.push('.')
+            }
+            out.push(d[i])
+        }
+    } else {
+        out.push('0')
+        out.push('.')
+        for _ in 0..(-(e + 1)).to_u64() {
+            out.push('0')
+        }
+        for c in d {
+            out.push(c)
+        }
+    }
+    ascii8_to_str(out)
+}
+
+priv fn radix_char(d: u64) -> u8 {
+    if d < 10 { ('0' + d).to_u8() } else { ('a' + d - 10).to_u8() }
+}
+
+priv fn f64_exponent(x: f64) -> i64 {
+    let bits = x.to_bits()
+    let e = ((bits >> 52) & 0x7ff).to_i64()
+    if e == 0 { -1074 } else { e - 1075 }
+}
+
+/// x.toString(radix), radix 2 to 36 (10 gives num_to_string). Same digits as V8.
+pub fn num_to_radix(x: f64, radix: u32) -> str fails { NumRangeError } {
+    if radix < 2 || radix > 36 {
+        fail NumRangeError { msg: "toString() radix must be between 2 and 36" }
+    }
+    if radix == 10 || x != x || std.f64.is_infinite(x) {
+        return num_to_string(x)
+    }
+    if x == 0.0 {
+        return "0"
+    }
+    let r = radix.to_f64()
+    let ru = radix.to_u64()
+    let negative = x < 0.0
+    let value = std.f64.abs(x)
+    let integer = std.f64.floor(value)
+    let fraction = value - integer
+    let delta = 0.5 * (std.f64.from_bits(value.to_bits() + 1) - value)
+    let tiny = std.f64.from_bits(1)
+    if delta < tiny {
+        delta = tiny
+    }
+    let frac: Vec<u8> = []
+    if fraction >= delta {
+        frac.push('.')
+        loop {
+            fraction *= r
+            delta *= r
+            let digit = fraction.to_u64()
+            frac.push(radix_char(digit))
+            fraction -= digit.to_f64()
+            if fraction > 0.5 || (fraction == 0.5 && (digit & 1) == 1) {
+                if fraction + delta > 1.0 {
+                    loop {
+                        let last = frac.len() - 1
+                        if last == 0 {
+                            integer += 1.0
+                            break
+                        }
+                        let c = frac[last]
+                        frac.truncate(last)
+                        let dv: u64 = if c > '9' { (c - 'a').to_u64() + 10 } else { (c - '0').to_u64() }
+                        if dv + 1 < ru {
+                            frac.push(radix_char(dv + 1))
+                            break
+                        }
+                    }
+                    break
+                }
+            }
+            if !(fraction >= delta) {
+                break
+            }
+        }
+    }
+    let ints: Vec<u8> = []
+    while f64_exponent(integer / r) > 0 {
+        integer /= r
+        ints.push('0')
+    }
+    loop {
+        let rem = num_rem(integer, r)
+        ints.push(radix_char(rem.to_u64()))
+        integer = (integer - rem) / r
+        if !(integer > 0.0) {
+            break
+        }
+    }
+    let out: Vec<u8> = []
+    if negative {
+        out.push('-')
+    }
+    loop (i: u64 = ints.len()) {
+        if i == 0 {
+            break
+        }
+        out.push(ints[i - 1])
+        continue(i - 1)
+    }
+    if frac.len() > 1 {
+        for c in frac {
+            out.push(c)
+        }
+    }
+    ascii8_to_str(out)
+}
+
+// ---------------------------------------------------------------- text to number
+
+/// Correctly rounded digits * 10^e10, digits as values 0 to 9.
+priv fn dec_to_f64(digits: Vec<u8>, e10_in: i64) -> f64 {
+    let d = digits
+    let e10 = e10_in
+    let start: u64 = 0
+    while start < d.len() && d[start] == 0 {
+        start += 1
+    }
+    let end = d.len()
+    while end > start && d[end - 1] == 0 {
+        end -= 1
+        e10 += 1
+    }
+    if start == end {
+        return 0.0
+    }
+    let nd = end - start
+    let sticky = false
+    let take = nd
+    if nd > 780 {
+        take = 780
+        e10 += (nd - 780).to_i64()
+        sticky = true
+    }
+    if e10 + take.to_i64() > 310 {
+        return std.f64.INFINITY
+    }
+    if e10 + take.to_i64() < -325 {
+        return 0.0
+    }
+    let num: Vec<u32> = []
+    let i = start
+    while i < start + take {
+        let chunk: u32 = 0
+        let mul: u32 = 1
+        let j: u64 = 0
+        while j < 9 && i < start + take {
+            chunk = chunk * 10 + d[i].to_u32()
+            mul *= 10
+            i += 1
+            j += 1
+        }
+        big_mul_small(mut num, mul)
+        big_add_small(mut num, chunk)
+    }
+    if sticky {
+        big_mul_small(mut num, 10)
+        big_add_small(mut num, 1)
+        e10 -= 1
+    }
+    let den = big_from_u64(1)
+    if e10 >= 0 {
+        big_mul_pow10(mut num, e10.to_u64())
+    } else {
+        big_mul_pow10(mut den, (-e10).to_u64())
+    }
+    let s = 63 - (big_bits(num).to_i64() - big_bits(den).to_i64())
+    if s >= 0 {
+        big_shl(mut num, s.to_u64())
+    } else {
+        big_shl(mut den, (-s).to_u64())
+    }
+    let q = big_divmod(mut num, den)
+    let qv = big_low_u64(q)
+    let rest = !big_is_zero(num)
+    round_to_f64(qv, s, rest)
+}
+
+/// Rounds qv * 2^-s (plus a nonzero tail when `rest`) to the nearest double, ties to even.
+priv fn round_to_f64(qv: u64, s: i64, rest: bool) -> f64 {
+    let blq = (64 - std.u64.leading_zeros(qv)).to_i64()
+    let shift_out = std.num.max(blq - 53, s - 1074)
+    if shift_out > 64 {
+        return 0.0
+    }
+    let m: u64 = 0
+    let half = false
+    let below = rest
+    if shift_out == 64 {
+        half = (qv >> 63) != 0
+        below = below || (qv & 0x7fffffffffffffff) != 0
+    } else if shift_out > 0 {
+        let so = shift_out.to_u64()
+        m = qv >> so
+        half = ((qv >> (so - 1)) & 1) != 0
+        below = below || (qv & ((1u64 << (so - 1)) - 1)) != 0
+    } else {
+        m = qv
+    }
+    if half && (below || (m & 1) == 1) {
+        m += 1
+    }
+    let e2 = shift_out - s
+    if m == (1u64 << 53) {
+        m >>= 1
+        e2 += 1
+    }
+    if m >= (1u64 << 52) {
+        let biased = e2 + 52 + 1023
+        if biased >= 2047 {
+            return std.f64.INFINITY
+        }
+        return std.f64.from_bits((biased.to_u64() << 52) | (m & 0xfffffffffffff))
+    }
+    std.f64.from_bits(m)
+}
+
+priv fn is_dec(c: u16) -> bool {
+    c >= '0' && c <= '9'
+}
+
+/// Scans digits [. digits] [e [+-] digits] at `start`. Returns the positive value and the end
+/// (end == start when there is no number).
+priv fn dec_scan(s: [u16], start: u64) -> (f64, u64) {
+    let n = s.len()
+    let i = start
+    let mant: u64 = 0
+    let nd: u64 = 0
+    let trunc = false
+    let adj: i64 = 0
+    let any = false
+    while i < n && is_dec(s[i]) {
+        let d = (s[i] - '0').to_u64()
+        any = true
+        if nd == 0 && d == 0 {
+        } else if nd < 19 {
+            mant = mant * 10 + d
+            nd += 1
+        } else {
+            adj += 1
+            if d != 0 {
+                trunc = true
+            }
+        }
+        i += 1
+    }
+    let int_end = i
+    let frac_start = i
+    let frac_end = i
+    if i < n && s[i] == '.' {
+        i += 1
+        frac_start = i
+        while i < n && is_dec(s[i]) {
+            let d = (s[i] - '0').to_u64()
+            any = true
+            if nd == 0 && d == 0 {
+                adj -= 1
+            } else if nd < 19 {
+                mant = mant * 10 + d
+                nd += 1
+                adj -= 1
+            } else if d != 0 {
+                trunc = true
+            }
+            i += 1
+        }
+        frac_end = i
+    }
+    if !any {
+        return (0.0, start)
+    }
+    let exp: i64 = 0
+    if i < n && (s[i] == 'e' || s[i] == 'E') {
+        let j = i + 1
+        let neg = false
+        if j < n && (s[j] == '+' || s[j] == '-') {
+            neg = s[j] == '-'
+            j += 1
+        }
+        if j < n && is_dec(s[j]) {
+            while j < n && is_dec(s[j]) {
+                if exp < 100000000 {
+                    exp = exp * 10 + (s[j] - '0').to_i64()
+                }
+                j += 1
+            }
+            if neg {
+                exp = -exp
+            }
+            i = j
+        }
+    }
+    if mant == 0 {
+        return (0.0, i)
+    }
+    let e10 = exp + adj
+    if !trunc && nd <= 15 {
+        let m = mant.to_f64()
+        if e10 == 0 {
+            return (m, i)
+        }
+        if e10 > 0 && e10 <= 22 {
+            return (m * POW10_F64[e10.to_u64()], i)
+        }
+        if e10 < 0 && e10 >= -22 {
+            return (m / POW10_F64[(-e10).to_u64()], i)
+        }
+        if e10 > 22 && e10 <= 22 + 15 - nd.to_i64() {
+            let m2 = m * POW10_F64[(e10 - 22).to_u64()]
+            return (m2 * POW10_F64[22], i)
+        }
+    }
+    let digits: Vec<u8> = []
+    for k in start..int_end {
+        digits.push((s[k] - '0').to_u8())
+    }
+    for k in frac_start..frac_end {
+        digits.push((s[k] - '0').to_u8())
+    }
+    let fe = exp - (frac_end - frac_start).to_i64()
+    (dec_to_f64(digits, fe), i)
+}
+
+priv fn digit_value(c: u16) -> u64 {
+    if c >= '0' && c <= '9' {
+        return (c - '0').to_u64()
+    }
+    let l = c | 0x20
+    if l >= 'a' && l <= 'z' {
+        return (l - 'a').to_u64() + 10
+    }
+    99
+}
+
+priv fn ldexp_f64(v: f64, e: i64) -> f64 {
+    let r = v
+    let k = e
+    while k > 1000 {
+        r *= std.f64.from_bits((1023u64 + 1000) << 52)
+        k -= 1000
+    }
+    while k < -1000 {
+        r *= std.f64.from_bits((1023u64 - 1000) << 52)
+        k += 1000
+    }
+    r * std.f64.from_bits((1023 + k).to_u64() << 52)
+}
+
+/// Digits of a power of two radix from `i` (V8 rounding). Returns value and end.
+priv fn radix_pow2_scan(s: [u16], start: u64, log2: u64) -> (f64, u64) {
+    let radix = 1u64 << log2
+    let n = s.len()
+    let i = start
+    let number: u64 = 0
+    let exponent: i64 = 0
+    while i < n {
+        let d = digit_value(s[i])
+        if d >= radix {
+            break
+        }
+        number = number * radix + d
+        let overflow = number >> 53
+        if overflow != 0 {
+            let bits: u64 = 1
+            let o = overflow
+            while o > 1 {
+                bits += 1
+                o >>= 1
+            }
+            let mask = (1u64 << bits) - 1
+            let dropped = number & mask
+            number >>= bits
+            exponent = bits.to_i64()
+            let zero_tail = true
+            i += 1
+            while i < n && digit_value(s[i]) < radix {
+                zero_tail = zero_tail && s[i] == '0'
+                exponent += log2.to_i64()
+                i += 1
+            }
+            let middle = 1u64 << (bits - 1)
+            if dropped > middle {
+                number += 1
+            } else if dropped == middle {
+                if (number & 1) != 0 || !zero_tail {
+                    number += 1
+                }
+            }
+            if (number & (1u64 << 53)) != 0 {
+                exponent += 1
+                number >>= 1
+            }
+            return (ldexp_f64(number.to_f64(), exponent), i)
+        }
+        i += 1
+    }
+    (number.to_f64(), i)
+}
+
+/// Number(s) for a string: trims white space, "" is 0, accepts 0x 0o 0b, Infinity, exponents.
+/// Anything else is NaN.
+pub fn num_from_text(s: [u16]) -> f64 {
+    let tb = u16_trim_bounds(s, true, true)
+    let a = tb.0
+    let b = tb.1
+    if a == b {
+        return 0.0
+    }
+    let t = s[a..b]
+    let n = t.len()
+    if n > 2 && t[0] == '0' {
+        let c1 = t[1] | 0x20
+        let log2: u64 = if c1 == 'x' { 4 } else if c1 == 'o' { 3 } else if c1 == 'b' { 1 } else { 0 }
+        if log2 != 0 {
+            let r = radix_pow2_scan(t, 2, log2)
+            return if r.1 == n { r.0 } else { std.f64.NAN }
+        }
+    }
+    let i: u64 = 0
+    let neg = false
+    if t[0] == '+' || t[0] == '-' {
+        neg = t[0] == '-'
+        i = 1
+    }
+    if n - i == 8 && is_infinity_at(t, i) {
+        return if neg { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+    }
+    let r = dec_scan(t, i)
+    if r.1 == i || r.1 != n {
+        return std.f64.NAN
+    }
+    if neg { -r.0 } else { r.0 }
+}
+
+priv fn is_infinity_at(t: [u16], i: u64) -> bool {
+    let w = "Infinity"
+    if i + 8 > t.len() {
+        return false
+    }
+    for k in 0..8 {
+        if t[i + k] != w.byte(k).to_u16() {
+            return false
+        }
+    }
+    true
+}
+
+/// parseFloat(s).
+pub fn num_parse_float(s: [u16]) -> f64 {
+    let a = u16_trim_bounds(s, true, false).0
+    let t = s[a..]
+    let n = t.len()
+    let i: u64 = 0
+    let neg = false
+    if n > 0 && (t[0] == '+' || t[0] == '-') {
+        neg = t[0] == '-'
+        i = 1
+    }
+    if is_infinity_at(t, i) {
+        return if neg { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+    }
+    let r = dec_scan(t, i)
+    if r.1 == i {
+        return std.f64.NAN
+    }
+    if neg { -r.0 } else { r.0 }
+}
+
+/// parseInt(s, radix), with radix already converted by ToInt32 (0 when undefined).
+pub fn num_parse_int(s: [u16], radix: i32) -> f64 {
+    let a = u16_trim_bounds(s, true, false).0
+    let t = s[a..]
+    let n = t.len()
+    let i: u64 = 0
+    let neg = false
+    if n > 0 && (t[0] == '+' || t[0] == '-') {
+        neg = t[0] == '-'
+        i = 1
+    }
+    let r = radix
+    let strip = true
+    if r != 0 {
+        if r < 2 || r > 36 {
+            return std.f64.NAN
+        }
+        if r != 16 {
+            strip = false
+        }
+    } else {
+        r = 10
+    }
+    if strip && i + 1 < n && t[i] == '0' && (t[i + 1] | 0x20) == 'x' {
+        i += 2
+        r = 16
+    }
+    let ru = r.to_u64()
+    if i >= n || digit_value(t[i]) >= ru {
+        return std.f64.NAN
+    }
+    while i < n && t[i] == '0' {
+        i += 1
+    }
+    let v: f64 = 0.0
+    if ru == 10 {
+        let end = i
+        while end < n && is_dec(t[end]) {
+            end += 1
+        }
+        if end - i <= 15 {
+            let m: u64 = 0
+            for k in i..end {
+                m = m * 10 + (t[k] - '0').to_u64()
+            }
+            v = m.to_f64()
+        } else {
+            let digits: Vec<u8> = []
+            for k in i..end {
+                digits.push((t[k] - '0').to_u8())
+            }
+            v = dec_to_f64(digits, 0)
+        }
+    } else if (ru & (ru - 1)) == 0 {
+        let log2 = std.u64.trailing_zeros(ru)
+        v = radix_pow2_scan(t, i, log2).0
+    } else {
+        let max_mul: u64 = 0xFFFFFFFF / 36
+        let done = false
+        let cur = i
+        while !done {
+            let part: u64 = 0
+            let mul: u64 = 1
+            loop {
+                let d = if cur < n { digit_value(t[cur]) } else { 99 }
+                if d >= ru {
+                    done = true
+                    break
+                }
+                let m = mul * ru
+                if m > max_mul {
+                    break
+                }
+                part = part * ru + d
+                mul = m
+                cur += 1
+                if cur == n {
+                    done = true
+                    break
+                }
+            }
+            v = v * mul.to_f64() + part.to_f64()
+        }
+    }
+    if neg { -v } else { v }
+}
+
+priv fn lit_is_ident(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '$' || c == '_' || c >= 0x80 || (c >= '0' && c <= '9') || c == '\\'
+}
+
+/// Scans a numeric literal in source bytes starting at `at` (a digit or "." then digit):
+/// decimal, exponent, 0x 0o 0b, legacy octal, separators "_", BigInt suffix detection.
+pub fn num_scan_literal(src: [u8], at: u64) -> NumScan {
+    let n = src.len()
+    let i = at
+    let bad = false
+    let kind: u8 = 0
+    let text: Vec<u16> = []
+    let value: f64 = 0.0
+    if i + 1 < n && src[i] == '0' && (src[i + 1] | 0x20) != 'e' && (src[i + 1] | 0x20) >= 'a' && (src[i + 1] | 0x20) <= 'z' {
+        let c1 = src[i + 1] | 0x20
+        let log2: u64 = if c1 == 'x' { 4 } else if c1 == 'o' { 3 } else if c1 == 'b' { 1 } else { 0 }
+        if log2 == 0 {
+            return NumScan { value: 0.0, end: i + 1, kind: 1 }
+        }
+        let radix = 1u64 << log2
+        i += 2
+        while i < n {
+            let c = src[i]
+            if c == '_' {
+                let prev_ok = text.len() > 0 && src[i - 1] != '_'
+                let next_ok = i + 1 < n && digit_value(src[i + 1].to_u16()) < radix
+                if !prev_ok || !next_ok {
+                    bad = true
+                }
+                i += 1
+                continue
+            }
+            if digit_value(c.to_u16()) >= radix {
+                break
+            }
+            text.push(c.to_u16())
+            i += 1
+        }
+        if text.len() == 0 {
+            bad = true
+        } else {
+            value = radix_pow2_scan(text, 0, log2).0
+        }
+        if i < n && src[i] == 'n' {
+            kind = 2
+            i += 1
+        }
+    } else if i + 1 < n && src[i] == '0' && src[i + 1] >= '0' && src[i + 1] <= '9' {
+        let octal = true
+        i += 1
+        while i < n && src[i] >= '0' && src[i] <= '9' {
+            if src[i] >= '8' {
+                octal = false
+            }
+            text.push(src[i].to_u16())
+            i += 1
+        }
+        kind = 3
+        if octal {
+            value = radix_pow2_scan(text, 0, 3).0
+        } else {
+            if i < n && (src[i] == '.' || (src[i] | 0x20) == 'e') {
+                if src[i] == '.' {
+                    text.push('.')
+                    i += 1
+                    while i < n && src[i] >= '0' && src[i] <= '9' {
+                        text.push(src[i].to_u16())
+                        i += 1
+                    }
+                }
+                if i < n && (src[i] | 0x20) == 'e' {
+                    let j = i + 1
+                    let ex: Vec<u16> = ['e']
+                    if j < n && (src[j] == '+' || src[j] == '-') {
+                        ex.push(src[j].to_u16())
+                        j += 1
+                    }
+                    if j < n && src[j] >= '0' && src[j] <= '9' {
+                        while j < n && src[j] >= '0' && src[j] <= '9' {
+                            ex.push(src[j].to_u16())
+                            j += 1
+                        }
+                        for c in ex {
+                            text.push(c)
+                        }
+                        i = j
+                    } else {
+                        bad = true
+                        i = j
+                    }
+                }
+            }
+            value = dec_scan(text, 0).0
+        }
+    } else {
+        let has_dot = false
+        let has_exp = false
+        let digits_before = false
+        let state: u8 = 0
+        while i < n {
+            let c = src[i]
+            if c >= '0' && c <= '9' {
+                text.push(c.to_u16())
+                digits_before = true
+                i += 1
+            } else if c == '_' {
+                let prev_ok = i > at && src[i - 1] >= '0' && src[i - 1] <= '9'
+                let next_ok = i + 1 < n && src[i + 1] >= '0' && src[i + 1] <= '9'
+                if !prev_ok || !next_ok || (i == at + 1 && src[at] == '0' && !has_dot && !has_exp) {
+                    bad = true
+                }
+                i += 1
+            } else if c == '.' && state == 0 {
+                has_dot = true
+                state = 1
+                text.push('.')
+                i += 1
+            } else if (c | 0x20) == 'e' && state < 2 && digits_before {
+                let j = i + 1
+                text.push('e')
+                if j < n && (src[j] == '+' || src[j] == '-') {
+                    text.push(src[j].to_u16())
+                    j += 1
+                }
+                if j >= n || src[j] < '0' || src[j] > '9' {
+                    bad = true
+                }
+                has_exp = true
+                state = 2
+                i = j
+            } else {
+                break
+            }
+        }
+        if !digits_before {
+            bad = true
+        } else {
+            value = dec_scan(text, 0).0
+        }
+        if i < n && src[i] == 'n' && !has_dot && !has_exp {
+            kind = 2
+            i += 1
+            if text.len() > 1 && text[0] == '0' {
+                bad = true
+            }
+        }
+    }
+    if i < n && lit_is_ident(src[i]) {
+        bad = true
+    }
+    if bad {
+        kind = 1
+    }
+    NumScan { value, end: i, kind }
+}
+
+// ---------------------------------------------------------------- conversions
+
+priv const TWO32: f64 = 4294967296.0
+
+/// ToUint32.
+pub fn num_to_uint32(x: f64) -> u32 {
+    if x != x || std.f64.is_infinite(x) {
+        return 0
+    }
+    let t = std.f64.trunc(x)
+    if t >= 0.0 && t < TWO32 {
+        return t.to_u32()
+    }
+    if std.f64.abs(t) < 9223372036854775808.0 {
+        return (t.to_i64().to_u64() & 0xffffffff).to_u32()
+    }
+    let m = num_rem(t, TWO32)
+    if m < 0.0 {
+        m += TWO32
+    }
+    m.to_u32()
+}
+
+/// ToInt32.
+pub fn num_to_int32(x: f64) -> i32 {
+    if x >= -2147483648.0 && x < 2147483648.0 {
+        return x.to_i32()
+    }
+    num_to_uint32(x).to_i32()
+}
+
+/// ToUint16.
+pub fn num_to_uint16(x: f64) -> u16 {
+    (num_to_uint32(x) & 0xffff).to_u16()
+}
+
+/// x % y as JS (C fmod): sign of x, NaN for y 0 or x infinite, x for infinite y.
+@overflow(wrap)
+pub fn num_rem(x: f64, y: f64) -> f64 {
+    let ux = x.to_bits()
+    let uy = y.to_bits()
+    let ex = ((ux >> 52) & 0x7ff).to_i64()
+    let ey = ((uy >> 52) & 0x7ff).to_i64()
+    let sx = ux >> 63
+    if (uy << 1) == 0 || y != y || ex == 0x7ff {
+        return (x * y) / (x * y)
+    }
+    let uxi = ux
+    if (uxi << 1) <= (uy << 1) {
+        if (uxi << 1) == (uy << 1) {
+            return 0.0 * x
+        }
+        return x
+    }
+    if ex == 0 {
+        let i = uxi << 12
+        while (i >> 63) == 0 {
+            ex -= 1
+            i <<= 1
+        }
+        uxi <<= (-ex + 1).to_u64()
+    } else {
+        uxi &= 0xfffffffffffff
+        uxi |= 1u64 << 52
+    }
+    let uyi = uy
+    if ey == 0 {
+        let i = uyi << 12
+        while (i >> 63) == 0 {
+            ey -= 1
+            i <<= 1
+        }
+        uyi <<= (-ey + 1).to_u64()
+    } else {
+        uyi &= 0xfffffffffffff
+        uyi |= 1u64 << 52
+    }
+    while ex > ey {
+        let i = uxi - uyi
+        if (i >> 63) == 0 {
+            if i == 0 {
+                return 0.0 * x
+            }
+            uxi = i
+        }
+        uxi <<= 1
+        ex -= 1
+    }
+    let i = uxi - uyi
+    if (i >> 63) == 0 {
+        if i == 0 {
+            return 0.0 * x
+        }
+        uxi = i
+    }
+    while (uxi >> 52) == 0 {
+        uxi <<= 1
+        ex -= 1
+    }
+    if ex > 0 {
+        uxi -= 1u64 << 52
+        uxi |= ex.to_u64() << 52
+    } else {
+        uxi >>= (-ex + 1).to_u64()
+    }
+    uxi |= sx << 63
+    std.f64.from_bits(uxi)
+}
+
+// ---------------------------------------------------------------- Math
+
+/// Math.round: halves go up, keeps -0 and the sign for -0.5 <= x < 0.
+pub fn math_round(x: f64) -> f64 {
+    if x != x || x == 0.0 || std.f64.abs(x) >= 4503599627370496.0 {
+        return x
+    }
+    if x > 0.0 && x < 0.5 {
+        return 0.0
+    }
+    if x < 0.0 && x >= -0.5 {
+        return -0.0
+    }
+    let r = std.f64.floor(x)
+    if x - r >= 0.5 { r + 1.0 } else { r }
+}
+
+/// Math.sign.
+pub fn math_sign(x: f64) -> f64 {
+    if x != x || x == 0.0 {
+        return x
+    }
+    if x > 0.0 { 1.0 } else { -1.0 }
+}
+
+/// Math.fround.
+pub fn math_fround(x: f64) -> f64 {
+    x.to_f32().to_f64()
+}
+
+/// Math.clz32 (takes the number, converts with ToUint32).
+pub fn math_clz32(x: f64) -> f64 {
+    let u = num_to_uint32(x)
+    if u == 0 {
+        return 32.0
+    }
+    (std.u64.leading_zeros(u.to_u64()) - 32).to_f64()
+}
+
+/// Math.imul.
+@overflow(wrap)
+pub fn math_imul(a: f64, b: f64) -> f64 {
+    let x = num_to_int32(a)
+    let y = num_to_int32(b)
+    (x * y).to_f64()
+}
+
+/// Math.hypot as V8: Infinity wins over NaN, scaled Kahan sum.
+pub fn math_hypot(xs: [f64]) -> f64 {
+    let max: f64 = 0.0
+    let nan = false
+    for v in xs {
+        if v != v {
+            nan = true
+        } else {
+            let a = std.f64.abs(v)
+            if a > max {
+                max = a
+            }
+        }
+    }
+    if max == std.f64.INFINITY {
+        return max
+    }
+    if nan {
+        return std.f64.NAN
+    }
+    if max == 0.0 {
+        return 0.0
+    }
+    let sum: f64 = 0.0
+    let comp: f64 = 0.0
+    for v in xs {
+        let n = std.f64.abs(v) / max
+        let summand = n * n - comp
+        let pre = sum + summand
+        comp = (pre - sum) - summand
+        sum = pre
+    }
+    std.f64.sqrt(sum) * max
+}
+
+/// Math.max: NaN if any is NaN, +0 above -0, -Infinity for none.
+pub fn math_max(xs: [f64]) -> f64 {
+    let r = std.f64.NEG_INFINITY
+    for v in xs {
+        if v != v {
+            return v
+        }
+        if v > r || (v == 0.0 && r == 0.0 && (r.to_bits() >> 63) == 1) {
+            r = v
+        }
+    }
+    r
+}
+
+/// Math.min: NaN if any is NaN, -0 below +0, Infinity for none.
+pub fn math_min(xs: [f64]) -> f64 {
+    let r = std.f64.INFINITY
+    for v in xs {
+        if v != v {
+            return v
+        }
+        if v < r || (v == 0.0 && r == 0.0 && (v.to_bits() >> 63) == 1) {
+            r = v
+        }
+    }
+    r
+}

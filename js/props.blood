@@ -1,0 +1,758 @@
+namespace js
+
+// Property access: own and inherited properties, elements, accessors, inline caches.
+
+/// Function object whose name, length and prototype were added.
+pub const F_MAT: u8 = 32
+
+/// Elements beyond this distance past the end are not stored densely.
+pub const MAX_GAP: u64 = 1 << 20
+
+pub fn Vm.is_fn_kind(k: u8) -> bool { k == K_CLOSURE || k == K_NATIVE || k == K_BOUND }
+
+/// Adds the lazily created own properties of a function: length, name, prototype.
+pub fn Vm.materialize<H>(mut vm: Vm<H>, o: u32) {
+    let oi = o.to_u64()
+    if (vm.heap.objs[oi].flags & F_MAT) != 0 { return }
+    vm.heap.objs[oi].flags = vm.heap.objs[oi].flags | F_MAT
+    let kind = vm.heap.objs[oi].kind
+    let len: f64 = 0.0
+    let name: Value = Value.str_ref(0)
+    let proto_kind: u8 = 0
+    if kind == K_CLOSURE {
+        let f = vm.heap.objs[oi].a
+        len = vm.prog.funcs[f].length.to_f64()
+        name = vm.atom_str(vm.prog.funcs[f].name)
+        let fl = vm.prog.funcs[f].flags
+        if (fl & FN_GEN) != 0 {
+            proto_kind = if (fl & FN_ASYNC) != 0 { 3 } else { 2 }
+        } else if (fl & FN_CTOR) != 0 {
+            proto_kind = 1
+        } else if (fl & (FN_ARROW | FN_METHOD | FN_GETTER | FN_SETTER | FN_ASYNC)) == 0 {
+            proto_kind = 1
+        }
+    } else if kind == K_NATIVE {
+        let b = vm.heap.objs[oi].b
+        len = (b & 0xFFFF_FFFF).to_f64()
+        name = vm.atom_str((b >> 32).to_u32())
+    } else if kind == K_BOUND {
+        len = vm.heap.objs[oi].c.to_f64()
+        name = Value { bits: vm.heap.objs[oi].tag }
+        vm.heap.objs[oi].tag = 0
+    } else {
+        return
+    }
+    if vm.heap.shape_find(vm.heap.objs[oi].shape, AT_LENGTH) == NONE {
+        vm.heap.add_prop(o, AT_LENGTH, Value.num(len), A_C)
+    }
+    if vm.heap.shape_find(vm.heap.objs[oi].shape, AT_NAME) == NONE {
+        vm.heap.add_prop(o, AT_NAME, name, A_C)
+    }
+    if proto_kind != 0 && vm.heap.shape_find(vm.heap.objs[oi].shape, AT_PROTOTYPE) == NONE {
+        let p = if proto_kind == 1 {
+            let x = vm.new_object()
+            vm.heap.add_prop(x.index(), AT_CONSTRUCTOR, Value.obj_ref(o), A_W | A_C)
+            x
+        } else if proto_kind == 2 {
+            vm.new_object_with_proto(vm.protos[PR_GENERATOR])
+        } else {
+            vm.new_object_with_proto(vm.protos[PR_ASYNC_GENERATOR])
+        }
+        vm.heap.mark_proto(p)
+        vm.heap.add_prop(o, AT_PROTOTYPE, p, A_W)
+    }
+}
+
+/// Own slot of key in object o, materializing functions. NONE when absent.
+pub fn Vm.own_slot<H>(mut vm: Vm<H>, o: u32, key: u32) -> u32 {
+    let oi = o.to_u64()
+    let s = vm.heap.shape_find(vm.heap.objs[oi].shape, key)
+    if s != NONE { return s }
+    let k = vm.heap.objs[oi].kind
+    if (k == K_CLOSURE || k == K_NATIVE || k == K_BOUND) && (vm.heap.objs[oi].flags & F_MAT) == 0 {
+        vm.materialize(o)
+        return vm.heap.shape_find(vm.heap.objs[oi].shape, key)
+    }
+    NONE
+}
+
+pub fn Vm.slot_attrs<H>(vm: Vm<H>, o: u32, slot: u32) -> u8 {
+    vm.heap.shapes[vm.heap.objs[o.to_u64()].shape.to_u64()].attrs[slot.to_u64()]
+}
+
+/// Element kinds keep integer keys outside the shape. Hole when not an element.
+pub fn Vm.exotic_get<H>(mut vm: Vm<H>, o: u32, key: u32) -> Value {
+    let oi = o.to_u64()
+    let kind = vm.heap.objs[oi].kind
+    let idx = vm.heap.atoms[key.to_u64()].idx
+    if kind == K_ARRAY || kind == K_ARGS {
+        if key == AT_LENGTH && kind == K_ARRAY { return Value.num(vm.heap.objs[oi].elems.len().to_f64()) }
+        if idx >= 0 {
+            let i = idx.to_u64()
+            if i < vm.heap.objs[oi].elems.len() { return vm.heap.objs[oi].elems[i] }
+        }
+        return Value.hole()
+    }
+    if kind == K_TYPED {
+        if key == AT_LENGTH { return Value.num(vm.heap.objs[oi].elems.len().to_f64()) }
+        if idx >= 0 {
+            let i = idx.to_u64()
+            if i < vm.heap.objs[oi].elems.len() { return vm.heap.objs[oi].elems[i] }
+            return Value.undefined()
+        }
+        return Value.hole()
+    }
+    if kind == K_BOXED {
+        let p = Value { bits: vm.heap.objs[oi].a }
+        if p.is_string() {
+            if key == AT_LENGTH { return Value.num(vm.str_len(p).to_f64()) }
+            if idx >= 0 && idx.to_u64() < vm.str_len(p) { return vm.char_at(p, idx.to_u64()) }
+        }
+    }
+    Value.hole()
+}
+
+pub fn Vm.is_exotic(k: u8) -> bool {
+    k == K_ARRAY || k == K_ARGS || k == K_TYPED || k == K_BOXED
+}
+
+/// A one-unit string.
+pub fn Vm.char_at<H>(mut vm: Vm<H>, s: Value, i: u64) -> Value {
+    let c = vm.heap.strs[s.index().to_u64()].units[i]
+    vm.unit_str(c)
+}
+
+pub fn Vm.unit_str<H>(mut vm: Vm<H>, c: u16) -> Value {
+    if c < 128 {
+        let x = vm.char_strs[c.to_u64()]
+        if x.bits != 0 { return x }
+        let u: Vec<u16> = [c]
+        let v = vm.atom_str(vm.heap.intern(u))
+        vm.char_strs[c.to_u64()] = v
+        return v
+    }
+    let u: Vec<u16> = [c]
+    vm.str_val(move u)
+}
+
+// ---------------------------------------------------------------- get
+
+/// [[Get]] on an object with a receiver.
+pub fn Vm.get_prop<H>(mut vm: Vm<H>, ov: Value, key: u32, recv: Value) -> Value {
+    let o = ov.index()
+    loop {
+        let oi = o.to_u64()
+        if Vm.is_exotic(vm.heap.objs[oi].kind) {
+            let v = vm.exotic_get(o, key)
+            if !v.is_hole() { return v }
+        }
+        let s = vm.own_slot(o, key)
+        if s != NONE {
+            let v = vm.heap.objs[oi].slots[s.to_u64()]
+            if (vm.slot_attrs(o, s) & A_ACC) != 0 { return vm.call_getter(v, recv) }
+            return v
+        }
+        let p = vm.heap.proto_of(o)
+        if !p.is_object() { return Value.undefined() }
+        o = p.index()
+    }
+}
+
+pub fn Vm.call_getter<H>(mut vm: Vm<H>, acc: Value, recv: Value) -> Value {
+    let g = Value { bits: vm.heap.objs[acc.index().to_u64()].a }
+    if g.is_undefined() { return Value.undefined() }
+    vm.call_value(g, recv, [])
+}
+
+/// Get through an inline cache; fills the cache on a cacheable hit.
+pub fn Vm.get_prop_ic<H>(mut vm: Vm<H>, ov: Value, key: u32, ic: u32) -> Value {
+    if !ov.is_object() { return vm.get_value_prop(ov, key) }
+    let start = ov.index()
+    let o = start
+    loop {
+        let oi = o.to_u64()
+        if Vm.is_exotic(vm.heap.objs[oi].kind) {
+            let v = vm.exotic_get(o, key)
+            if !v.is_hole() { return v }
+        }
+        let s = vm.own_slot(o, key)
+        if s != NONE {
+            let v = vm.heap.objs[oi].slots[s.to_u64()]
+            let acc = (vm.slot_attrs(o, s) & A_ACC) != 0
+            let rs = vm.heap.objs[start.to_u64()].shape
+            if !vm.heap.shapes[rs.to_u64()].dict {
+                let e = IC { shape: rs, slot: s, holder: if o == start { NONE } else { o }, epoch: vm.heap.epoch, acc }
+                vm.prog.ics[ic.to_u64()] = e
+            }
+            if acc { return vm.call_getter(v, ov) }
+            return v
+        }
+        let p = vm.heap.proto_of(o)
+        if !p.is_object() { return Value.undefined() }
+        o = p.index()
+    }
+}
+
+/// Own data property value, or hole. Never calls getters.
+pub fn Vm.get_own_data<H>(mut vm: Vm<H>, ov: Value, key: u32) -> Value {
+    if !ov.is_object() { return Value.hole() }
+    let o = ov.index()
+    let s = vm.own_slot(o, key)
+    if s == NONE { return Value.hole() }
+    if (vm.slot_attrs(o, s) & A_ACC) != 0 { return Value.hole() }
+    vm.heap.objs[o.to_u64()].slots[s.to_u64()]
+}
+
+/// Property read on any value (primitives use their prototype).
+pub fn Vm.get_value_prop<H>(mut vm: Vm<H>, v: Value, key: u32) -> Value {
+    if v.is_object() { return vm.get_prop(v, key, v) }
+    if v.is_string() {
+        if key == AT_LENGTH { return Value.num(vm.str_len(v).to_f64()) }
+        let idx = vm.heap.atoms[key.to_u64()].idx
+        if idx >= 0 {
+            if idx.to_u64() < vm.str_len(v) { return vm.char_at(v, idx.to_u64()) }
+            return Value.undefined()
+        }
+    }
+    if v.is_nullish() || v.is_hole() {
+        let what = if v.is_null() { "null" } else { "undefined" }
+        let _ = vm.type_error("Cannot read properties of $what (reading '${vm.key_text(key)}')")
+        return Value.undefined()
+    }
+    let p = vm.proto_for_primitive(v)
+    vm.get_prop(p, key, v)
+}
+
+/// Text of a key for messages.
+pub fn Vm.key_text<H>(vm: Vm<H>, key: u32) -> str {
+    if vm.heap.atoms[key.to_u64()].sym {
+        return "Symbol(${vm.heap.atom_text(key)})"
+    }
+    vm.heap.atom_text(key)
+}
+
+// ---------------------------------------------------------------- set
+
+/// [[Set]]. Failures throw in strict mode and are ignored otherwise.
+pub fn Vm.put_prop<H>(mut vm: Vm<H>, ov: Value, key: u32, v: Value, recv: Value, strict: bool) {
+    let o = ov.index()
+    loop {
+        let oi = o.to_u64()
+        let kind = vm.heap.objs[oi].kind
+        if Vm.is_exotic(kind) && Value.obj_ref(o).bits == recv.bits {
+            if vm.exotic_set(o, key, v, strict) { return }
+        }
+        let s = vm.own_slot(o, key)
+        if s != NONE {
+            let at = vm.slot_attrs(o, s)
+            if (at & A_ACC) != 0 {
+                let acc = vm.heap.objs[oi].slots[s.to_u64()]
+                let setter = Value { bits: vm.heap.objs[acc.index().to_u64()].b }
+                if setter.is_undefined() {
+                    if strict { vm.type_error("Cannot set property ${vm.key_text(key)} of ${vm.describe_short(recv)} which has only a getter") }
+                    return
+                }
+                vm.call_value(setter, recv, [v])
+                return
+            }
+            if (at & A_W) == 0 {
+                if strict { vm.type_error("Cannot assign to read only property '${vm.key_text(key)}' of object '${vm.describe_short(recv)}'") }
+                return
+            }
+            if Value.obj_ref(o).bits == recv.bits {
+                vm.heap.objs[oi].slots[s.to_u64()] = v
+                return
+            }
+            break
+        }
+        let p = vm.heap.proto_of(o)
+        if !p.is_object() { break }
+        o = p.index()
+    }
+    if !recv.is_object() {
+        if strict { vm.type_error("Cannot create property '${vm.key_text(key)}' on ${vm.type_name(recv)} '${vm.to_str(recv)}'") }
+        return
+    }
+    let r = recv.index()
+    if r != ov.index() {
+        let s = vm.own_slot(r, key)
+        if s != NONE {
+            let at = vm.slot_attrs(r, s)
+            if (at & A_ACC) != 0 || (at & A_W) == 0 {
+                if strict { vm.type_error("Cannot assign to read only property '${vm.key_text(key)}'") }
+                return
+            }
+            vm.heap.objs[r.to_u64()].slots[s.to_u64()] = v
+            return
+        }
+        if Vm.is_exotic(vm.heap.objs[r.to_u64()].kind) {
+            if vm.exotic_set(r, key, v, strict) { return }
+        }
+    }
+    if (vm.heap.objs[r.to_u64()].flags & F_NOEXT) != 0 {
+        if strict { vm.type_error("Cannot add property ${vm.key_text(key)}, object is not extensible") }
+        return
+    }
+    vm.heap.add_prop(r, key, v, A_DATA)
+}
+
+/// Set through an inline cache.
+pub fn Vm.put_prop_ic<H>(mut vm: Vm<H>, ov: Value, key: u32, v: Value, ic: u32, strict: bool) {
+    if !ov.is_object() {
+        vm.set_value_prop(ov, key, v, strict)
+        return
+    }
+    let o = ov.index()
+    let oi = o.to_u64()
+    let before = vm.heap.objs[oi].shape
+    let nslots = vm.heap.objs[oi].slots.len()
+    let kind = vm.heap.objs[oi].kind
+    let had = if Vm.is_exotic(kind) { NONE } else { vm.heap.shape_find(before, key) }
+    vm.put_prop(ov, key, v, ov, strict)
+    if vm.has_exc || Vm.is_exotic(kind) { return }
+    let after = vm.heap.objs[oi].shape
+    if vm.heap.shapes[after.to_u64()].dict || vm.heap.shapes[before.to_u64()].dict { return }
+    if had != NONE {
+        if before == after && (vm.slot_attrs(o, had) & (A_ACC | A_W)) == A_W {
+            vm.prog.ics[ic.to_u64()] = IC { shape: after, slot: had, holder: NONE, epoch: 0 }
+        }
+        return
+    }
+    if before != after && vm.heap.objs[oi].slots.len() == nslots + 1 && (vm.heap.objs[oi].flags & (F_PROTO | F_NOEXT)) == 0 {
+        vm.prog.ics[ic.to_u64()] = IC { shape: before, slot: nslots.to_u32(), holder: after, epoch: vm.heap.epoch }
+    }
+}
+
+/// Assignment to a property of any value.
+pub fn Vm.set_value_prop<H>(mut vm: Vm<H>, v: Value, key: u32, val: Value, strict: bool) {
+    if v.is_object() {
+        vm.put_prop(v, key, val, v, strict)
+        return
+    }
+    if v.is_nullish() || v.is_hole() {
+        let what = if v.is_null() { "null" } else { "undefined" }
+        let _ = vm.type_error("Cannot set properties of $what (setting '${vm.key_text(key)}')")
+        return
+    }
+    let p = vm.proto_for_primitive(v)
+    vm.put_prop(p, key, val, v, strict)
+}
+
+/// Element and length writes of exotic objects. True when handled.
+pub fn Vm.exotic_set<H>(mut vm: Vm<H>, o: u32, key: u32, v: Value, strict: bool) -> bool {
+    let oi = o.to_u64()
+    let kind = vm.heap.objs[oi].kind
+    let idx = vm.heap.atoms[key.to_u64()].idx
+    if kind == K_ARRAY || kind == K_ARGS {
+        if key == AT_LENGTH && kind == K_ARRAY {
+            vm.set_array_length(o, v, strict)
+            return true
+        }
+        if idx < 0 { return false }
+        return vm.set_index_dense(o, idx.to_u64(), v, strict)
+    }
+    if kind == K_TYPED {
+        if idx < 0 { return key == AT_LENGTH }
+        let i = idx.to_u64()
+        if i < vm.heap.objs[oi].elems.len() {
+            let x = vm.to_number(v)
+            vm.heap.objs[oi].elems[i] = Value.num(typed_coerce(vm.heap.objs[oi].b, x))
+        }
+        return true
+    }
+    if kind == K_BOXED {
+        let p = Value { bits: vm.heap.objs[oi].a }
+        if p.is_string() && (key == AT_LENGTH || (idx >= 0 && idx.to_u64() < vm.str_len(p))) {
+            if strict { vm.type_error("Cannot assign to read only property '${vm.key_text(key)}' of string") }
+            return true
+        }
+    }
+    false
+}
+
+/// Writes element i of an array or arguments object. False when it must be a named property.
+pub fn Vm.set_index_dense<H>(mut vm: Vm<H>, o: u32, i: u64, v: Value, strict: bool) -> bool {
+    let oi = o.to_u64()
+    let n = vm.heap.objs[oi].elems.len()
+    if (vm.heap.objs[oi].flags & (F_FROZEN | F_NOEXT)) != 0 {
+        if (vm.heap.objs[oi].flags & F_FROZEN) != 0 || i >= n || vm.heap.objs[oi].elems[i].is_hole() {
+            if strict { vm.type_error("Cannot add property $i, object is not extensible") }
+            return true
+        }
+    }
+    if i < n {
+        vm.heap.objs[oi].elems[i] = v
+        return true
+    }
+    if i > n + MAX_GAP { return false }
+    while vm.heap.objs[oi].elems.len() < i { vm.heap.objs[oi].elems.push(Value.hole()) }
+    vm.heap.objs[oi].elems.push(v)
+    true
+}
+
+pub fn Vm.set_array_length<H>(mut vm: Vm<H>, o: u32, v: Value, strict: bool) {
+    let x = vm.to_number(v)
+    if vm.has_exc { return }
+    let n = num_to_uint32(x)
+    if n.to_f64() != x {
+        let _ = vm.range_error("Invalid array length")
+        return
+    }
+    let oi = o.to_u64()
+    if (vm.heap.objs[oi].flags & F_FROZEN) != 0 {
+        if strict { vm.type_error("Cannot assign to read only property 'length' of object '[object Array]'") }
+        return
+    }
+    let len = n.to_u64()
+    if len <= vm.heap.objs[oi].elems.len() {
+        vm.heap.objs[oi].elems.truncate(len)
+    } else if len - vm.heap.objs[oi].elems.len() <= MAX_GAP * 16 {
+        while vm.heap.objs[oi].elems.len() < len { vm.heap.objs[oi].elems.push(Value.hole()) }
+    }
+}
+
+// typed array element types
+pub const TA_INT8: u64 = 0
+pub const TA_UINT8: u64 = 1
+pub const TA_UINT8C: u64 = 2
+pub const TA_INT16: u64 = 3
+pub const TA_UINT16: u64 = 4
+pub const TA_INT32: u64 = 5
+pub const TA_UINT32: u64 = 6
+pub const TA_FLOAT32: u64 = 7
+pub const TA_FLOAT64: u64 = 8
+
+pub fn typed_coerce(t: u64, x: f64) -> f64 {
+    match t {
+        0 => int_wrap(x, 8, true),
+        1 => int_wrap(x, 8, false),
+        2 => clamp_u8(x),
+        3 => int_wrap(x, 16, true),
+        4 => int_wrap(x, 16, false),
+        5 => num_to_int32(x).to_f64(),
+        6 => num_to_uint32(x).to_f64(),
+        7 => math_fround(x),
+        _ => x,
+    }
+}
+
+fn int_wrap(x: f64, bits: u32, signed: bool) -> f64 {
+    let u = num_to_uint32(x)
+    let m: u32 = if bits == 8 { 0xFF } else { 0xFFFF }
+    let w = u & m
+    let half: u32 = if bits == 8 { 0x80 } else { 0x8000 }
+    if signed && w >= half { return w.to_f64() - (m.to_f64() + 1.0) }
+    w.to_f64()
+}
+
+fn clamp_u8(x: f64) -> f64 {
+    if x != x || x <= 0.0 { return 0.0 }
+    if x >= 255.0 { return 255.0 }
+    let f = std.f64.floor(x)
+    let d = x - f
+    if d > 0.5 { return f + 1.0 }
+    if d < 0.5 { return f }
+    if f - std.f64.floor(f / 2.0) * 2.0 == 0.0 { f } else { f + 1.0 }
+}
+
+// ---------------------------------------------------------------- define
+
+/// Defines or redefines an own data property.
+pub fn Vm.define_own<H>(mut vm: Vm<H>, ov: Value, key: u32, v: Value, attrs: u8) {
+    let o = ov.index()
+    let oi = o.to_u64()
+    let kind = vm.heap.objs[oi].kind
+    if kind == K_ARRAY || kind == K_ARGS || kind == K_TYPED {
+        let idx = vm.heap.atoms[key.to_u64()].idx
+        if idx >= 0 && (attrs == A_DATA || kind == K_TYPED) {
+            if kind == K_TYPED {
+                vm.exotic_set(o, key, v, false)
+                return
+            }
+            if vm.set_index_dense(o, idx.to_u64(), v, false) { return }
+        }
+        if key == AT_LENGTH && kind == K_ARRAY {
+            vm.set_array_length(o, v, false)
+            if (attrs & A_W) == 0 {
+                vm.heap.objs[oi].flags = vm.heap.objs[oi].flags | F_FROZEN
+            }
+            return
+        }
+    }
+    let s = vm.own_slot(o, key)
+    if s != NONE {
+        vm.heap.objs[oi].slots[s.to_u64()] = v
+        vm.heap.set_attrs(o, s, attrs & A_DATA)
+        return
+    }
+    vm.heap.add_prop(o, key, v, attrs & A_DATA)
+}
+
+pub fn Vm.define_hidden<H>(mut vm: Vm<H>, ov: Value, key: u32, v: Value) {
+    vm.define_own(ov, key, v, A_W | A_C)
+}
+
+/// Defines an accessor; an undefined half keeps the existing one of an accessor property.
+pub fn Vm.define_accessor_atom<H>(mut vm: Vm<H>, ov: Value, key: u32, g: Value, s: Value, attrs: u8) {
+    let o = ov.index()
+    let oi = o.to_u64()
+    let slot = vm.own_slot(o, key)
+    if slot != NONE && (vm.slot_attrs(o, slot) & A_ACC) != 0 {
+        let acc = vm.heap.objs[oi].slots[slot.to_u64()].index().to_u64()
+        if !g.is_undefined() { vm.heap.objs[acc].a = g.bits }
+        if !s.is_undefined() { vm.heap.objs[acc].b = s.bits }
+        vm.heap.set_attrs(o, slot, (attrs & (A_E | A_C)) | A_ACC)
+        return
+    }
+    let a = vm.heap.alloc(K_ACCESSOR, 0)
+    vm.heap.objs[a.to_u64()].a = g.bits
+    vm.heap.objs[a.to_u64()].b = s.bits
+    let av = Value.obj_ref(a)
+    if slot != NONE {
+        vm.heap.objs[oi].slots[slot.to_u64()] = av
+        vm.heap.set_attrs(o, slot, (attrs & (A_E | A_C)) | A_ACC)
+        return
+    }
+    vm.heap.add_prop(o, key, av, (attrs & (A_E | A_C)) | A_ACC)
+}
+
+// ---------------------------------------------------------------- delete, has, keys
+
+pub fn Vm.delete_prop<H>(mut vm: Vm<H>, ov: Value, key: u32, strict: bool) -> bool {
+    if !ov.is_object() { return true }
+    let o = ov.index()
+    let oi = o.to_u64()
+    let kind = vm.heap.objs[oi].kind
+    let idx = vm.heap.atoms[key.to_u64()].idx
+    if (kind == K_ARRAY || kind == K_ARGS) && idx >= 0 {
+        let i = idx.to_u64()
+        let n = vm.heap.objs[oi].elems.len()
+        if i < n {
+            if (vm.heap.objs[oi].flags & (F_FROZEN | F_SEALED)) != 0 {
+                if strict { vm.type_error("Cannot delete property '$i' of [object Array]") }
+                return false
+            }
+            vm.heap.objs[oi].elems[i] = Value.hole()
+            return true
+        }
+    }
+    if kind == K_ARRAY && key == AT_LENGTH {
+        if strict { vm.type_error("Cannot delete property 'length' of [object Array]") }
+        return false
+    }
+    let s = vm.own_slot(o, key)
+    if s == NONE { return true }
+    if (vm.slot_attrs(o, s) & A_C) == 0 {
+        if strict { vm.type_error("Cannot delete property '${vm.key_text(key)}' of ${vm.describe_short(ov)}") }
+        return false
+    }
+    vm.heap.remove_prop(o, s)
+    true
+}
+
+pub fn Vm.has_own<H>(mut vm: Vm<H>, o: u32, key: u32) -> bool {
+    if Vm.is_exotic(vm.heap.objs[o.to_u64()].kind) {
+        let v = vm.exotic_get(o, key)
+        if !v.is_hole() { return true }
+    }
+    vm.own_slot(o, key) != NONE
+}
+
+pub fn Vm.has_property<H>(mut vm: Vm<H>, ov: Value, key: u32) -> bool {
+    let o = ov.index()
+    loop {
+        if vm.has_own(o, key) { return true }
+        let p = vm.heap.proto_of(o)
+        if !p.is_object() { return false }
+        o = p.index()
+    }
+}
+
+/// Whether the own property is enumerable (false when absent).
+pub fn Vm.own_enumerable<H>(mut vm: Vm<H>, o: u32, key: u32) -> bool {
+    let kind = vm.heap.objs[o.to_u64()].kind
+    if Vm.is_exotic(kind) {
+        if !vm.exotic_get(o, key).is_hole() { return key != AT_LENGTH }
+    }
+    let s = vm.own_slot(o, key)
+    s != NONE && (vm.slot_attrs(o, s) & A_E) != 0
+}
+
+/// Own keys in spec order: indices ascending, strings in insertion order, then symbols.
+pub fn Vm.own_keys<H>(mut vm: Vm<H>, ov: Value, enum_only: bool, symbols: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if !ov.is_object() { return out }
+    let o = ov.index()
+    let oi = o.to_u64()
+    let kind = vm.heap.objs[oi].kind
+    if Vm.is_fn_kind(kind) { vm.materialize(o) }
+    let n: u64 = 0
+    if kind == K_ARRAY || kind == K_ARGS || kind == K_TYPED {
+        n = vm.heap.objs[oi].elems.len()
+    } else if kind == K_BOXED {
+        let p = Value { bits: vm.heap.objs[oi].a }
+        if p.is_string() { n = vm.str_len(p) }
+    }
+    for i in 0..n {
+        if (kind == K_ARRAY || kind == K_ARGS) && vm.heap.objs[oi].elems[i].is_hole() { continue }
+        out.push(vm.index_atom(i))
+    }
+    let sh = vm.heap.objs[oi].shape.to_u64()
+    let nk = vm.heap.shapes[sh].keys.len()
+    // integer keys stored as properties come first, ascending
+    let ints: Vec<u64> = []
+    for i in 0..nk {
+        let k = vm.heap.shapes[sh].keys[i]
+        if enum_only && (vm.heap.shapes[sh].attrs[i] & A_E) == 0 { continue }
+        let idx = vm.heap.atoms[k.to_u64()].idx
+        if idx >= 0 { ints.push((idx.to_u64() << 32) | k.to_u64()) }
+    }
+    if ints.len() > 0 {
+        ints.sort()
+        for x in ints { out.push((x & 0xFFFF_FFFF).to_u32()) }
+    }
+    if !enum_only && (kind == K_ARRAY || (kind == K_BOXED && n > 0)) { out.push(AT_LENGTH) }
+    for i in 0..nk {
+        let k = vm.heap.shapes[sh].keys[i]
+        if enum_only && (vm.heap.shapes[sh].attrs[i] & A_E) == 0 { continue }
+        if vm.heap.atoms[k.to_u64()].idx >= 0 || vm.heap.atoms[k.to_u64()].sym { continue }
+        out.push(k)
+    }
+    if symbols {
+        for i in 0..nk {
+            let k = vm.heap.shapes[sh].keys[i]
+            if enum_only && (vm.heap.shapes[sh].attrs[i] & A_E) == 0 { continue }
+            if vm.heap.atoms[k.to_u64()].sym { out.push(k) }
+        }
+    }
+    out
+}
+
+/// Atom for an array index.
+pub fn Vm.index_atom<H>(mut vm: Vm<H>, i: u64) -> u32 {
+    if i < 256 {
+        let s = vm.num_to_str(i.to_f64())
+        return vm.heap.atom_of_str(s.index())
+    }
+    let u: Vec<u16> = []
+    push_number(mut u, i.to_f64())
+    vm.heap.intern(u)
+}
+
+// ---------------------------------------------------------------- elements
+
+/// obj[key] for any value.
+pub fn Vm.get_elem<H>(mut vm: Vm<H>, ov: Value, k: Value) -> Value {
+    if ov.is_object() {
+        let oi = ov.index().to_u64()
+        let kind = vm.heap.objs[oi].kind
+        if (kind == K_ARRAY || kind == K_TYPED || kind == K_ARGS) && k.is_number() {
+            let x = k.as_num()
+            if x >= 0.0 && x < 4294967295.0 {
+                let i = x.to_u64()
+                if i.to_f64() == x {
+                    if i < vm.heap.objs[oi].elems.len() {
+                        let v = vm.heap.objs[oi].elems[i]
+                        if !v.is_hole() { return v }
+                    } else if kind == K_TYPED {
+                        return Value.undefined()
+                    }
+                }
+            }
+        }
+    } else if ov.is_string() && k.is_number() {
+        let i = num_index(k)
+        if i >= 0 && i.to_u64() < vm.str_len(ov) { return vm.char_at(ov, i.to_u64()) }
+    } else if ov.is_nullish() || ov.is_hole() {
+        let what = if ov.is_null() { "null" } else { "undefined" }
+        let kt = vm.to_str(k)
+        let _ = vm.type_error("Cannot read properties of $what (reading '$kt')")
+        return Value.undefined()
+    }
+    let key = vm.to_key(k)
+    if vm.has_exc { return Value.undefined() }
+    vm.get_value_prop(ov, key)
+}
+
+/// obj[key] = v in strict mode.
+pub fn Vm.set_elem<H>(mut vm: Vm<H>, ov: Value, k: Value, v: Value) {
+    vm.set_elem_mode(ov, k, v, true)
+}
+
+pub fn Vm.set_elem_mode<H>(mut vm: Vm<H>, ov: Value, k: Value, v: Value, strict: bool) {
+    if ov.is_object() && k.is_number() {
+        let oi = ov.index().to_u64()
+        let kind = vm.heap.objs[oi].kind
+        if kind == K_ARRAY && (vm.heap.objs[oi].flags & (F_FROZEN | F_NOEXT)) == 0 {
+            let x = k.as_num()
+            if x >= 0.0 && x < 4294967295.0 {
+                let i = x.to_u64()
+                if i.to_f64() == x {
+                    let n = vm.heap.objs[oi].elems.len()
+                    if i < n {
+                        vm.heap.objs[oi].elems[i] = v
+                        return
+                    }
+                    if i == n {
+                        vm.heap.objs[oi].elems.push(v)
+                        return
+                    }
+                }
+            }
+        } else if kind == K_TYPED {
+            let i = num_index(k)
+            if i >= 0 {
+                if i.to_u64() < vm.heap.objs[oi].elems.len() {
+                    let x = vm.to_number(v)
+                    vm.heap.objs[oi].elems[i.to_u64()] = Value.num(typed_coerce(vm.heap.objs[oi].b, x))
+                }
+                return
+            }
+        }
+    }
+    if ov.is_nullish() || ov.is_hole() {
+        let what = if ov.is_null() { "null" } else { "undefined" }
+        let kt = vm.to_str(k)
+        let _ = vm.type_error("Cannot set properties of $what (setting '$kt')")
+        return
+    }
+    let key = vm.to_key(k)
+    if vm.has_exc { return }
+    vm.set_value_prop(ov, key, v, strict)
+}
+
+// ---------------------------------------------------------------- descriptions
+
+pub fn Vm.type_name<H>(vm: Vm<H>, v: Value) -> str {
+    if v.is_string() { return "string" }
+    if v.is_number() { return "number" }
+    if v.is_bool() { return "boolean" }
+    if v.is_symbol() { return "symbol" }
+    if v.is_null() { return "null" }
+    if v.is_undefined() { return "undefined" }
+    "object"
+}
+
+/// Short text for error messages: #<Foo>, [object Array], or the primitive.
+pub fn Vm.describe_short<H>(mut vm: Vm<H>, v: Value) -> str {
+    if !v.is_object() {
+        if v.is_symbol() { return "Symbol(${vm.heap.atom_text(v.index())})" }
+        return vm.to_str(v)
+    }
+    let oi = v.index().to_u64()
+    if vm.heap.objs[oi].kind == K_ARRAY { return "[object Array]" }
+    let c = vm.constructor_name(v)
+    if c.len() > 0 { return "#<$c>" }
+    "#<Object>"
+}
+
+/// Name of the constructor of the object's prototype, or "".
+pub fn Vm.constructor_name<H>(mut vm: Vm<H>, v: Value) -> str {
+    let p = vm.heap.proto_of(v.index())
+    if !p.is_object() { return "" }
+    let c = vm.get_own_data(p, AT_CONSTRUCTOR)
+    if !c.is_object() { return "" }
+    let n = vm.get_own_data(c, AT_NAME)
+    if !n.is_string() { return "" }
+    vm.heap.str_text(n.index())
+}

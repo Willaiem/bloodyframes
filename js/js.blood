@@ -1,0 +1,4 @@
+namespace js
+
+/// JavaScript engine, see docs/web-engine.md.
+pub const VERSION: u64 = 0

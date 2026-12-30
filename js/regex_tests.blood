@@ -1,0 +1,48 @@
+namespace js
+
+priv fn rt16(s: str) -> Vec<u16> {
+    u16_of(s)
+}
+
+priv fn rt_exec(pat: str, flags: str, input: str, at: u64) -> Vec<i64> {
+    let caps: Vec<i64> = []
+    let re = regex_compile(rt16(pat), rt16(flags)) catch {
+        RegexError { .. } => return [-2],
+    }
+    if !re.exec(rt16(input), at, mut caps) {
+        return []
+    }
+    caps
+}
+
+test "regex film patterns" {
+    assert rt_exec("\\B(?=(\\d{3})+$)", "", "1234567", 0) == [1, 1, 4, 7]
+    assert rt_exec("[-+=.]*\\d+[.e\\-+]*\\d*[e\\-+]*\\d*", "g", "x -12.5e-3y", 0) == [2, 10]
+    assert rt_exec("^[+\\-=e\\s\\d]*\\d+[.\\d]*([a-z]*|%)\\s*$", "i", "+=20PX ", 0) == [0, 7, 4, 6]
+    assert rt_exec("#(?:[0-9a-f]{3,4}){1,2}\\b", "i", "c #ABCDEF", 0) == [2, 9]
+    assert rt_exec("rgba?\\(.+?\\)", "", "rgb(1,2) x)", 0) == [0, 8]
+}
+
+test "regex features" {
+    assert rt_exec("(?<=\\$)\\d+", "", "a $42", 0) == [3, 5]
+    assert rt_exec("(?<!\\$)\\b\\d+", "", "$1 22", 0) == [3, 5]
+    assert rt_exec("(a)|b", "", "b", 0) == [0, 1, -1, -1]
+    assert rt_exec("(?<x>a)\\k<x>", "", "zaa", 0) == [1, 3, 1, 2]
+    assert rt_exec("(a*)*b", "", "aab", 0) == [0, 3, 0, 2]
+    assert rt_exec("b", "y", "abc", 0) == []
+    assert rt_exec("b", "y", "abc", 1) == [1, 2]
+    assert rt_exec("\\p{Lu}+", "u", "abÁČd", 0) == [2, 4]
+    assert rt_exec("ß", "i", "SS", 0) == []
+    assert rt_exec("(", "", "", 0) == [-2]
+    assert rt_exec("a{2,1}", "", "", 0) == [-2]
+    assert rt_exec("\\p{Bogus}", "u", "", 0) == [-2]
+    assert rt_exec("a", "gg", "", 0) == [-2]
+}
+
+test "regex source text" {
+    let re = regex_compile(rt16("a/b[/]"), rt16("gi"))?
+    assert u16_eq(regex_source_text(re.source), rt16("a\\/b[/]"))
+    assert u16_eq(re.flags, rt16("gi"))
+    let empty = regex_compile(rt16(""), rt16(""))?
+    assert u16_eq(regex_source_text(empty.source), rt16("(?:)"))
+}

@@ -1,0 +1,72 @@
+length -> 16
+charAt -> ["e", ""]
+charCodeAt -> [72, 55357, 56832, NaN]
+codePointAt -> [128512, 56832]
+at -> [1, "H"]
+index -> "o"
+indexOf -> [4, -1, 0, 16, -1]
+lastIndexOf -> [4, 4, 16, 0]
+includes -> [true, false]
+startsWith -> [true, true]
+endsWith -> [true, true]
+slice -> ["Wörld! 😀", " 😀", "llo, Wörld! ", ""]
+substring -> ["llo", "He", "Wörld! 😀"]
+substr -> ["! ", "ell"]
+toUpperCase -> "HELLO, WÖRLD! 😀"
+toLowerCase -> "àéîõü σας i̇"
+upper special -> "STRASSE FI Ǆ"
+trim -> ["a b", "x", "x ", " x"]
+padStart -> ["005", "121abc", "abc"]
+padEnd -> ["5--", "xaba"]
+repeat -> ["ababab", ""]
+repeat negative -> throws RangeError
+split -> [["a", "b", "", "c"], ["a", "b", "c"], ["a", "b"], ["abc"], [""], []]
+split regex -> [["a", "b", "c"], ["a", "1", "b", "2", ""], ["t", "e", "s", "t"]]
+concat -> "a1null2,3"
+replace string -> "baa"
+replaceAll -> "a-a-a"
+replace regex g -> "x#y#z"
+replace patterns -> "Smith, John [John Smith] $ "
+replace named -> "01.05.2024"
+replace fn -> "a[114]b[234]"
+replace empty regex -> "-a-b-c-"
+replace $0 -> "a$0c"
+match -> ["1", "22", "333"]
+match no g -> ["a1", "a", "1", 1, "xa1b"]
+match null -> null
+matchAll -> ["1@0", "2@2"]
+search -> [3, -1]
+regex lastIndex -> [true, 1, true, 2, false, 0]
+sticky -> [true, 2, false]
+regex source flags -> ["a\/b", "gimsuy", "(?:)", "/x/g"]
+regex exec groups -> [1, "x", undefined, "x", 3]
+localeCompare basic -> [-1, 1, 0]
+compare operators -> [true, true, true, true, true]
+normalize -> [2, 1, 10]
+fromCharCode -> "HiA"
+fromCodePoint -> "😀A"
+fromCodePoint invalid -> throws RangeError
+raw -> "a\n2b"
+template -> "x1yz1,2[object Object]"
+String() -> ["null", "undefined", "123", "true", "1,2", "[object Object]", "Symbol(q)"]
+number to string -> ["0.30000000000000004", "1e+21", "1e-7", "0", "123456789012345680000", "9007199254740994"]
+toFixed -> ["1.00", "1.4", "1", "-2", "1e+21", "123.4560000000"]
+toPrecision -> ["123.5", "0.000012", "1.00e+21", "5"]
+toExponential -> ["1.23e+5", "0e+0", "1.500e-10"]
+toString radix -> ["ff", "-11111111", "0.1", "3.r", "5v1j4f4ds7c000"]
+Number() -> [0, 12, 31, 1000, NaN, NaN, 0, NaN, 0, 7, 1]
+parseFloat -> [3.14, 0.5, -0.0005, Infinity, NaN]
+parseInt -> [8, 31, 31, 35, -12, 9007199254740992, NaN]
+string iteration -> ["a", "😀", "b"]
+string spread length -> 3
+isWellFormed -> [true, false]
+toWellFormed -> 65533
+string object -> ["object", 2, true]
+string immutability -> "abc"
+encodeURIComponent -> "a%20b%26c%3Dd%2F%C3%A9%3F%F0%9F%98%80"
+encodeURI -> "http://x.y/a%20b?c=d#%C3%A9"
+decodeURIComponent -> "a bé"
+decodeURIComponent bad -> throws URIError
+escape -> "a%20b+%E9"
+string comparison eq -> [true, true, true, true, true, false]
+string plus number -> ["12", "12", 12, 2.5, 5, 0, 1, NaN]

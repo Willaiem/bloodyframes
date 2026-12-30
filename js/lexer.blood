@@ -1,0 +1,723 @@
+namespace js
+
+// Tokens. Punctuators have their own kinds from P_LBRACE on.
+pub const T_EOF: u8 = 0
+pub const T_IDENT: u8 = 1
+pub const T_NUM: u8 = 2
+pub const T_STR: u8 = 3
+pub const T_TEMPLATE: u8 = 4
+pub const T_REGEX: u8 = 5
+pub const T_PRIVATE: u8 = 6
+
+pub const P_LBRACE: u8 = 10
+pub const P_RBRACE: u8 = 11
+pub const P_LPAREN: u8 = 12
+pub const P_RPAREN: u8 = 13
+pub const P_LBRACK: u8 = 14
+pub const P_RBRACK: u8 = 15
+pub const P_DOT: u8 = 16
+pub const P_ELLIPSIS: u8 = 17
+pub const P_SEMI: u8 = 18
+pub const P_COMMA: u8 = 19
+pub const P_QUESTION: u8 = 20
+pub const P_QDOT: u8 = 21
+pub const P_COLON: u8 = 22
+pub const P_ARROW: u8 = 23
+pub const P_BANG: u8 = 24
+pub const P_TILDE: u8 = 25
+pub const P_INC: u8 = 26
+pub const P_DEC: u8 = 27
+// binary operators
+pub const P_LT: u8 = 30
+pub const P_GT: u8 = 31
+pub const P_LE: u8 = 32
+pub const P_GE: u8 = 33
+pub const P_EQ: u8 = 34
+pub const P_NE: u8 = 35
+pub const P_SEQ: u8 = 36
+pub const P_SNE: u8 = 37
+pub const P_PLUS: u8 = 38
+pub const P_MINUS: u8 = 39
+pub const P_STAR: u8 = 40
+pub const P_SLASH: u8 = 41
+pub const P_PERCENT: u8 = 42
+pub const P_STARSTAR: u8 = 43
+pub const P_SHL: u8 = 44
+pub const P_SAR: u8 = 45
+pub const P_SHR: u8 = 46
+pub const P_AMP: u8 = 47
+pub const P_PIPE: u8 = 48
+pub const P_CARET: u8 = 49
+pub const P_AND: u8 = 50
+pub const P_OR: u8 = 51
+pub const P_NULLISH: u8 = 52
+pub const P_INSTANCEOF: u8 = 53
+pub const P_IN: u8 = 54
+// assignment: P_ASSIGN, then compound forms at binary op + 40
+pub const P_ASSIGN: u8 = 60
+pub const ASSIGN_OFFSET: u8 = 40
+// P_PLUS + 40 = 78 (+=) ... P_NULLISH + 40 = 92 (??=)
+
+@derive(Copy)
+pub struct Tok {
+    pub kind: u8 = 0
+    pub start: u32 = 0
+    pub end: u32 = 0
+    /// A line terminator precedes the token.
+    pub nl: bool = false
+    pub num: f64 = 0.0
+    pub atom: u32 = 0
+    /// Raw text atom of a template piece.
+    pub raw: u32 = 0
+    /// An identifier written with escapes, or a string with legacy octal escapes.
+    pub esc: bool = false
+    /// A template piece that ends the template.
+    pub tail: bool = false
+}
+
+pub struct SyntaxErr {
+    pub msg: str
+    pub pos: u32
+}
+
+fn is_id_start_b(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
+}
+
+fn is_digit(d: u8) -> bool {
+    d >= '0' && d <= '9'
+}
+
+fn is_id_part_b(c: u8) -> bool {
+    is_id_start_b(c) || (c >= '0' && c <= '9')
+}
+
+fn hexval(c: u8) -> i64 {
+    if c >= '0' && c <= '9' { return (c - '0').to_i64() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_i64() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_i64() + 10 }
+    -1
+}
+
+/// UTF-8 decode at i: (code point, length).
+fn decode_at(s: [u8], i: u64) -> (u32, u64) {
+    let c = s[i]
+    if c < 0x80 { return (c.to_u32(), 1) }
+    let n = s.len()
+    if c >= 0xF0 && i + 3 < n {
+        return ((((c.to_u32() & 7) << 18) | ((s[i + 1].to_u32() & 63) << 12) | ((s[i + 2].to_u32() & 63) << 6) | (s[i + 3].to_u32() & 63)), 4)
+    }
+    if c >= 0xE0 && i + 2 < n {
+        return ((((c.to_u32() & 15) << 12) | ((s[i + 1].to_u32() & 63) << 6) | (s[i + 2].to_u32() & 63)), 3)
+    }
+    if c >= 0xC0 && i + 1 < n {
+        return ((((c.to_u32() & 31) << 6) | (s[i + 1].to_u32() & 63)), 2)
+    }
+    (0xFFFD, 1)
+}
+
+fn is_space_cp(c: u32) -> bool {
+    c == 0xA0 || c == 0xFEFF || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+fn is_line_cp(c: u32) -> bool {
+    c == 0x2028 || c == 0x2029
+}
+
+/// Skips white space and comments; true when a line terminator was crossed.
+fn Parser.skip_space(mut p: Parser) -> bool fails { SyntaxErr } {
+    let nl = false
+    let n = p.src.len()
+    while p.pos < n {
+        let c = p.src[p.pos]
+        if c == ' ' || c == '\t' || c == 11 || c == 12 {
+            p.pos += 1
+        } else if c == '\n' || c == '\r' {
+            nl = true
+            p.pos += 1
+        } else if c == '/' && p.pos + 1 < n && p.src[p.pos + 1] == '/' {
+            p.pos += 2
+            while p.pos < n && p.src[p.pos] != '\n' && p.src[p.pos] != '\r' {
+                if p.src[p.pos] >= 0x80 {
+                    let d = decode_at(p.src, p.pos)
+                    if is_line_cp(d.0) { break }
+                }
+                p.pos += 1
+            }
+        } else if c == '/' && p.pos + 1 < n && p.src[p.pos + 1] == '*' {
+            let at = p.pos
+            p.pos += 2
+            let closed = false
+            while p.pos + 1 < n {
+                let d = p.src[p.pos]
+                if d == '*' && p.src[p.pos + 1] == '/' {
+                    p.pos += 2
+                    closed = true
+                    break
+                }
+                if d == '\n' || d == '\r' { nl = true }
+                p.pos += 1
+            }
+            if !closed { fail SyntaxErr { msg: "unterminated comment", pos: at.to_u32() } }
+        } else if c >= 0x80 {
+            let d = decode_at(p.src, p.pos)
+            if is_space_cp(d.0) {
+                p.pos += d.1
+            } else if is_line_cp(d.0) {
+                nl = true
+                p.pos += d.1
+            } else {
+                break
+            }
+        } else if c == '#' && p.pos == 0 && n > 1 && p.src[1] == '!' {
+            while p.pos < n && p.src[p.pos] != '\n' { p.pos += 1 }
+        } else {
+            break
+        }
+    }
+    nl
+}
+
+/// Reads the next token into p.tok.
+pub fn Parser.next(mut p: Parser) fails { SyntaxErr } {
+    p.prev_end = p.tok.end
+    let nl = p.skip_space()?
+    let t = Tok { nl, start: p.pos.to_u32() }
+    let n = p.src.len()
+    if p.pos >= n {
+        t.kind = T_EOF
+        t.end = p.pos.to_u32()
+        p.tok = t
+        return
+    }
+    let c = p.src[p.pos]
+    if is_id_start_b(c) || c == '\\' || c >= 0x80 {
+        p.lex_ident(mut t)?
+        p.tok = t
+        return
+    }
+    if c >= '0' && c <= '9' || (c == '.' && p.pos + 1 < n && p.src[p.pos + 1] >= '0' && p.src[p.pos + 1] <= '9') {
+        p.lex_number(mut t)?
+        p.tok = t
+        return
+    }
+    if c == '"' || c == '\'' {
+        p.lex_string(mut t, c)?
+        p.tok = t
+        return
+    }
+    if c == '`' {
+        p.pos += 1
+        p.lex_template(mut t)?
+        p.tok = t
+        return
+    }
+    if c == '#' {
+        p.pos += 1
+        let s = p.pos
+        while p.pos < n && (is_id_part_b(p.src[p.pos]) || p.src[p.pos] >= 0x80) { p.pos += 1 }
+        let u = utf8_units_of(p.src[s..p.pos])
+        t.kind = T_PRIVATE
+        t.atom = p.h.intern(u)
+        t.end = p.pos.to_u32()
+        p.tok = t
+        return
+    }
+    t.kind = p.lex_punct()?
+    t.end = p.pos.to_u32()
+    p.tok = t
+}
+
+fn utf8_units_of(b: [u8]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(b.len())
+    utf8_push_units(mut out, b)
+    out
+}
+
+fn Parser.peek_byte(p: Parser, k: u64) -> u8 {
+    if p.pos + k < p.src.len() { p.src[p.pos + k] } else { 0 }
+}
+
+fn Parser.lex_punct(mut p: Parser) -> u8 fails { SyntaxErr } {
+    let c = p.src[p.pos]
+    let c1 = p.peek_byte(1)
+    let c2 = p.peek_byte(2)
+    let c3 = p.peek_byte(3)
+    let k: u8 = 0
+    let len: u64 = 1
+    if c == '{' { k = P_LBRACE }
+    else if c == '}' { k = P_RBRACE }
+    else if c == '(' { k = P_LPAREN }
+    else if c == ')' { k = P_RPAREN }
+    else if c == '[' { k = P_LBRACK }
+    else if c == ']' { k = P_RBRACK }
+    else if c == ';' { k = P_SEMI }
+    else if c == ',' { k = P_COMMA }
+    else if c == ':' { k = P_COLON }
+    else if c == '~' { k = P_TILDE }
+    else if c == '.' {
+        if c1 == '.' && c2 == '.' { k = P_ELLIPSIS
+            len = 3 } else { k = P_DOT }
+    } else if c == '?' {
+        if c1 == '?' {
+            if c2 == '=' { k = P_NULLISH + ASSIGN_OFFSET
+                len = 3 } else { k = P_NULLISH
+                len = 2 }
+        } else if c1 == '.' && !(c2 >= '0' && c2 <= '9') { k = P_QDOT
+            len = 2 }
+        else { k = P_QUESTION }
+    } else if c == '=' {
+        if c1 == '=' {
+            if c2 == '=' { k = P_SEQ
+                len = 3 } else { k = P_EQ
+                len = 2 }
+        } else if c1 == '>' { k = P_ARROW
+            len = 2 }
+        else { k = P_ASSIGN }
+    } else if c == '!' {
+        if c1 == '=' {
+            if c2 == '=' { k = P_SNE
+                len = 3 } else { k = P_NE
+                len = 2 }
+        } else { k = P_BANG }
+    } else if c == '<' {
+        if c1 == '<' {
+            if c2 == '=' { k = P_SHL + ASSIGN_OFFSET
+                len = 3 } else { k = P_SHL
+                len = 2 }
+        } else if c1 == '=' { k = P_LE
+            len = 2 }
+        else { k = P_LT }
+    } else if c == '>' {
+        if c1 == '>' {
+            if c2 == '>' {
+                if c3 == '=' { k = P_SHR + ASSIGN_OFFSET
+                    len = 4 } else { k = P_SHR
+                    len = 3 }
+            } else if c2 == '=' { k = P_SAR + ASSIGN_OFFSET
+                len = 3 }
+            else { k = P_SAR
+                len = 2 }
+        } else if c1 == '=' { k = P_GE
+            len = 2 }
+        else { k = P_GT }
+    } else if c == '+' {
+        if c1 == '+' { k = P_INC
+            len = 2 } else if c1 == '=' { k = P_PLUS + ASSIGN_OFFSET
+            len = 2 } else { k = P_PLUS }
+    } else if c == '-' {
+        if c1 == '-' { k = P_DEC
+            len = 2 } else if c1 == '=' { k = P_MINUS + ASSIGN_OFFSET
+            len = 2 } else { k = P_MINUS }
+    } else if c == '*' {
+        if c1 == '*' {
+            if c2 == '=' { k = P_STARSTAR + ASSIGN_OFFSET
+                len = 3 } else { k = P_STARSTAR
+                len = 2 }
+        } else if c1 == '=' { k = P_STAR + ASSIGN_OFFSET
+            len = 2 }
+        else { k = P_STAR }
+    } else if c == '/' {
+        if c1 == '=' { k = P_SLASH + ASSIGN_OFFSET
+            len = 2 } else { k = P_SLASH }
+    } else if c == '%' {
+        if c1 == '=' { k = P_PERCENT + ASSIGN_OFFSET
+            len = 2 } else { k = P_PERCENT }
+    } else if c == '&' {
+        if c1 == '&' {
+            if c2 == '=' { k = P_AND + ASSIGN_OFFSET
+                len = 3 } else { k = P_AND
+                len = 2 }
+        } else if c1 == '=' { k = P_AMP + ASSIGN_OFFSET
+            len = 2 }
+        else { k = P_AMP }
+    } else if c == '|' {
+        if c1 == '|' {
+            if c2 == '=' { k = P_OR + ASSIGN_OFFSET
+                len = 3 } else { k = P_OR
+                len = 2 }
+        } else if c1 == '=' { k = P_PIPE + ASSIGN_OFFSET
+            len = 2 }
+        else { k = P_PIPE }
+    } else if c == '^' {
+        if c1 == '=' { k = P_CARET + ASSIGN_OFFSET
+            len = 2 } else { k = P_CARET }
+    } else {
+        fail SyntaxErr { msg: "Invalid or unexpected token", pos: p.pos.to_u32() }
+    }
+    p.pos += len
+    k
+}
+
+fn Parser.lex_ident(mut p: Parser, mut t: Tok) fails { SyntaxErr } {
+    let n = p.src.len()
+    let s = p.pos
+    let simple = true
+    while p.pos < n {
+        let c = p.src[p.pos]
+        if is_id_part_b(c) {
+            p.pos += 1
+        } else if c == '\\' || c >= 0x80 {
+            simple = false
+            break
+        } else {
+            break
+        }
+    }
+    if simple {
+        let u = utf8_units_of(p.src[s..p.pos])
+        t.kind = T_IDENT
+        t.atom = p.h.intern(u)
+        t.end = p.pos.to_u32()
+        return
+    }
+    // slow path: escapes and non-ASCII letters
+    p.pos = s
+    let u: Vec<u16> = []
+    while p.pos < n {
+        let c = p.src[p.pos]
+        if is_id_part_b(c) {
+            u.push(c.to_u16())
+            p.pos += 1
+        } else if c == '\\' {
+            if p.peek_byte(1) != 'u' { fail SyntaxErr { msg: "Invalid or unexpected token", pos: p.pos.to_u32() } }
+            p.pos += 2
+            let cp = p.lex_unicode_escape()?
+            push_cp(mut u, cp)
+            t.esc = true
+        } else if c >= 0x80 {
+            let d = decode_at(p.src, p.pos)
+            if is_space_cp(d.0) || is_line_cp(d.0) { break }
+            push_cp(mut u, d.0)
+            p.pos += d.1
+        } else {
+            break
+        }
+    }
+    if u.len() == 0 { fail SyntaxErr { msg: "Invalid or unexpected token", pos: s.to_u32() } }
+    t.kind = T_IDENT
+    t.atom = p.h.intern(u)
+    t.end = p.pos.to_u32()
+}
+
+/// After `\u`: XXXX or {X..}.
+fn Parser.lex_unicode_escape(mut p: Parser) -> u32 fails { SyntaxErr } {
+    let at = p.pos.to_u32()
+    if p.peek_byte(0) == '{' {
+        p.pos += 1
+        let v: u32 = 0
+        let any = false
+        while p.pos < p.src.len() && p.src[p.pos] != '}' {
+            let h = hexval(p.src[p.pos])
+            if h < 0 { fail SyntaxErr { msg: "Invalid Unicode escape sequence", pos: at } }
+            v = v * 16 + h.to_u32()
+            if v > 0x10FFFF { fail SyntaxErr { msg: "Undefined Unicode code-point", pos: at } }
+            any = true
+            p.pos += 1
+        }
+        if !any || p.pos >= p.src.len() { fail SyntaxErr { msg: "Invalid Unicode escape sequence", pos: at } }
+        p.pos += 1
+        return v
+    }
+    let v: u32 = 0
+    for k in 0..4 {
+        let h = hexval(p.peek_byte(k))
+        if h < 0 { fail SyntaxErr { msg: "Invalid Unicode escape sequence", pos: at } }
+        v = v * 16 + h.to_u32()
+    }
+    p.pos += 4
+    v
+}
+
+fn Parser.lex_number(mut p: Parser, mut t: Tok) fails { SyntaxErr } {
+    let n = p.src.len()
+    let s = p.pos
+    let c = p.src[s]
+    let c1 = p.peek_byte(1)
+    t.kind = T_NUM
+    if c == '0' && (c1 == 'x' || c1 == 'X' || c1 == 'o' || c1 == 'O' || c1 == 'b' || c1 == 'B') {
+        let radix: f64 = 16.0
+        if c1 == 'o' || c1 == 'O' { radix = 8.0 }
+        if c1 == 'b' || c1 == 'B' { radix = 2.0 }
+        p.pos += 2
+        let v: f64 = 0.0
+        let any = false
+        while p.pos < n {
+            let d = p.src[p.pos]
+            if d == '_' {
+                p.pos += 1
+                continue
+            }
+            let h = hexval(d)
+            if h < 0 || h.to_f64() >= radix { break }
+            v = v * radix + h.to_f64()
+            any = true
+            p.pos += 1
+        }
+        if !any { fail SyntaxErr { msg: "Invalid or unexpected token", pos: s.to_u32() } }
+        t.num = v
+    } else if c == '0' && c1 >= '0' && c1 <= '9' {
+        // legacy octal, or decimal when an 8 or 9 appears
+        let e = p.pos + 1
+        let octal = true
+        while e < n && p.src[e] >= '0' && p.src[e] <= '9' {
+            if p.src[e] >= '8' { octal = false }
+            e += 1
+        }
+        if octal {
+            let v: f64 = 0.0
+            for i in (p.pos + 1)..e { v = v * 8.0 + (p.src[i] - '0').to_f64() }
+            p.pos = e
+            t.num = v
+        } else {
+            t.num = p.lex_decimal()?
+        }
+    } else {
+        t.num = p.lex_decimal()?
+    }
+    if p.pos < n && p.src[p.pos] == 'n' {
+        fail SyntaxErr { msg: "BigInt literals are not supported", pos: s.to_u32() }
+    }
+    if p.pos < n && (is_id_start_b(p.src[p.pos]) || (p.src[p.pos] >= '0' && p.src[p.pos] <= '9')) {
+        fail SyntaxErr { msg: "Invalid or unexpected token", pos: p.pos.to_u32() }
+    }
+    t.end = p.pos.to_u32()
+}
+
+fn Parser.lex_decimal(mut p: Parser) -> f64 fails { SyntaxErr } {
+    let n = p.src.len()
+    let text = std.bytes.Bytes.with_capacity(24)
+    while p.pos < n && (is_digit(p.src[p.pos]) || p.src[p.pos] == '_') {
+        if p.src[p.pos] != '_' { text.push_byte(p.src[p.pos]) }
+        p.pos += 1
+    }
+    if p.pos < n && p.src[p.pos] == '.' {
+        text.push_byte('.')
+        p.pos += 1
+        while p.pos < n && (is_digit(p.src[p.pos]) || p.src[p.pos] == '_') {
+            if p.src[p.pos] != '_' { text.push_byte(p.src[p.pos]) }
+            p.pos += 1
+        }
+    }
+    if p.pos < n && (p.src[p.pos] == 'e' || p.src[p.pos] == 'E') {
+        let save = p.pos
+        let e = std.bytes.Bytes.new()
+        e.push_byte('e')
+        p.pos += 1
+        if p.pos < n && (p.src[p.pos] == '+' || p.src[p.pos] == '-') {
+            e.push_byte(p.src[p.pos])
+            p.pos += 1
+        }
+        if p.pos < n && is_digit(p.src[p.pos]) {
+            while p.pos < n && is_digit(p.src[p.pos]) {
+                e.push_byte(p.src[p.pos])
+                p.pos += 1
+            }
+            text.push_bytes(e.view_of())
+        } else {
+            p.pos = save
+            fail SyntaxErr { msg: "Invalid or unexpected token", pos: save.to_u32() }
+        }
+    }
+    let units: Vec<u16> = []
+    for b in text.view_of() { units.push(b.to_u16()) }
+    parse_decimal_units(units)
+}
+
+/// Decimal text to the nearest double.
+pub fn parse_decimal_units(u: [u16]) -> f64 {
+    let v = num_from_text(u)
+    if v == v { return v }
+    // fallback while number.blood is incomplete
+    let s = units_utf8(u)
+    let t: str = if s.starts_with(".") { "0$s" } else { s }
+    std.num.parse_f64(t) ?? std.f64.NAN
+}
+
+fn Parser.lex_string(mut p: Parser, mut t: Tok, q: u8) fails { SyntaxErr } {
+    let n = p.src.len()
+    let s = p.pos
+    p.pos += 1
+    let u: Vec<u16> = []
+    loop {
+        if p.pos >= n { fail SyntaxErr { msg: "Invalid or unexpected token", pos: s.to_u32() } }
+        let c = p.src[p.pos]
+        if c == q {
+            p.pos += 1
+            break
+        }
+        if c == '\n' || c == '\r' { fail SyntaxErr { msg: "Invalid or unexpected token", pos: s.to_u32() } }
+        if c == '\\' {
+            p.pos += 1
+            let ok = p.lex_escape(mut u, false)?
+            if !ok { t.esc = true }
+        } else if c < 0x80 {
+            u.push(c.to_u16())
+            p.pos += 1
+        } else {
+            let d = decode_at(p.src, p.pos)
+            push_cp(mut u, d.0)
+            p.pos += d.1
+        }
+    }
+    t.kind = T_STR
+    t.atom = p.h.intern(u)
+    t.end = p.pos.to_u32()
+}
+
+/// After a backslash. False for a legacy octal escape (refused in strict code and templates).
+fn Parser.lex_escape(mut p: Parser, mut u: Vec<u16>, tmpl: bool) -> bool fails { SyntaxErr } {
+    let at = p.pos.to_u32()
+    if p.pos >= p.src.len() { fail SyntaxErr { msg: "Invalid or unexpected token", pos: at } }
+    let c = p.src[p.pos]
+    p.pos += 1
+    if c == 'n' { u.push(10) }
+    else if c == 't' { u.push(9) }
+    else if c == 'r' { u.push(13) }
+    else if c == 'b' { u.push(8) }
+    else if c == 'f' { u.push(12) }
+    else if c == 'v' { u.push(11) }
+    else if c == '\r' {
+        if p.peek_byte(0) == '\n' { p.pos += 1 }
+    } else if c == '\n' {
+    } else if c == 'x' {
+        let h1 = hexval(p.peek_byte(0))
+        let h2 = hexval(p.peek_byte(1))
+        if h1 < 0 || h2 < 0 { fail SyntaxErr { msg: "Invalid hexadecimal escape sequence", pos: at } }
+        u.push((h1 * 16 + h2).to_u16())
+        p.pos += 2
+    } else if c == 'u' {
+        let cp = p.lex_unicode_escape()?
+        push_cp(mut u, cp)
+    } else if c >= '0' && c <= '7' {
+        let next = p.peek_byte(0)
+        if c == '0' && !(next >= '0' && next <= '9') {
+            u.push(0)
+            return true
+        }
+        if tmpl { fail SyntaxErr { msg: "Octal escape sequences are not allowed in template strings", pos: at } }
+        let v: u32 = (c - '0').to_u32()
+        if p.peek_byte(0) >= '0' && p.peek_byte(0) <= '7' {
+            v = v * 8 + (p.peek_byte(0) - '0').to_u32()
+            p.pos += 1
+            if c <= '3' && p.peek_byte(0) >= '0' && p.peek_byte(0) <= '7' {
+                v = v * 8 + (p.peek_byte(0) - '0').to_u32()
+                p.pos += 1
+            }
+        }
+        u.push(v.to_u16())
+        return false
+    } else if c >= 0x80 {
+        p.pos -= 1
+        let d = decode_at(p.src, p.pos)
+        p.pos += d.1
+        if !is_line_cp(d.0) { push_cp(mut u, d.0) }
+    } else {
+        u.push(c.to_u16())
+    }
+    true
+}
+
+/// A template piece after ` or }: up to ${ or the closing `.
+pub fn Parser.lex_template(mut p: Parser, mut t: Tok) fails { SyntaxErr } {
+    let n = p.src.len()
+    let s = p.pos
+    let u: Vec<u16> = []
+    let raw: Vec<u16> = []
+    let bad = false
+    loop {
+        if p.pos >= n { fail SyntaxErr { msg: "Unterminated template literal", pos: s.to_u32() } }
+        let c = p.src[p.pos]
+        if c == '`' {
+            p.pos += 1
+            t.tail = true
+            break
+        }
+        if c == '$' && p.peek_byte(1) == '{' {
+            p.pos += 2
+            t.tail = false
+            break
+        }
+        if c == '\\' {
+            let es = p.pos
+            p.pos += 1
+            let r = try p.lex_escape(mut u, true)
+            if r.is_err() {
+                bad = true
+                p.pos = es + 2
+            }
+            // raw text keeps the escape as written
+            let piece = utf8_units_of(p.src[es..p.pos])
+            for x in piece { raw.push(x) }
+        } else if c == '\r' {
+            // CR and CRLF become LF in both cooked and raw
+            p.pos += 1
+            if p.peek_byte(0) == '\n' { p.pos += 1 }
+            u.push(10)
+            raw.push(10)
+        } else if c < 0x80 {
+            u.push(c.to_u16())
+            raw.push(c.to_u16())
+            p.pos += 1
+        } else {
+            let d = decode_at(p.src, p.pos)
+            push_cp(mut u, d.0)
+            push_cp(mut raw, d.0)
+            p.pos += d.1
+        }
+    }
+    t.kind = T_TEMPLATE
+    t.atom = if bad { NONE } else { p.h.intern(u) }
+    t.raw = p.h.intern(raw)
+    t.end = p.pos.to_u32()
+}
+
+/// Re-reads the current `/` or `/=` token as a regular expression literal.
+pub fn Parser.lex_regex(mut p: Parser) fails { SyntaxErr } {
+    let s = p.tok.start.to_u64()
+    p.pos = s + 1
+    let n = p.src.len()
+    let in_class = false
+    loop {
+        if p.pos >= n { fail SyntaxErr { msg: "Invalid regular expression: missing /", pos: s.to_u32() } }
+        let c = p.src[p.pos]
+        if c == '\n' || c == '\r' { fail SyntaxErr { msg: "Invalid regular expression: missing /", pos: s.to_u32() } }
+        if c == '\\' {
+            p.pos += 2
+            continue
+        }
+        if c == '[' { in_class = true }
+        else if c == ']' { in_class = false }
+        else if c == '/' && !in_class { break }
+        p.pos += 1
+    }
+    let body = utf8_units_of(p.src[(s + 1)..p.pos])
+    p.pos += 1
+    let fs = p.pos
+    while p.pos < n && is_id_part_b(p.src[p.pos]) { p.pos += 1 }
+    let flags = utf8_units_of(p.src[fs..p.pos])
+    p.tok.kind = T_REGEX
+    p.tok.atom = p.h.intern(body)
+    p.tok.raw = p.h.intern(flags)
+    p.tok.end = p.pos.to_u32()
+}
+
+/// Line and column (1-based, column in UTF-16 units) of a byte position.
+pub fn line_col(src: [u8], pos: u64) -> (u64, u64) {
+    let line: u64 = 1
+    let col: u64 = 1
+    let i: u64 = 0
+    let end = std.num.min(pos, src.len())
+    while i < end {
+        let c = src[i]
+        if c == '\n' {
+            line += 1
+            col = 1
+        } else if c < 0x80 || c >= 0xC0 {
+            col += 1
+            if c >= 0xF0 { col += 1 }
+        }
+        i += 1
+    }
+    (line, col)
+}

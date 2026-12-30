@@ -1,0 +1,306 @@
+namespace js
+
+// Small unsigned big integers for exact number printing and parsing. Limbs are u32, least
+// significant first, no trailing zero limbs (zero is the empty vector).
+
+priv fn big_trim(mut a: Vec<u32>) {
+    let n = a.len()
+    loop (k: u64 = n) {
+        if k == 0 || a[k - 1] != 0 {
+            a.truncate(k)
+            break
+        }
+        continue(k - 1)
+    }
+}
+
+priv fn big_from_u64(v: u64) -> Vec<u32> {
+    let a: Vec<u32> = []
+    if v != 0 {
+        a.push((v & 0xffffffff).to_u32())
+        if (v >> 32) != 0 {
+            a.push((v >> 32).to_u32())
+        }
+    }
+    a
+}
+
+priv fn big_is_zero(a: Vec<u32>) -> bool {
+    a.len() == 0
+}
+
+priv fn big_bits(a: Vec<u32>) -> u64 {
+    let n = a.len()
+    if n == 0 {
+        return 0
+    }
+    let top = a[n - 1].to_u64()
+    (n - 1) * 32 + 64 - std.u64.leading_zeros(top)
+}
+
+priv fn big_bit(a: Vec<u32>, i: u64) -> bool {
+    let w = i / 32
+    if w >= a.len() {
+        return false
+    }
+    ((a[w] >> (i % 32).to_u32()) & 1) != 0
+}
+
+/// Whether any of the bits below `i` is set.
+priv fn big_any_below(a: Vec<u32>, i: u64) -> bool {
+    let w = i / 32
+    for k in 0..std.num.min(w, a.len()) {
+        if a[k] != 0 {
+            return true
+        }
+    }
+    if w < a.len() {
+        let r = i % 32
+        if r > 0 {
+            let mask: u32 = ((1u64 << r) - 1).to_u32()
+            if (a[w] & mask) != 0 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn big_mul_small(mut a: Vec<u32>, m: u32) {
+    let carry: u64 = 0
+    for i in 0..a.len() {
+        let t = a[i].to_u64() * m.to_u64() + carry
+        a[i] = (t & 0xffffffff).to_u32()
+        carry = t >> 32
+    }
+    if carry != 0 {
+        a.push(carry.to_u32())
+    }
+    big_trim(mut a)
+}
+
+priv fn big_add_small(mut a: Vec<u32>, v: u32) {
+    let carry: u64 = v.to_u64()
+    let i: u64 = 0
+    while carry != 0 {
+        if i == a.len() {
+            a.push(0)
+        }
+        let t = a[i].to_u64() + carry
+        a[i] = (t & 0xffffffff).to_u32()
+        carry = t >> 32
+        i += 1
+    }
+}
+
+priv fn big_mul_pow10(mut a: Vec<u32>, n: u64) {
+    let k = n
+    while k >= 9 {
+        big_mul_small(mut a, 1000000000)
+        k -= 9
+    }
+    if k > 0 {
+        let p: u32 = 1
+        for _ in 0..k {
+            p *= 10
+        }
+        big_mul_small(mut a, p)
+    }
+}
+
+priv fn big_mul_pow5(mut a: Vec<u32>, n: u64) {
+    let k = n
+    while k >= 13 {
+        big_mul_small(mut a, 1220703125)
+        k -= 13
+    }
+    if k > 0 {
+        let p: u32 = 1
+        for _ in 0..k {
+            p *= 5
+        }
+        big_mul_small(mut a, p)
+    }
+}
+
+priv fn big_shl(mut a: Vec<u32>, n: u64) {
+    if a.len() == 0 || n == 0 {
+        return
+    }
+    let words = n / 32
+    let bits = (n % 32).to_u32()
+    if bits != 0 {
+        let carry: u32 = 0
+        for i in 0..a.len() {
+            let v = a[i]
+            a[i] = (v << bits) | carry
+            carry = v >> (32 - bits)
+        }
+        if carry != 0 {
+            a.push(carry)
+        }
+    }
+    if words > 0 {
+        let old = a.len()
+        for _ in 0..words {
+            a.push(0)
+        }
+        loop (i: u64 = old) {
+            if i == 0 {
+                break
+            }
+            a[i - 1 + words] = a[i - 1]
+            continue(i - 1)
+        }
+        for i in 0..words {
+            a[i] = 0
+        }
+    }
+}
+
+priv fn big_shr(mut a: Vec<u32>, n: u64) {
+    let words = n / 32
+    let bits = (n % 32).to_u32()
+    if words >= a.len() {
+        a.clear()
+        return
+    }
+    let len = a.len() - words
+    for i in 0..len {
+        let lo = a[i + words] >> bits
+        let hi: u32 = if bits != 0 && i + words + 1 < a.len() { a[i + words + 1] << (32 - bits) } else { 0 }
+        a[i] = lo | hi
+    }
+    a.truncate(len)
+    big_trim(mut a)
+}
+
+priv fn big_cmp(a: Vec<u32>, b: Vec<u32>) -> i64 {
+    if a.len() != b.len() {
+        return if a.len() < b.len() { -1 } else { 1 }
+    }
+    loop (i: u64 = a.len()) {
+        if i == 0 {
+            break 0
+        }
+        if a[i - 1] != b[i - 1] {
+            break if a[i - 1] < b[i - 1] { -1 } else { 1 }
+        }
+        continue(i - 1)
+    }
+}
+
+/// a -= b, needs a >= b.
+priv fn big_sub(mut a: Vec<u32>, b: Vec<u32>) {
+    let borrow: u64 = 0
+    for i in 0..a.len() {
+        let bv: u64 = if i < b.len() { b[i].to_u64() } else { 0 }
+        let av = a[i].to_u64()
+        let sub = bv + borrow
+        if av >= sub {
+            a[i] = (av - sub).to_u32()
+            borrow = 0
+        } else {
+            a[i] = (av + 0x100000000 - sub).to_u32()
+            borrow = 1
+        }
+    }
+    big_trim(mut a)
+}
+
+/// Divides `a` by small `d` in place and returns the remainder.
+priv fn big_divmod_small(mut a: Vec<u32>, d: u32) -> u32 {
+    let rem: u64 = 0
+    loop (i: u64 = a.len()) {
+        if i == 0 {
+            break
+        }
+        let cur = (rem << 32) | a[i - 1].to_u64()
+        a[i - 1] = (cur / d.to_u64()).to_u32()
+        rem = cur % d.to_u64()
+        continue(i - 1)
+    }
+    big_trim(mut a)
+    rem.to_u32()
+}
+
+/// q = a / b, a becomes the remainder. b must not be zero.
+priv fn big_divmod(mut a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+    let q: Vec<u32> = []
+    if big_cmp(a, b) < 0 {
+        return q
+    }
+    let shift = big_bits(a) - big_bits(b)
+    let d = b.clone()
+    big_shl(mut d, shift)
+    let words = shift / 32 + 1
+    for _ in 0..words {
+        q.push(0)
+    }
+    loop (s: u64 = shift + 1) {
+        if s == 0 {
+            break
+        }
+        let bit = s - 1
+        if big_cmp(a, d) >= 0 {
+            big_sub(mut a, d)
+            q[bit / 32] = q[bit / 32] | (1u32 << (bit % 32).to_u32())
+        }
+        big_shr(mut d, 1)
+        continue(s - 1)
+    }
+    big_trim(mut q)
+    q
+}
+
+/// Low 64 bits.
+priv fn big_low_u64(a: Vec<u32>) -> u64 {
+    let lo: u64 = if a.len() > 0 { a[0].to_u64() } else { 0 }
+    let hi: u64 = if a.len() > 1 { a[1].to_u64() } else { 0 }
+    lo | (hi << 32)
+}
+
+/// Appends the decimal digits of `a` (ASCII) to `out`; "0" for zero.
+priv fn big_push_decimal(mut out: Vec<u8>, a: Vec<u32>) {
+    if a.len() == 0 {
+        out.push('0')
+        return
+    }
+    let t = a.clone()
+    let chunks: Vec<u32> = []
+    while t.len() > 0 {
+        chunks.push(big_divmod_small(mut t, 1000000000))
+    }
+    let n = chunks.len()
+    loop (i: u64 = n) {
+        if i == 0 {
+            break
+        }
+        let c = chunks[i - 1]
+        if i == n {
+            push_u64_ascii(mut out, c.to_u64())
+        } else {
+            let p: u32 = 100000000
+            while p > 0 {
+                out.push(((c / p) % 10).to_u8() + '0')
+                p /= 10
+            }
+        }
+        continue(i - 1)
+    }
+}
+
+priv fn push_u64_ascii(mut out: Vec<u8>, v: u64) {
+    if v == 0 {
+        out.push('0')
+        return
+    }
+    let p: u64 = 1
+    while p <= v / 10 {
+        p *= 10
+    }
+    while p > 0 {
+        out.push(((v / p) % 10).to_u8() + '0')
+        p /= 10
+    }
+}

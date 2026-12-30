@@ -1,0 +1,86 @@
+stringify primitives -> ["1", ""a\"b\\c\n"", "null", "true", undefined]
+stringify numbers -> "[0.1,0,1e+21,1e-7,null,null,null,5e-324,9007199254740992]"
+stringify object -> "{"b":1,"a":[1,"x",null],"c":{}}"
+stringify array with undefined -> "[null,null,null]"
+stringify indent number -> "{
+  "a": [
+    1,
+    {
+      "b": 2
+    }
+  ],
+  "c": [],
+  "d": {}
+}"
+stringify indent string -> "[
+--1,
+--[
+----2
+--]
+]"
+stringify indent clamp -> "{
+          "a": 1
+}"
+stringify replacer array -> "{"a":1,"c":{"a":3}}"
+stringify replacer fn -> "{"a":10,"b":"x","c":[10,20]}"
+stringify replacer this -> "{"a":"object"}"
+stringify toJSON -> "{"t":"key:t"}"
+stringify Date -> ""2020-01-02T03:04:05.006Z""
+stringify unicode -> ""é😀 \u0007\ud800""
+stringify control -> ""\b\f\n\r\t\u0000\u001f""
+stringify key escapes -> "{"a\"b":1,"é":2}"
+stringify Map Set -> "[{},{}]"
+stringify boxed -> "[3,"s",false]"
+stringify cycle throws -> throws TypeError
+stringify BigInt throws -> throws TypeError
+stringify integer keys order -> "{"0":4,"1":2,"b":1,"a":3}"
+stringify nested empty -> "{
+ "a": [
+  [],
+  {}
+ ],
+ "b": [
+  {}
+ ]
+}"
+stringify sparse -> "[1,null,3]"
+stringify getter -> "{"g":7}"
+stringify negative zero key -> "{"0":1}"
+parse basic -> {a: [1, 2, {b: null}], c: "xA
+", d: -1500, e: true}
+parse whitespace -> [1, 2]
+parse duplicate key last wins -> {a: 2}
+parse key order -> ["1", "2", "b", "a"]
+parse numbers -> [0, -0, Infinity, 1.2345678901234568e+29, 0.1, 0.01, 5e-324]
+parse string escapes -> ""\/
+	é😀"
+parse reviver -> {a: 101, b: {c: 102}}
+parse reviver delete -> {b: 2}
+parse reviver order -> ["0", "b", "1", "a", "c", ""]
+parse bad "" -> throws SyntaxError
+parse bad "{" -> throws SyntaxError
+parse bad "[1,]" -> throws SyntaxError
+parse bad "{\"a\":1,}" -> throws SyntaxError
+parse bad "{'a':1}" -> throws SyntaxError
+parse bad "01" -> throws SyntaxError
+parse bad "1." -> throws SyntaxError
+parse bad ".5" -> throws SyntaxError
+parse bad "+1" -> throws SyntaxError
+parse bad "NaN" -> throws SyntaxError
+parse bad "undefined" -> throws SyntaxError
+parse bad "\"\t\"" -> throws SyntaxError
+parse bad "\"\\x41\"" -> throws SyntaxError
+parse bad "[1 2]" -> throws SyntaxError
+parse bad "{\"a\" 1}" -> throws SyntaxError
+parse bad "tru" -> throws SyntaxError
+parse bad "nul" -> throws SyntaxError
+parse bad "\"abc" -> throws SyntaxError
+parse bad "1 2" -> throws SyntaxError
+parse bad " 1" -> throws SyntaxError
+parse bad "-" -> throws SyntaxError
+parse bad "1e" -> throws SyntaxError
+parse bad "\"\\u12\"" -> throws SyntaxError
+parse proto key -> [["__proto__"], undefined]
+round trip float -> [0.1, 0.3333333333333333, 123.456, 1e-10, 9007199254740992]
+round trip deep -> true
+stringify big array -> "[0,0.5,1,1.5,2,2.5,3,3.5,4,4.5,5,5.5,6,6.5,7,7.5,8,8.5,9,9.5]"

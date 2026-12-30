@@ -1,0 +1,83 @@
+namespace js
+
+// Optional VM profile: time in natives and compiling, bytecodes per JS function.
+// Off unless VM_PROF is true (a constant, so the checks compile away).
+
+pub const VM_PROF: bool = false
+/// Also count bytecodes (slow).
+pub const VM_PROF_OPS: bool = false
+
+pub struct Prof {
+    pub compile_ns: u64 = 0
+    pub compiles: u64 = 0
+    /// by native id: inclusive time, calls, name atom
+    pub nat_ns: Map<u64, u64> = Map.new()
+    pub nat_n: Map<u64, u64> = Map.new()
+    pub nat_name: Map<u64, u32> = Map.new()
+    /// bytecodes run per function id and per opcode
+    pub fn_ops: Vec<u64> = []
+    pub op_n: Vec<u64> = []
+    /// runs per code index
+    pub pc_n: Vec<u64> = []
+}
+
+pub fn Vm.prof_op<H>(mut vm: Vm<H>, fr: u64, op: u64, pc: u64) {
+    while vm.prof.pc_n.len() <= pc { vm.prof.pc_n.push(0) }
+    vm.prof.pc_n[pc] += 1
+    let f = vm.frames[fr].func.to_u64()
+    while vm.prof.fn_ops.len() <= f { vm.prof.fn_ops.push(0) }
+    vm.prof.fn_ops[f] += 1
+    while vm.prof.op_n.len() <= op { vm.prof.op_n.push(0) }
+    vm.prof.op_n[op] += 1
+}
+
+pub fn Vm.prof_native<H>(mut vm: Vm<H>, f: Value, id: u64, ns: u64) {
+    let t = vm.prof.nat_ns.lookup(id) ?? 0
+    vm.prof.nat_ns.insert(id, t + ns)
+    let n = vm.prof.nat_n.lookup(id) ?? 0
+    vm.prof.nat_n.insert(id, n + 1)
+    if n == 0 { vm.prof.nat_name.insert(id, (vm.heap.objs[f.index().to_u64()].b >> 32).to_u32()) }
+}
+
+/// The profile as text, biggest first, per `per` (e.g. frames).
+pub fn Vm.prof_report<H>(mut vm: Vm<H>, per: u64) -> str {
+    let d = if per == 0 { 1 } else { per }
+    let out = "compile: ${vm.prof.compiles / d} scripts, ${vm.prof.compile_ns / d / 1000} us\n"
+    let rows: Vec<(u64, u64)> = []
+    vm.prof.nat_ns.for_each { k, v => rows.push((v, k)) }
+    rows.sort_by { a, b => if a.0 > b.0 { Ordering.Less } else if a.0 < b.0 { Ordering.Greater } else { Ordering.Equal } }
+    let shown: u64 = 0
+    for r in rows {
+        if shown >= 25 { break }
+        shown += 1
+        let name = vm.heap.atom_text(vm.prof.nat_name.lookup(r.1) ?? 0)
+        let n = vm.prof.nat_n.lookup(r.1) ?? 0
+        out.push("native ${name} (${r.1}): ${r.0 / d} ns, ${n / d} calls\n")
+    }
+    let fr: Vec<(u64, u64)> = []
+    for i in 0..vm.prof.fn_ops.len() { if vm.prof.fn_ops[i] > 0 { fr.push((vm.prof.fn_ops[i], i)) } }
+    fr.sort_by { a, b => if a.0 > b.0 { Ordering.Less } else if a.0 < b.0 { Ordering.Greater } else { Ordering.Equal } }
+    shown = 0
+    let total: u64 = 0
+    for r in fr { total += r.0 }
+    out.push("bytecodes: ${total / d}\n")
+    for r in fr {
+        if shown >= 30 { break }
+        shown += 1
+        let f = r.1
+        let name = vm.heap.atom_text(vm.prog.funcs[f].name)
+        let file = vm.prog.funcs[f].file.to_u64()
+        let fname = if file < vm.prog.files.len() { vm.prog.files[file].name.clone() } else { "?" }
+        out.push("fn ${name} ${fname}@${vm.prog.funcs[f].pos}: ${r.0 / d} ops\n")
+    }
+    let orow: Vec<(u64, u64)> = []
+    for i in 0..vm.prof.op_n.len() { if vm.prof.op_n[i] > 0 { orow.push((vm.prof.op_n[i], i)) } }
+    orow.sort_by { a, b => if a.0 > b.0 { Ordering.Less } else if a.0 < b.0 { Ordering.Greater } else { Ordering.Equal } }
+    shown = 0
+    for r in orow {
+        if shown >= 30 { break }
+        shown += 1
+        out.push("op ${r.1}: ${r.0 / d}\n")
+    }
+    out
+}

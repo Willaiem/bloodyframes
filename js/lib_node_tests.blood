@@ -1,0 +1,360 @@
+namespace js
+
+// Checks the js-lib functions against cases recorded with node (.ref/js-lib/cases_*.txt,
+// made by .ref/js-lib/gen_*.mjs). Strings are hex UTF-16 units ("-" for empty), numbers hex
+// bits. Skipped when the case files are missing.
+
+priv fn lnt_hexval(c: u8) -> u64 {
+    if c >= '0' && c <= '9' {
+        (c - '0').to_u64()
+    } else if c >= 'a' && c <= 'f' {
+        (c - 'a').to_u64() + 10
+    } else {
+        (c - 'A').to_u64() + 10
+    }
+}
+
+priv fn lnt_u64(s: str) -> u64 {
+    let v: u64 = 0
+    for i in 0..s.len() {
+        v = (v << 4) | lnt_hexval(s.byte(i))
+    }
+    v
+}
+
+priv fn lnt_f64(s: str) -> f64 {
+    std.f64.from_bits(lnt_u64(s))
+}
+
+priv fn lnt_text(s: str) -> Vec<u16> {
+    let v: Vec<u16> = []
+    if s == "-" {
+        return v
+    }
+    let i: u64 = 0
+    while i + 4 <= s.len() {
+        let x = (lnt_hexval(s.byte(i)) << 12) | (lnt_hexval(s.byte(i + 1)) << 8) | (lnt_hexval(s.byte(i + 2)) << 4) | lnt_hexval(s.byte(i + 3))
+        v.push(x.to_u16())
+        i += 4
+    }
+    v
+}
+
+priv fn lnt_dec(s: str) -> i64 {
+    let neg = s.len() > 0 && s.byte(0) == '-'
+    let v: i64 = 0
+    for i in (if neg { 1u64 } else { 0u64 })..s.len() {
+        v = v * 10 + (s.byte(i) - '0').to_i64()
+    }
+    if neg { -v } else { v }
+}
+
+priv fn lnt_same(a: f64, b: f64) -> bool {
+    if a != a && b != b {
+        return true
+    }
+    a.to_bits() == b.to_bits()
+}
+
+priv fn lnt_str16(s: str) -> Vec<u16> {
+    let v: Vec<u16> = []
+    for i in 0..s.len() {
+        v.push(s.byte(i).to_u16())
+    }
+    v
+}
+
+priv fn lnt_read(name: str) -> str needs { std.sys.Fs } {
+    let paths = ["../.ref/js-lib/", ".ref/js-lib/", "../../.ref/js-lib/", "../", ""]
+    for p in paths {
+        let full = "$p$name"
+        if std.sys.Fs.exists(full) ?? false {
+            return std.sys.Fs.read_text(full) ?? ""
+        }
+    }
+    ""
+}
+
+/// Runs one number case; returns true when it agrees.
+priv fn lnt_num_case(f: Vec<str>) -> bool {
+    let op = f[0]
+    if op == "tostr" {
+        let out: Vec<u16> = []
+        num_push(mut out, lnt_f64(f[1]))
+        return u16_eq(out, lnt_text(f[2]))
+    }
+    if op == "radix" {
+        let r = num_to_radix(lnt_f64(f[1]), lnt_dec(f[2]).to_u32()) ?? "?"
+        return u16_eq(lnt_str16(r), lnt_text(f[3]))
+    }
+    if op == "fixed" {
+        let r = num_to_fixed(lnt_f64(f[1]), lnt_dec(f[2])) ?? "?"
+        return u16_eq(lnt_str16(r), lnt_text(f[3]))
+    }
+    if op == "prec" {
+        let r = num_to_precision(lnt_f64(f[1]), lnt_dec(f[2])) ?? "?"
+        return u16_eq(lnt_str16(r), lnt_text(f[3]))
+    }
+    if op == "expo" {
+        let r = num_to_exponential(lnt_f64(f[1]), lnt_dec(f[2])) ?? "?"
+        return u16_eq(lnt_str16(r), lnt_text(f[3]))
+    }
+    if op == "int32" {
+        return num_to_int32(lnt_f64(f[1])).to_i64() == lnt_dec(f[2])
+    }
+    if op == "uint32" {
+        return num_to_uint32(lnt_f64(f[1])).to_i64() == lnt_dec(f[2])
+    }
+    if op == "round" {
+        return lnt_same(math_round(lnt_f64(f[1])), lnt_f64(f[2]))
+    }
+    if op == "fround" {
+        return lnt_same(math_fround(lnt_f64(f[1])), lnt_f64(f[2]))
+    }
+    if op == "clz32" {
+        return lnt_same(math_clz32(lnt_f64(f[1])), lnt_f64(f[2]))
+    }
+    if op == "num" {
+        return lnt_same(num_from_text(lnt_text(f[1])), lnt_f64(f[2]))
+    }
+    if op == "pfloat" {
+        return lnt_same(num_parse_float(lnt_text(f[1])), lnt_f64(f[2]))
+    }
+    if op == "pint" {
+        return lnt_same(num_parse_int(lnt_text(f[1]), lnt_dec(f[2]).to_i32()), lnt_f64(f[3]))
+    }
+    if op == "lit" {
+        let t = lnt_text(f[1])
+        let b: Vec<u8> = []
+        for u in t {
+            b.push(u.to_u8())
+        }
+        let r = num_scan_literal(b, 0)
+        if f[2] == "err" {
+            return r.kind != 0 || r.end != b.len()
+        }
+        return (r.kind == 0 || r.kind == 3) && r.end == b.len() && lnt_same(r.value, lnt_f64(f[2]))
+    }
+    let x = lnt_f64(f[1])
+    if f.len() == 3 {
+        let want = lnt_f64(f[2])
+        let got = lnt_math1(op, x)
+        return lnt_same(got, want)
+    }
+    let y = lnt_f64(f[2])
+    let want = lnt_f64(f[3])
+    let xs = [x, y]
+    let got = if op == "rem" {
+        num_rem(x, y)
+    } else if op == "imul" {
+        math_imul(x, y)
+    } else if op == "hypot" {
+        math_hypot(xs)
+    } else if op == "max" {
+        math_max(xs)
+    } else if op == "min" {
+        math_min(xs)
+    } else if op == "pow" || op == "powtie" {
+        math_pow(x, y)
+    } else if op == "atan2" {
+        math_atan2(x, y)
+    } else {
+        std.f64.NAN
+    }
+    if op == "powtie" {
+        // Exact halfway integer powers: node's C library picks either neighbour.
+        let a = std.f64.to_bits(got)
+        let b = std.f64.to_bits(want)
+        return a == b || a + 1 == b || b + 1 == a
+    }
+    lnt_same(got, want)
+}
+
+priv fn lnt_math1(op: str, x: f64) -> f64 {
+    if op == "sin" { return math_sin(x) }
+    if op == "cos" { return math_cos(x) }
+    if op == "tan" { return math_tan(x) }
+    if op == "asin" { return math_asin(x) }
+    if op == "acos" { return math_acos(x) }
+    if op == "atan" { return math_atan(x) }
+    if op == "exp" { return math_exp(x) }
+    if op == "log" { return math_log(x) }
+    if op == "log1p" { return math_log1p(x) }
+    if op == "log2" { return math_log2(x) }
+    if op == "log10" { return math_log10(x) }
+    if op == "expm1" { return math_expm1(x) }
+    if op == "sinh" { return math_sinh(x) }
+    if op == "cosh" { return math_cosh(x) }
+    if op == "tanh" { return math_tanh(x) }
+    if op == "asinh" { return math_asinh(x) }
+    if op == "acosh" { return math_acosh(x) }
+    if op == "atanh" { return math_atanh(x) }
+    if op == "cbrt" { return math_cbrt(x) }
+    std.f64.NAN
+}
+
+priv fn lnt_run(text: str, which: str) -> u64 needs { std.sys.Stdio } {
+    let bad: u64 = 0
+    let total: u64 = 0
+    let shown: Map<str, u64> = Map.new()
+    for line in text.lines() {
+        if line.len() == 0 {
+            continue
+        }
+        let f = line.split("\t")
+        total += 1
+        let ok = if which == "num" { lnt_num_case(f) } else if which == "uni" { lnt_uni_case(f) } else { lnt_re_case(f) }
+        if !ok {
+            bad += 1
+            let c = shown.lookup(f[0]) ?? 0
+            if c < 4 {
+                std.sys.Stdio.eprintln("mismatch: $line")
+            }
+            shown.insert(f[0].clone(), c + 1)
+        }
+    }
+    shown.for_each { k, v => std.sys.Stdio.eprintln("  $k: $v") }
+    std.sys.Stdio.eprintln("$which: $total cases, $bad mismatches")
+    bad
+}
+
+test "number cases agree with node" {
+    provide { std.sys.Host } {
+        let text = lnt_read("cases_num.txt")
+        assert lnt_run(text, "num") == 0
+    }
+}
+
+priv fn lnt_bytes(s: str) -> Vec<u8> {
+    let v: Vec<u8> = []
+    if s == "-" {
+        return v
+    }
+    let i: u64 = 0
+    while i + 2 <= s.len() {
+        v.push(((lnt_hexval(s.byte(i)) << 4) | lnt_hexval(s.byte(i + 1))).to_u8())
+        i += 2
+    }
+    v
+}
+
+priv fn lnt_bits(c0: u64, want: str, which: u8) -> bool {
+    for k in 0..64 {
+        let c = (c0 + k).to_u32()
+        let got = if which == 0 { uni_is_space(c) } else if which == 1 { uni_is_id_start(c) } else { uni_is_id_part(c) }
+        if got != (want.byte(k) == '1') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn lnt_uni_case(f: Vec<str>) -> bool {
+    let op = f[0]
+    if op == "upper" {
+        return u16_eq(uni_to_upper(lnt_text(f[1])), lnt_text(f[2]))
+    }
+    if op == "lower" {
+        return u16_eq(uni_to_lower(lnt_text(f[1])), lnt_text(f[2]))
+    }
+    if op == "space" {
+        return lnt_bits(lnt_u64(f[1]), f[2], 0)
+    }
+    if op == "idstart" {
+        return lnt_bits(lnt_u64(f[1]), f[2], 1)
+    }
+    if op == "idpart" {
+        return lnt_bits(lnt_u64(f[1]), f[2], 2)
+    }
+    if op == "nfc" {
+        return u16_eq(uni_normalize(lnt_text(f[1]), NormForm.Nfc), lnt_text(f[2]))
+    }
+    if op == "nfd" {
+        return u16_eq(uni_normalize(lnt_text(f[1]), NormForm.Nfd), lnt_text(f[2]))
+    }
+    if op == "index" || op == "lastindex" {
+        let h = lnt_text(f[1])
+        let n = lnt_text(f[2])
+        let from = lnt_dec(f[3])
+        let want = lnt_dec(f[4])
+        if op == "index" {
+            let fr: u64 = if from < 0 { 0 } else { from.to_u64() }
+            return u16_index_of(h, n, fr) == want
+        }
+        let fr: u64 = if from < 0 { 0 } else { from.to_u64() }
+        return u16_last_index_of(h, n, fr) == want
+    }
+    if op == "utf8" {
+        let b = std.bytes.Bytes.new()
+        utf16_push_utf8(mut b, lnt_text(f[1]))
+        let want = lnt_bytes(f[2])
+        let got = std.bytes.Bytes.into_vec(move b)
+        if got.len() != want.len() {
+            return false
+        }
+        for i in 0..got.len() {
+            if got[i] != want[i] {
+                return false
+            }
+        }
+        return true
+    }
+    if op == "utf16" {
+        return u16_eq(utf8_to_utf16(lnt_bytes(f[1])), lnt_text(f[2]))
+    }
+    if op == "trim" {
+        let t = lnt_text(f[1])
+        let a = u16_trim_bounds(t, true, true)
+        let b = u16_trim_bounds(t, true, false)
+        let c = u16_trim_bounds(t, false, true)
+        return u16_eq(t[a.0..a.1], lnt_text(f[2])) && u16_eq(t[b.0..b.1], lnt_text(f[3])) && u16_eq(t[c.0..c.1], lnt_text(f[4]))
+    }
+    false
+}
+
+test "unicode cases agree with node" {
+    provide { std.sys.Host } {
+        let text = lnt_read("cases_uni.txt")
+        assert lnt_run(text, "uni") == 0
+    }
+}
+
+priv fn lnt_re_case(f: Vec<str>) -> bool {
+    let pat = lnt_text(f[1])
+    let flags = lnt_text(f[2])
+    let input = lnt_text(f[3])
+    let at = lnt_dec(f[4]).to_u64()
+    let want = f[5]
+    let re = try regex_compile(pat, flags)
+    match move re {
+        .Err(_) => want == "err",
+        .Ok(r) => {
+            if want == "err" {
+                return false
+            }
+            let rx = r
+            let caps: Vec<i64> = []
+            let ok = rx.exec(input, at, mut caps)
+            if !ok {
+                return want == "null"
+            }
+            let got: str = ""
+            let k: u64 = 0
+            while k < caps.len() {
+                if k > 0 {
+                    got.push(",")
+                }
+                got.push("${caps[k]}:${caps[k + 1]}")
+                k += 2
+            }
+            got == want
+        },
+    }
+}
+
+test "regex cases agree with node" {
+    provide { std.sys.Host } {
+        let text = lnt_read("cases_re.txt")
+        assert lnt_run(text, "re") == 0
+    }
+}

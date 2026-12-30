@@ -1,0 +1,92 @@
+namespace js
+
+// NaN-boxed values. A number is its f64 bits. Everything else has the top 16 bits
+// 0xFFF9 to 0xFFFC, above every NaN the FPU makes (0x7FF8.. and 0xFFF8..).
+
+pub const NUM_LIMIT: u64 = 0xFFF9_0000_0000_0000
+pub const TAG_SPECIAL: u64 = 0xFFF9_0000_0000_0000
+pub const TAG_STR: u64 = 0xFFFA_0000_0000_0000
+pub const TAG_OBJ: u64 = 0xFFFB_0000_0000_0000
+pub const TAG_SYM: u64 = 0xFFFC_0000_0000_0000
+pub const TAG_MASK: u64 = 0xFFFF_0000_0000_0000
+pub const PAYLOAD: u64 = 0x0000_FFFF_FFFF_FFFF
+
+pub const V_UNDEF: u64 = 0xFFF9_0000_0000_0000
+pub const V_NULL: u64 = 0xFFF9_0000_0000_0001
+pub const V_FALSE: u64 = 0xFFF9_0000_0000_0002
+pub const V_TRUE: u64 = 0xFFF9_0000_0000_0003
+/// Uninitialized binding (TDZ), array hole, missing.
+pub const V_HOLE: u64 = 0xFFF9_0000_0000_0004
+pub const V_NAN: u64 = 0x7FF8_0000_0000_0000
+
+pub const NONE: u32 = 0xFFFF_FFFF
+
+/// A JavaScript value.
+@derive(Copy, Eq)
+pub struct Value {
+    pub bits: u64
+}
+
+pub fn Value.undefined() -> Value { Value { bits: V_UNDEF } }
+pub fn Value.null() -> Value { Value { bits: V_NULL } }
+pub fn Value.hole() -> Value { Value { bits: V_HOLE } }
+pub fn Value.of_bool(b: bool) -> Value { if b { Value { bits: V_TRUE } } else { Value { bits: V_FALSE } } }
+
+pub fn Value.num(x: f64) -> Value {
+    let b = x.to_bits()
+    if b >= NUM_LIMIT { Value { bits: V_NAN } } else { Value { bits: b } }
+}
+
+pub fn Value.str_ref(i: u32) -> Value { Value { bits: TAG_STR | i.to_u64() } }
+pub fn Value.obj_ref(i: u32) -> Value { Value { bits: TAG_OBJ | i.to_u64() } }
+pub fn Value.sym_ref(atom: u32) -> Value { Value { bits: TAG_SYM | atom.to_u64() } }
+
+pub fn Value.is_undefined(v: Value) -> bool { v.bits == V_UNDEF }
+pub fn Value.is_null(v: Value) -> bool { v.bits == V_NULL }
+pub fn Value.is_nullish(v: Value) -> bool { v.bits == V_UNDEF || v.bits == V_NULL }
+pub fn Value.is_hole(v: Value) -> bool { v.bits == V_HOLE }
+pub fn Value.is_bool(v: Value) -> bool { v.bits == V_TRUE || v.bits == V_FALSE }
+pub fn Value.is_number(v: Value) -> bool { v.bits < NUM_LIMIT }
+pub fn Value.is_string(v: Value) -> bool { (v.bits & TAG_MASK) == TAG_STR }
+pub fn Value.is_object(v: Value) -> bool { (v.bits & TAG_MASK) == TAG_OBJ }
+pub fn Value.is_symbol(v: Value) -> bool { (v.bits & TAG_MASK) == TAG_SYM }
+pub fn Value.as_num(v: Value) -> f64 { std.f64.from_bits(v.bits) }
+pub fn Value.as_bool(v: Value) -> bool { v.bits == V_TRUE }
+/// Index of the string, object or symbol atom.
+pub fn Value.index(v: Value) -> u32 { (v.bits & 0xFFFF_FFFF).to_u32() }
+
+/// Where the arguments of a native call lie on the VM stack.
+@derive(Copy)
+pub struct Args {
+    pub base: u64
+    pub count: u64
+}
+
+pub fn Args.len(a: Args) -> u64 { a.count }
+
+/// A key into the property tables: an interned string or a symbol.
+@derive(Copy, Eq)
+pub struct Atom {
+    pub id: u32
+}
+
+/// A handle that keeps a value alive.
+@derive(Copy, Eq)
+pub struct Root {
+    pub id: u32
+}
+
+@derive(Copy, Eq)
+pub enum ErrorKind {
+    Error
+    Type
+    Range
+    Reference
+    Syntax
+}
+
+/// An uncaught JS exception.
+pub struct JsError {
+    pub message: str
+    pub value: Value
+}
