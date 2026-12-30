@@ -1,11 +1,10 @@
 // node tools/bake.mjs <film folder> <out folder>
 // Turns a road film into numbers for the Blood engine: out/film.json. One headless Chrome lays the text cards out once and measures text.
 // If nothing changed since the last run, it only compares a hash and leaves Chrome closed.
-import path from "node:path"; import { createServer } from "node:http"; import { createHash } from "node:crypto"; import { createRequire } from "node:module";
+import path from "node:path"; import { createServer } from "node:http"; import { createHash } from "node:crypto"; import P from "puppeteer-core";
 import { readFileSync, writeFileSync, mkdirSync, readdirSync, statSync, existsSync } from "node:fs";
 const HERE = import.meta.dirname, [filmArg, OUT] = process.argv.slice(2), FILM_DIR = path.resolve(filmArg), t0 = Date.now(), read = (f) => readFileSync(path.join(FILM_DIR, f), "utf8").replace(/\r\n/g, "\n");
 const stop = (m) => { console.error("STOP: " + m); process.exit(1); };
-const P = createRequire((process.env.PUPPETEER_DIR ?? path.resolve(HERE, "../../hyperframes/austria-autobahnen/tools/node")) + "/")("puppeteer-core");
 
 /* unchanged film: nothing to do */
 const h = createHash("sha256"); for (const f of ["bake.mjs", "overlay.js", "../engine/map-engine.template.js"]) h.update(readFileSync(path.join(HERE, f)));

@@ -6,8 +6,8 @@ edition = "2024"
 [workspace]
 
 [dependencies]
-fframes = { path = "../../hyperframes/austria-fframes/vendor/fframes-src/fframes", features = ["compile-time-svgtree", "cli"] }
-fframes_skia_renderer = { path = "../../hyperframes/austria-fframes/vendor/fframes-src/fframes-skia-renderer", features = ["vulkan-video", "cli"] }
+fframes = { path = "../vendor/fframes/fframes", features = ["compile-time-svgtree", "cli"] }
+fframes_skia_renderer = { path = "../vendor/fframes/fframes-skia-renderer", features = ["vulkan-video", "cli"] }
 skia-safe = { version = "0.153.3", features = ["svg", "webp", "textlayout"] }
 libloading = "0.8"
 serde = { version = "1", features = ["derive"] }

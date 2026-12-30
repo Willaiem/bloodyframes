@@ -5,8 +5,8 @@
 # above which the parts that were not used for the longest time are deleted.
 set -eo pipefail; HERE="$(cd "$(dirname "$0")" && pwd -W)"; FILM="$(cd "$1" && pwd -W)"; t=$(date +%s)
 mkdir -p "$(dirname "$2")"; OUT="$(cd "$(dirname "$2")" && pwd -W)/$(basename "$2")"; N=$(basename "$FILM"); B="$HERE/out/$N"; W="$HERE/out/$N-$$"; L="${OUT%.mp4}.log"
-. "$HERE/../hyperframes/austria-fframes/env.sh"; PLAYER="$(cygpath -u "$CARGO_TARGET_DIR")/release/bloodyframes-player.exe"
-for f in "$PLAYER" "$HERE/out/bloodyframes.dll" "$HERE/out/repeat.exe" "$HERE/out/parts.exe"; do [ -f "$f" ] || { echo "missing $f, run: bash build.sh"; exit 1; }; done
+. "$HERE/env.sh"; PLAYER="$(cygpath -u "$CARGO_TARGET_DIR")/release/bloodyframes-player.exe"
+for f in "$PLAYER" "$HERE/out/bloodyframes.dll" "$HERE/out/repeat.exe" "$HERE/out/parts.exe"; do [ -f "$f" ] || { echo "missing $f, run: bash setup.sh"; exit 1; }; done
 AUDIO=(); if [ -z "$3" ]; then S="${SOUND:-$FILM/renders/dzwiek.m4a}"; ffmpeg -v error -i "$S" -map 0:a -c copy -f null - || { echo "the sound file $S is missing or damaged, make it again or give another one: SOUND=file bash render.sh ..."; exit 1; }; AUDIO=(-i "$S" -map 0:v -map 1:a); fi
 CACHE="$HERE/out/cache"; mkdir -p "$W/new" "$W/empty" "$CACHE"; [ -n "$KEEP" ] || trap 'rm -rf "$W"' EXIT; : > "$L"
 node "$HERE/tools/bake.mjs" "$FILM" "$B" 2>&1 | tee -a "$L"
