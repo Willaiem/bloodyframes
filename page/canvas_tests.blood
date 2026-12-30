@@ -1,0 +1,141 @@
+namespace page
+
+priv fn near(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 1e-6 }
+
+test "css_matrix reads translate with percentages and scale" {
+    let m = css_matrix("translate(-50%, 10px) scale(2)", 200.0, 100.0)?
+    assert near(m.a, 2.0) && near(m.d, 2.0) && near(m.e, -100.0) && near(m.f, 10.0)
+}
+test "css_matrix flattens rotateX and translate3d" {
+    let m = css_matrix("translate3d(5px, 6px, 7px) rotateX(60deg)", 10.0, 10.0)?
+    assert near(m.d, 0.5) && near(m.e, 5.0) && near(m.f, 6.0)
+}
+test "css_matrix reports perspective" {
+    let r = try css_matrix("perspective(500px) rotateY(10deg)", 10.0, 10.0)
+    assert r.is_err()
+}
+
+test "canvas_color reads hex, names, rgba and hsl" {
+    let a = canvas_color("#f2f0e9") ?? CLEAR
+    assert near(a.r, 242.0 / 255.0) && near(a.a, 1.0)
+    let b = canvas_color("rgba(255,255,255,.92)") ?? CLEAR
+    assert near(b.g, 1.0) && near(b.a, 0.92)
+    let c = canvas_color("rgb(10 20 30 / 50%)") ?? CLEAR
+    assert near(c.b, 30.0 / 255.0) && near(c.a, 0.5)
+    let d = canvas_color("Red") ?? CLEAR
+    assert near(d.r, 1.0) && near(d.g, 0.0)
+    let e = canvas_color("hsl(120, 100%, 50%)") ?? CLEAR
+    assert near(e.g, 1.0) && near(e.r, 0.0)
+    assert canvas_color("nonsense").is_none()
+    assert canvas_color("ed").is_none()
+    assert canvas_color_text(a) == "#f2f0e9"
+    assert canvas_color_text(b) == "rgba(255, 255, 255, 0.92)"
+}
+
+test "fillRect over the whole canvas starts a new list" {
+    let t = Tables {}
+    let c = Ctx.new(100.0, 50.0)
+    c.set_fill_style("#f00")
+    c.fill_rect(mut t, 10.0, 10.0, 5.0, 5.0)
+    assert c.cmds.len() == 20
+    c.set_fill_style("#fff")
+    c.fill_rect(mut t, 0.0, 0.0, 100.0, 50.0)
+    assert c.cmds.len() == 20 && c.cmds[0] == 1.0 && c.cmds[8] == 1.0 && c.cmds[13] == 0.0 - 1.0
+}
+test "a shadowed fill writes a blurred copy first" {
+    let t = Tables {}
+    let c = Ctx.new(100.0, 50.0)
+    c.set_shadow_color("rgba(0,0,0,.5)")
+    c.set_shadow_blur(8.0)
+    c.set_shadow_y(2.0)
+    c.set_fill_style("rgba(255,255,255,.5)")
+    c.begin_path()
+    c.path.arc(10.0, 10.0, 5.0, 0.0, 7.0, false)
+    c.fill(mut t, false)
+    // shadow: alpha .5 * .5, sigma 4, moved down 2; then the circle verb
+    assert c.cmds.len() == 2 * (13 + 2 + 4)
+    assert near(c.cmds[7].to_f64(), 2.0) && near(c.cmds[11].to_f64(), 0.25) && c.cmds[12] == 4.0 && c.cmds[15] == 6.0
+    // centre 10,10 and radius 5
+    assert c.cmds[16] == 10.0 && c.cmds[17] == 10.0 && c.cmds[18] == 5.0
+}
+test "a Path2D drawn in a second frame goes into the table" {
+    let t = Tables {}
+    let c = Ctx.new(100.0, 50.0)
+    let p = Path {}
+    p.move_to(0.0, 0.0)
+    p.line_to(5.0, 5.0)
+    c.stroke_path(mut t, mut p)
+    c.stroke_path(mut t, mut p)
+    assert p.id == -1
+    t.frame += 1
+    c.stroke_path(mut t, mut p)
+    assert p.id == 0 && t.paths.len() == 1 && c.cmds[c.cmds.len() - 1] == 0.0
+}
+test "a path begun under one transform and stroked under another" {
+    let t = Tables {}
+    let c = Ctx.new(100.0, 50.0)
+    c.begin_path()
+    c.path.move_to(1.0, 1.0)
+    c.scale(2.0, 2.0)
+    c.path.line_to(1.0, 1.0)
+    // the line goes to (2, 2) in the coordinates of the path
+    assert c.path.v[4] == 2.0
+    c.stroke(mut t)
+    // stroked under the scale: the points come back as (0.5, 0.5) and (1, 1)
+    let n = c.cmds.len()
+    assert c.cmds[n - 5] == 0.5 && c.cmds[n - 1] == 1.0
+}
+test "font shorthand" {
+    let c = Ctx.new(10.0, 10.0)
+    c.set_font("800 20.5px Overpass, Arial, sans-serif", 10.0)
+    assert c.s.weight == 800.0 && c.s.size == 20.5 && c.s.font == "800 20.5px Overpass, Arial, sans-serif"
+    let f = c.families()
+    assert f.len() == 3 && f[0] == "Overpass"
+    c.set_font("bold italic 1.5em 'Open Sans'", 10.0)
+    assert c.s.weight == 700.0 && c.s.italic && c.s.size == 15.0 && c.families()[0] == "Open Sans"
+    c.set_font("garbage", 10.0)
+    assert c.s.size == 15.0
+}
+test "map_commands moves every matrix" {
+    let t = Tables {}
+    let c = Ctx.new(100.0, 50.0)
+    c.fill_rect(mut t, 1.0, 1.0, 2.0, 2.0)
+    c.text(mut t, "hi", 3.0, 4.0, 0.0, 1.0, false)
+    let out: Vec<f32> = []
+    map_commands(c.cmds, IDENT.translate(10.0, 0.0), 0.5, mut out)
+    assert out.len() == c.cmds.len() && out[6] == 10.0 && out[11] == 0.5 && out[20 + 13] == 10.0
+}
+test "arcs that are not whole circles become cubics" {
+    let p = Path {}
+    p.arc(0.0, 0.0, 10.0, 0.0, std.f64.PI, false)
+    assert p.v[0] == 0.0 && p.v[1] == 10.0 && p.v[3] == 2.0 && p.v.len() == 3 + 14
+    let q = Path {}
+    q.arc_to(0.0, 0.0, 10.0, 0.0, 2.0)
+    q.move_to(0.0, 10.0)
+    q.arc_to(0.0, 0.0, 10.0, 0.0, 2.0)
+    assert q.v.len() > 6
+}
+
+test "Path2D from SVG path data" {
+    let p = Path {}
+    assert p.add_svg("M10 20 h5 v5 l-5,-5 z")
+    assert p.v[0] == 0.0 && p.v[1] == 10.0 && p.v[2] == 20.0
+    assert p.v[3] == 1.0 && p.v[4] == 15.0 && p.v[5] == 20.0
+    assert p.v[6] == 1.0 && p.v[7] == 15.0 && p.v[8] == 25.0
+    let q = Path {}
+    assert q.add_svg("M0,0 A10 10 0 0 1 20 0")
+    assert q.v.len() > 6
+    let lx = q.v[q.v.len() - 2]
+    assert lx > 19.99 && lx < 20.01
+    let bad = Path {}
+    assert !bad.add_svg("M0 0 L5 5 X")
+    assert bad.v.len() == 6
+}
+
+test "a circle under a scale keeps its radius in page units" {
+    let p = Path {}
+    p.m = IDENT.scale(2.0, 2.0)
+    p.mapped = true
+    p.arc(10.0, 10.0, 3.0, 0.0, 7.0, false)
+    assert p.v.len() == 4 && p.v[0] == 6.0 && p.v[1] == 20.0 && p.v[2] == 20.0 && p.v[3] == 6.0
+}

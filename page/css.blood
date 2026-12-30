@@ -1,0 +1,965 @@
+namespace page
+
+// CSS text to sheets: the tokenizer of CSS Syntax 3, rules, at-rules.
+
+/// One declaration as written: the name in small letters (custom properties keep their case), the value text trimmed.
+pub struct Decl { pub name: str, pub value: str, pub important: bool = false }
+
+/// A style rule. `media` holds the conditions of the @media blocks around it, all must hold.
+pub struct Rule { pub selector: str, pub decls: Vec<Decl>, pub media: Vec<str> = [] }
+
+/// An @font-face, kept as data. `src` holds the urls in order, `weight` the range (400 400 when not given).
+pub struct FontRule { pub family: str = "", pub src: Vec<str> = [], pub weight_lo: f64 = 400.0, pub weight_hi: f64 = 400.0, pub italic: bool = false, pub decls: Vec<Decl> = [] }
+
+/// One step of @keyframes: where it is (0 to 1, more than one for `0%, 50% {}`) and its declarations.
+pub struct Keyframe { pub at: Vec<f64>, pub decls: Vec<Decl> }
+pub struct Keyframes { pub name: str, pub frames: Vec<Keyframe> = [], pub media: Vec<str> = [] }
+
+/// A style sheet, read.
+pub struct Sheet {
+    pub text: str
+    pub rules: Vec<Rule> = []
+    pub fonts: Vec<FontRule> = []
+    pub keyframes: Vec<Keyframes> = []
+    /// urls of @import, which is not followed
+    pub imports: Vec<str> = []
+}
+
+@derive(Copy, Eq) pub enum Tk { Ident, Func, At, Hash, Str, BadStr, Url, BadUrl, Delim, Num, Pct, Dim, Ws, Cdo, Cdc, Colon, Semi, Comma, LBrack, RBrack, LParen, RParen, LBrace, RBrace }
+
+/// A token: `a..b` is all of it, `na..nb` its name (ident, function, at, hash), unit (dimension) or text (string, url).
+/// `esc`: that text holds escapes, read it with `tok_text`.
+@derive(Copy) pub struct Tok {
+    pub k: Tk
+    pub a: u32 = 0, pub b: u32 = 0, pub na: u32 = 0, pub nb: u32 = 0
+    pub num: f64 = 0.0, pub int: bool = false, pub id: bool = false, pub esc: bool = false, pub ch: u8 = 0
+}
+
+/// Reads a sheet.
+pub fn parse_sheet(text: str) -> Sheet {
+    let s = Sheet { text: text.clone() }
+    let toks: Vec<Tok> = []
+    tokenize_css(text, mut toks)
+    let media: Vec<str> = []
+    c_rules(text, toks, 0, toks.len(), mut s, mut media, true)
+    s
+}
+
+/// Reads declarations, as in a style attribute or a block.
+pub fn parse_decls(text: str) -> Vec<Decl> {
+    let toks: Vec<Tok> = []
+    tokenize_css(text, mut toks)
+    let out: Vec<Decl> = []
+    c_decls(text, toks, 0, toks.len(), mut out)
+    out
+}
+
+/// Reads the declarations of a style attribute into the element's inline list and restyles it.
+pub fn set_style_text(mut d: Doc, n: u32, text: str) {
+    let ds = parse_decls(text)
+    let i = n.to_u64()
+    d.nodes[i].inline = []
+    d.nodes[i].inline_important = []
+    for x in ds {
+        d.nodes[i].inline.push(Attr { name: x.name.clone(), value: x.value.clone() })
+        d.nodes[i].inline_important.push(x.important)
+    }
+    restyle(mut d, n)
+}
+
+/// The text of a token's name, unit or string, with escapes read.
+pub fn tok_text(src: str, t: Tok) -> str {
+    let raw: view str = src[t.na.to_u64()..t.nb.to_u64()]
+    if !t.esc { return raw.to_owned() }
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if c == '\\' && i + 1 < raw.len() {
+            let j = i + 1
+            if c_hex(raw.byte(j)) {
+                let v: u32 = 0
+                let k = j
+                while k < raw.len() && k < j + 6 && c_hex(raw.byte(k)) {
+                    v = v * 16 + c_hexv(raw.byte(k))
+                    k += 1
+                }
+                if k < raw.len() && is_space(raw.byte(k)) { k += 1 }
+                if v == 0 || v > 0x10ffff || (v >= 0xd800 && v <= 0xdfff) { v = 0xfffd }
+                push_utf8(mut b, v)
+                i = k
+            } else if raw.byte(j) == '\n' {
+                i = j + 1
+            } else {
+                b.push_byte(raw.byte(j))
+                i = j + 1
+            }
+        } else {
+            b.push_byte(c)
+            i += 1
+        }
+    }
+    b.to_str() ?? ""
+}
+
+/// A code point as UTF-8.
+pub fn push_utf8(mut b: std.bytes.Bytes, v: u32) {
+    if v < 0x80 {
+        b.push_byte(v.to_u8())
+    } else if v < 0x800 {
+        b.push_byte((0xc0 | (v >> 6)).to_u8())
+        b.push_byte((0x80 | (v & 63)).to_u8())
+    } else if v < 0x10000 {
+        b.push_byte((0xe0 | (v >> 12)).to_u8())
+        b.push_byte((0x80 | ((v >> 6) & 63)).to_u8())
+        b.push_byte((0x80 | (v & 63)).to_u8())
+    } else {
+        b.push_byte((0xf0 | (v >> 18)).to_u8())
+        b.push_byte((0x80 | ((v >> 12) & 63)).to_u8())
+        b.push_byte((0x80 | ((v >> 6) & 63)).to_u8())
+        b.push_byte((0x80 | (v & 63)).to_u8())
+    }
+}
+
+priv fn c_hex(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+priv fn c_hexv(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { (c - '0').to_u32() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 } else { (c - 'A').to_u32() + 10 }
+}
+priv fn c_name_start(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80 }
+priv fn c_name_char(c: u8) -> bool { c_name_start(c) || (c >= '0' && c <= '9') || c == '-' }
+priv fn c_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn c_at(s: str, i: u64) -> u8 { if i < s.len() { s.byte(i) } else { 0 } }
+
+/// Whether s[i..] starts a valid escape.
+priv fn c_esc(s: str, i: u64) -> bool { c_at(s, i) == '\\' && i + 1 < s.len() && c_at(s, i + 1) != '\n' }
+
+/// Whether s[i..] starts an identifier.
+priv fn c_ident_start(s: str, i: u64) -> bool {
+    let c = c_at(s, i)
+    if c == '-' {
+        let c2 = c_at(s, i + 1)
+        return c_name_start(c2) || c2 == '-' || c_esc(s, i + 1)
+    }
+    if c_name_start(c) { return true }
+    c_esc(s, i)
+}
+
+/// Whether s[i..] starts a number.
+priv fn c_num_start(s: str, i: u64) -> bool {
+    let c = c_at(s, i)
+    if c == '+' || c == '-' {
+        let c2 = c_at(s, i + 1)
+        return c_digit(c2) || (c2 == '.' && c_digit(c_at(s, i + 2)))
+    }
+    if c == '.' { return c_digit(c_at(s, i + 1)) }
+    c_digit(c)
+}
+
+/// Reads a name from i; returns its end and whether it held escapes.
+priv fn c_name(s: str, i: u64) -> (u64, bool) {
+    let j = i
+    let esc = false
+    loop {
+        let c = c_at(s, j)
+        if j < s.len() && c_name_char(c) {
+            j += 1
+        } else if c_esc(s, j) {
+            esc = true
+            j += 1
+            if c_hex(c_at(s, j)) {
+                let k = j
+                while k < s.len() && k < j + 6 && c_hex(c_at(s, k)) { k += 1 }
+                if k < s.len() && is_space(c_at(s, k)) { k += 1 }
+                j = k
+            } else {
+                j += 1
+                while j < s.len() && (c_at(s, j) & 0xc0) == 0x80 { j += 1 }
+            }
+        } else {
+            break
+        }
+    }
+    (j, esc)
+}
+
+/// Reads a number from i: its end, value and whether it is an integer.
+priv fn c_number(s: str, i: u64) -> (u64, f64, bool) {
+    let j = i
+    let sign: f64 = 1.0
+    if c_at(s, j) == '+' { j += 1 } else if c_at(s, j) == '-' {
+        sign = -1.0
+        j += 1
+    }
+    let v: f64 = 0.0
+    let int = true
+    while c_digit(c_at(s, j)) {
+        v = v * 10.0 + (c_at(s, j) - '0').to_f64()
+        j += 1
+    }
+    if c_at(s, j) == '.' && c_digit(c_at(s, j + 1)) {
+        int = false
+        j += 1
+        let f: f64 = 0.1
+        while c_digit(c_at(s, j)) {
+            v += (c_at(s, j) - '0').to_f64() * f
+            f = f * 0.1
+            j += 1
+        }
+    }
+    let e = c_at(s, j)
+    if e == 'e' || e == 'E' {
+        let k = j + 1
+        let es: f64 = 1.0
+        if c_at(s, k) == '+' { k += 1 } else if c_at(s, k) == '-' {
+            es = -1.0
+            k += 1
+        }
+        if c_digit(c_at(s, k)) {
+            int = false
+            let ev: f64 = 0.0
+            while c_digit(c_at(s, k)) {
+                ev = ev * 10.0 + (c_at(s, k) - '0').to_f64()
+                k += 1
+            }
+            v = v * std.f64.pow(10.0, es * ev)
+            j = k
+        }
+    }
+    (j, sign * v, int)
+}
+
+/// Splits CSS into tokens. Comments are dropped.
+pub fn tokenize_css(s: str, mut out: Vec<Tok>) {
+    out.clear()
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let c = s.byte(i)
+        let st = i.to_u32()
+        if c == '/' && c_at(s, i + 1) == '*' {
+            let j = i + 2
+            while j < n && !(s.byte(j) == '*' && c_at(s, j + 1) == '/') { j += 1 }
+            i = std.num.min(j + 2, n)
+            continue
+        }
+        if is_space(c) {
+            let j = i + 1
+            while j < n && is_space(s.byte(j)) { j += 1 }
+            out.push(Tok { k: .Ws, a: st, b: j.to_u32() })
+            i = j
+            continue
+        }
+        if c == '"' || c == '\'' {
+            let j = i + 1
+            let esc = false
+            let bad = false
+            while j < n && s.byte(j) != c {
+                if s.byte(j) == '\n' {
+                    bad = true
+                    break
+                }
+                if s.byte(j) == '\\' {
+                    esc = true
+                    j += 1
+                }
+                j += 1
+            }
+            let end = std.num.min(j, n)
+            let k: Tk = if bad { .BadStr } else { .Str }
+            out.push(Tok { k, a: st, b: std.num.min(end + 1, n).to_u32(), na: (i + 1).to_u32(), nb: end.to_u32(), esc })
+            i = if bad { end } else { std.num.min(end + 1, n) }
+            continue
+        }
+        if c_num_start(s, i) {
+            let (j, v, int) = c_number(s, i)
+            if c_ident_start(s, j) {
+                let (e, esc) = c_name(s, j)
+                out.push(Tok { k: .Dim, a: st, b: e.to_u32(), na: j.to_u32(), nb: e.to_u32(), num: v, int, esc })
+                i = e
+            } else if c_at(s, j) == '%' {
+                out.push(Tok { k: .Pct, a: st, b: (j + 1).to_u32(), num: v, int })
+                i = j + 1
+            } else {
+                out.push(Tok { k: .Num, a: st, b: j.to_u32(), num: v, int })
+                i = j
+            }
+            continue
+        }
+        if c_ident_start(s, i) {
+            let (e, esc) = c_name(s, i)
+            if c_at(s, e) == '(' {
+                let name = s[i..e].clone()
+                if !esc && name.len() == 3 && lower(name) == "url" {
+                    let j = e + 1
+                    while j < n && is_space(s.byte(j)) { j += 1 }
+                    let q = c_at(s, j)
+                    if q != '"' && q != '\'' {
+                        let k = j
+                        let uesc = false
+                        let bad = false
+                        while k < n && s.byte(k) != ')' {
+                            let ch = s.byte(k)
+                            if ch == '\\' {
+                                uesc = true
+                                k += 1
+                            } else if ch == '"' || ch == '\'' || ch == '(' {
+                                bad = true
+                            }
+                            k += 1
+                        }
+                        let ue = k
+                        while ue > j && is_space(s.byte(ue - 1)) { ue -= 1 }
+                        let kk: Tk = if bad { .BadUrl } else { .Url }
+                        out.push(Tok { k: kk, a: st, b: std.num.min(k + 1, n).to_u32(), na: j.to_u32(), nb: ue.to_u32(), esc: uesc })
+                        i = std.num.min(k + 1, n)
+                        continue
+                    }
+                }
+                out.push(Tok { k: .Func, a: st, b: (e + 1).to_u32(), na: st, nb: e.to_u32(), esc })
+                i = e + 1
+            } else {
+                out.push(Tok { k: .Ident, a: st, b: e.to_u32(), na: st, nb: e.to_u32(), esc })
+                i = e
+            }
+            continue
+        }
+        if c == '#' && (c_name_char(c_at(s, i + 1)) || c_esc(s, i + 1)) {
+            let id = c_ident_start(s, i + 1)
+            let (e, esc) = c_name(s, i + 1)
+            out.push(Tok { k: .Hash, a: st, b: e.to_u32(), na: (i + 1).to_u32(), nb: e.to_u32(), id, esc })
+            i = e
+            continue
+        }
+        if c == '@' && c_ident_start(s, i + 1) {
+            let (e, esc) = c_name(s, i + 1)
+            out.push(Tok { k: .At, a: st, b: e.to_u32(), na: (i + 1).to_u32(), nb: e.to_u32(), esc })
+            i = e
+            continue
+        }
+        if c == '<' && c_at(s, i + 1) == '!' && c_at(s, i + 2) == '-' && c_at(s, i + 3) == '-' {
+            out.push(Tok { k: .Cdo, a: st, b: (i + 4).to_u32() })
+            i += 4
+            continue
+        }
+        if c == '-' && c_at(s, i + 1) == '-' && c_at(s, i + 2) == '>' {
+            out.push(Tok { k: .Cdc, a: st, b: (i + 3).to_u32() })
+            i += 3
+            continue
+        }
+        let k: Tk = match c {
+            ':' => .Colon
+            ';' => .Semi
+            ',' => .Comma
+            '[' => .LBrack
+            ']' => .RBrack
+            '(' => .LParen
+            ')' => .RParen
+            '{' => .LBrace
+            '}' => .RBrace
+            _ => .Delim
+        }
+        // a whole UTF-8 sequence is one delim
+        let e = i + 1
+        while e < n && (s.byte(e) & 0xc0) == 0x80 { e += 1 }
+        out.push(Tok { k, a: st, b: e.to_u32(), ch: c })
+        i = e
+    }
+}
+
+/// The index after the block or function that opens at `i` (a token of kind `{ [ ( or Func`), or `end`.
+pub fn tok_skip(toks: Vec<Tok>, i: u64, end: u64) -> u64 {
+    let depth: u64 = 0
+    let j = i
+    while j < end {
+        let k = toks[j].k
+        if k == .LBrace || k == .LBrack || k == .LParen || k == .Func {
+            depth += 1
+        } else if k == .RBrace || k == .RBrack || k == .RParen {
+            if depth <= 1 { return j + 1 }
+            depth -= 1
+        }
+        j += 1
+    }
+    end
+}
+
+priv fn c_name_lower(src: str, t: Tok) -> str { lower(tok_text(src, t)) }
+
+/// Rules of a list from toks[i..end] into the sheet. `top`: CDO and CDC are skipped.
+priv fn c_rules(src: str, toks: Vec<Tok>, i0: u64, end: u64, mut s: Sheet, mut media: Vec<str>, top: bool) {
+    let i = i0
+    while i < end {
+        let t = toks[i]
+        if t.k == .Ws || (top && (t.k == .Cdo || t.k == .Cdc)) || t.k == .Semi {
+            i += 1
+            continue
+        }
+        if t.k == .At {
+            i = c_at_rule(src, toks, i, end, mut s, mut media)
+            continue
+        }
+        // a qualified rule: prelude up to a block
+        let j = i
+        let found = false
+        while j < end {
+            let k = toks[j].k
+            if k == .LBrace {
+                found = true
+                break
+            }
+            if k == .Func || k == .LParen || k == .LBrack {
+                j = tok_skip(toks, j, end)
+            } else {
+                j += 1
+            }
+        }
+        if !found { return }
+        let close = tok_skip(toks, j, end)
+        let pre = c_span(src, toks, i, j)
+        let decls: Vec<Decl> = []
+        let inner_end = if close > j + 1 && toks[close - 1].k == .RBrace { close - 1 } else { close }
+        c_decls(src, toks, j + 1, inner_end, mut decls)
+        s.rules.push(Rule { selector: pre, decls, media: media.clone() })
+        c_nested(src, toks, j + 1, inner_end, mut s, mut media, s.rules.len() - 1)
+        i = close
+    }
+}
+
+/// Nested style rules inside a block (CSS nesting): `&` stands for the parent selector, a rule without `&` is a descendant.
+priv fn c_nested(src: str, toks: Vec<Tok>, i0: u64, end: u64, mut s: Sheet, mut media: Vec<str>, parent: u64) {
+    let i = i0
+    while i < end {
+        // skip to the start of the next item
+        let t = toks[i]
+        if t.k == .Ws || t.k == .Semi {
+            i += 1
+            continue
+        }
+        // find the end of this item: `;` at depth 0 (a declaration) or a `{}` block (a rule)
+        let j = i
+        let block = false
+        while j < end {
+            let k = toks[j].k
+            if k == .Semi { break }
+            if k == .LBrace {
+                block = true
+                break
+            }
+            if k == .Func || k == .LParen || k == .LBrack { j = tok_skip(toks, j, end) } else { j += 1 }
+        }
+        if !block {
+            i = j + 1
+            continue
+        }
+        let close = tok_skip(toks, j, end)
+        // a custom property whose value holds a block is not a rule
+        let is_decl = toks[i].k == .Ident && c_next_colon(toks, i + 1, j) && c_name_lower(src, toks[i]).starts_with("--")
+        if !is_decl && toks[i].k != .At {
+            let pre = c_span(src, toks, i, j)
+            let psel = s.rules[parent].selector.clone()
+            let full = nest_selector(psel, pre)
+            let decls: Vec<Decl> = []
+            let inner_end = if close > j + 1 && toks[close - 1].k == .RBrace { close - 1 } else { close }
+            c_decls(src, toks, j + 1, inner_end, mut decls)
+            s.rules.push(Rule { selector: full, decls, media: media.clone() })
+            c_nested(src, toks, j + 1, inner_end, mut s, mut media, s.rules.len() - 1)
+        } else if toks[i].k == .At && c_name_lower(src, toks[i]) == "media" {
+            let cond = c_span(src, toks, i + 1, j)
+            media.push(cond)
+            let inner_end = if close > j + 1 && toks[close - 1].k == .RBrace { close - 1 } else { close }
+            let decls: Vec<Decl> = []
+            c_decls(src, toks, j + 1, inner_end, mut decls)
+            let psel = s.rules[parent].selector.clone()
+            if !decls.is_empty() { s.rules.push(Rule { selector: psel, decls, media: media.clone() }) }
+            c_nested(src, toks, j + 1, inner_end, mut s, mut media, parent)
+            let _ = try media.pop()
+        }
+        i = close
+    }
+}
+
+priv fn c_next_colon(toks: Vec<Tok>, i: u64, end: u64) -> bool {
+    let j = i
+    while j < end && toks[j].k == .Ws { j += 1 }
+    j < end && toks[j].k == .Colon
+}
+
+/// The selector of a nested rule: each `&` is the parent; without `&` it is `parent descendant`.
+pub fn nest_selector(parent: str, child: str) -> str {
+    let parts = split_top(child, ',')
+    let out = ""
+    for p in parts {
+        if !out.is_empty() { out.push(", ") }
+        let q = p.trim()
+        if q.contains("&") {
+            out.push(q.replace("&", ":is(${parent})"))
+        } else {
+            out.push(":is(${parent}) ")
+            out.push(q)
+        }
+    }
+    out
+}
+
+/// Splits at `sep` outside brackets and strings.
+pub fn split_top(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: i64 = 0
+    let start: u64 = 0
+    let q: u8 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if q != 0 {
+            if c == '\\' { i += 1 } else if c == q { q = 0 }
+        } else if c == '"' || c == '\'' {
+            q = c
+        } else if c == '(' || c == '[' {
+            depth += 1
+        } else if c == ')' || c == ']' {
+            depth -= 1
+        } else if c == sep && depth == 0 {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(s[start..].clone())
+    out
+}
+
+/// The source text of toks[i..j], trimmed.
+priv fn c_span(src: str, toks: Vec<Tok>, i: u64, j: u64) -> str {
+    if i >= j { return "" }
+    let a = toks[i].a.to_u64()
+    let b = toks[j - 1].b.to_u64()
+    src[a..b].trim()
+}
+
+/// An at-rule at toks[i]; returns the index after it.
+priv fn c_at_rule(src: str, toks: Vec<Tok>, i: u64, end: u64, mut s: Sheet, mut media: Vec<str>) -> u64 {
+    let name = c_name_lower(src, toks[i])
+    // prelude up to `;` or a block
+    let j = i + 1
+    let block = false
+    while j < end {
+        let k = toks[j].k
+        if k == .Semi { break }
+        if k == .LBrace {
+            block = true
+            break
+        }
+        if k == .Func || k == .LParen || k == .LBrack { j = tok_skip(toks, j, end) } else { j += 1 }
+    }
+    let pre = c_span(src, toks, i + 1, j)
+    if !block {
+        if name == "import" {
+            let url = c_first_url(src, toks, i + 1, j)
+            s.imports.push(url)
+        }
+        return std.num.min(j + 1, end)
+    }
+    let close = tok_skip(toks, j, end)
+    let inner_end = if close > j + 1 && toks[close - 1].k == .RBrace { close - 1 } else { close }
+    if name == "media" {
+        media.push(pre)
+        c_rules(src, toks, j + 1, inner_end, mut s, mut media, false)
+        let _ = try media.pop()
+    } else if name == "supports" {
+        if supports_ok(pre) { c_rules(src, toks, j + 1, inner_end, mut s, mut media, false) }
+    } else if name == "font-face" {
+        let decls: Vec<Decl> = []
+        c_decls(src, toks, j + 1, inner_end, mut decls)
+        s.fonts.push(c_font_face(move decls))
+    } else if name == "keyframes" || name == "-webkit-keyframes" {
+        let kname = pre.clone()
+        if kname.len() >= 2 && (kname.byte(0) == '"' || kname.byte(0) == '\'') { kname = kname[1..kname.len() - 1].clone() }
+        let kf = Keyframes { name: kname, media: media.clone() }
+        c_keyframes(src, toks, j + 1, inner_end, mut kf)
+        s.keyframes.push(kf)
+    } else if name == "layer" || name == "container" || name == "scope" || name == "document" {
+        // the rules inside apply; layers and containers are not ordered or queried
+        if name != "layer" { s.rules.push(Rule { selector: "", decls: [Decl { name: "@${name}", value: pre.clone() }] }) }
+        c_rules(src, toks, j + 1, inner_end, mut s, mut media, false)
+    } else {
+        // @page, @counter-style, @property, @font-feature-values and unknown ones
+        s.rules.push(Rule { selector: "", decls: [Decl { name: "@${name}", value: pre.clone() }] })
+    }
+    close
+}
+
+priv fn c_first_url(src: str, toks: Vec<Tok>, i: u64, j: u64) -> str {
+    let k = i
+    while k < j {
+        let t = toks[k]
+        if t.k == .Url || t.k == .Str { return tok_text(src, t) }
+        if t.k == .Func && c_name_lower(src, t) == "url" {
+            let m = k + 1
+            while m < j && toks[m].k == .Ws { m += 1 }
+            if m < j && toks[m].k == .Str { return tok_text(src, toks[m]) }
+        }
+        k += 1
+    }
+    ""
+}
+
+priv fn c_font_face(move decls: Vec<Decl>) -> FontRule {
+    let f = FontRule {}
+    for x in decls {
+        if x.name == "font-family" {
+            let v = x.value.trim()
+            if v.len() >= 2 && (v.byte(0) == '"' || v.byte(0) == '\'') { v = v[1..v.len() - 1].clone() }
+            f.family = v
+        } else if x.name == "src" {
+            let toks: Vec<Tok> = []
+            tokenize_css(x.value, mut toks)
+            f.src = []
+            let k: u64 = 0
+            while k < toks.len() {
+                let t = toks[k]
+                if t.k == .Url { f.src.push(tok_text(x.value, t)) }
+                if t.k == .Func && c_name_lower(x.value, t) == "url" {
+                    let m = k + 1
+                    while m < toks.len() && toks[m].k == .Ws { m += 1 }
+                    if m < toks.len() && toks[m].k == .Str { f.src.push(tok_text(x.value, toks[m])) }
+                    k = tok_skip(toks, k, toks.len())
+                    continue
+                }
+                if t.k == .Func { k = tok_skip(toks, k, toks.len()) } else { k += 1 }
+            }
+        } else if x.name == "font-weight" {
+            let ws = x.value.split(" ")
+            let nums: Vec<f64> = []
+            for w in ws {
+                let t = w.trim()
+                if t == "normal" { nums.push(400.0) } else if t == "bold" { nums.push(700.0) } else if !t.is_empty() { nums.push(std.num.parse_f64(t) ?? 400.0) }
+            }
+            if nums.len() >= 1 {
+                f.weight_lo = nums[0]
+                f.weight_hi = nums[nums.len() - 1]
+            }
+        } else if x.name == "font-style" {
+            f.italic = x.value.starts_with("italic") || x.value.starts_with("oblique")
+        }
+    }
+    f.decls = decls
+    f
+}
+
+priv fn c_keyframes(src: str, toks: Vec<Tok>, i0: u64, end: u64, mut kf: Keyframes) {
+    let i = i0
+    while i < end {
+        let t = toks[i]
+        if t.k == .Ws || t.k == .Semi {
+            i += 1
+            continue
+        }
+        let j = i
+        while j < end && toks[j].k != .LBrace { j += 1 }
+        if j >= end { return }
+        let close = tok_skip(toks, j, end)
+        let at: Vec<f64> = []
+        let k = i
+        while k < j {
+            let u = toks[k]
+            if u.k == .Pct { at.push(u.num / 100.0) }
+            if u.k == .Ident {
+                let w = c_name_lower(src, u)
+                if w == "from" { at.push(0.0) } else if w == "to" { at.push(1.0) }
+            }
+            k += 1
+        }
+        let decls: Vec<Decl> = []
+        let inner_end = if close > j + 1 && toks[close - 1].k == .RBrace { close - 1 } else { close }
+        c_decls(src, toks, j + 1, inner_end, mut decls)
+        kf.frames.push(Keyframe { at, decls })
+        i = close
+    }
+}
+
+/// Declarations from toks[i..end]: `name: value [!important];`. Nested rules and garbage are skipped.
+priv fn c_decls(src: str, toks: Vec<Tok>, i0: u64, end: u64, mut out: Vec<Decl>) {
+    let i = i0
+    while i < end {
+        let t = toks[i]
+        if t.k == .Ws || t.k == .Semi {
+            i += 1
+            continue
+        }
+        // the end of this declaration
+        let j = i
+        let block = false
+        while j < end {
+            let k = toks[j].k
+            if k == .Semi { break }
+            if k == .LBrace { block = true }
+            if k == .Func || k == .LParen || k == .LBrack || k == .LBrace { j = tok_skip(toks, j, end) } else { j += 1 }
+        }
+        if t.k == .Ident {
+            let k = i + 1
+            while k < j && toks[k].k == .Ws { k += 1 }
+            if k < j && toks[k].k == .Colon {
+                let name = tok_text(src, t)
+                if !name.starts_with("--") { name = lower(name) }
+                // value: after the colon, with !important cut off the end
+                let vs = k + 1
+                let ve = j
+                while ve > vs && toks[ve - 1].k == .Ws { ve -= 1 }
+                let imp = false
+                if ve >= vs + 2 && toks[ve - 1].k == .Ident && c_name_lower(src, toks[ve - 1]) == "important" {
+                    let m = ve - 2
+                    while m > vs && toks[m].k == .Ws { m -= 1 }
+                    if toks[m].k == .Delim && toks[m].ch == '!' {
+                        imp = true
+                        ve = m
+                    }
+                }
+                let custom = name.starts_with("--")
+                // a rule nested in the block is not a declaration, unless the property is custom
+                if !block || custom {
+                    let value = if vs < ve { src[toks[vs].a.to_u64()..toks[ve - 1].b.to_u64()].trim() } else { "" }
+                    if !value.is_empty() || custom { out.push(Decl { name, value, important: imp }) }
+                }
+            }
+        }
+        i = j + 1
+    }
+}
+
+// @supports and @media
+
+/// Whether an @supports condition holds: declarations hold when the property is one the engine reads.
+pub fn supports_ok(cond: str) -> bool {
+    let c = cond.trim()
+    if c.is_empty() { return false }
+    let lc = lower(c)
+    if lc.starts_with("not ") || lc.starts_with("not(") { return !supports_ok(c[3..].clone()) }
+    // split on top-level and / or
+    let words = c_split_words(c)
+    if words.len() > 1 {
+        let any_or = false
+        for w in words {
+            if lower(w) == "or" { any_or = true }
+        }
+        let acc = !any_or
+        for w in words {
+            let lw = lower(w)
+            if lw == "and" || lw == "or" { continue }
+            let r = supports_ok(w)
+            if any_or { acc = acc || r } else { acc = acc && r }
+        }
+        return acc
+    }
+    if c.byte(0) == '(' && c.byte(c.len() - 1) == ')' {
+        let inner = c[1..c.len() - 1].trim()
+        if inner.byte(0) == '(' || lower(inner).starts_with("not") { return supports_ok(inner) }
+        let colon = inner.find(":") ?? std.u64.MAX
+        if colon == std.u64.MAX { return supports_ok(inner) }
+        let prop = lower(inner[..colon].trim())
+        if prop.starts_with("--") { return true }
+        return prop_id(prop) != P_NONE
+    }
+    if lc.starts_with("selector(") { return true }
+    false
+}
+
+/// Top-level words and bracketed groups.
+priv fn c_split_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: i64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    let n = s.len()
+    while i <= n {
+        let c: u8 = if i < n { s.byte(i) } else { ' ' }
+        if c == '(' { depth += 1 }
+        if c == ')' { depth -= 1 }
+        if depth == 0 && (is_space(c) || i == n) {
+            if i > start { out.push(s[start..i].clone()) }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// Whether a media query list holds for a screen of w by h CSS pixels, light colours, no reduced motion.
+pub fn media_ok(query: str, w: f64, h: f64) -> bool {
+    let q = query.trim()
+    if q.is_empty() { return true }
+    for part in split_top(q, ',') {
+        if c_media_one(part.trim(), w, h) { return true }
+    }
+    false
+}
+
+priv fn c_media_one(q: str, w: f64, h: f64) -> bool {
+    let words = c_split_words(q)
+    let neg = false
+    let ok = true
+    let any_or = false
+    for x in words {
+        let lw = lower(x)
+        if lw == "or" { any_or = true }
+    }
+    if any_or {
+        for x in words {
+            let lw = lower(x)
+            if lw != "or" && c_media_feature(x, w, h) { return true }
+        }
+        return false
+    }
+    for x in words {
+        let lw = lower(x)
+        if lw == "not" {
+            neg = true
+        } else if lw == "only" || lw == "and" || lw == "screen" || lw == "all" {
+        } else if lw == "print" || lw == "speech" || lw == "tty" || lw == "tv" || lw == "projection" || lw == "handheld" || lw == "braille" || lw == "embossed" || lw == "aural" {
+            ok = false
+        } else if x.byte(0) == '(' {
+            if !c_media_feature(x, w, h) { ok = false }
+        } else {
+            ok = false
+        }
+    }
+    if neg { !ok } else { ok }
+}
+
+/// One `(feature: value)` or range like `(width >= 600px)` or `(400px < width < 900px)`.
+priv fn c_media_feature(x: str, w: f64, h: f64) -> bool {
+    if x.len() < 2 || x.byte(0) != '(' { return false }
+    let inner = x[1..x.len() - 1].trim()
+    if inner.is_empty() { return false }
+    if inner.byte(0) == '(' {
+        return c_media_one(inner, w, h)
+    }
+    if lower(inner).starts_with("not ") { return !c_media_feature("(${inner[4..]})", w, h) }
+    let colon = inner.find(":") ?? std.u64.MAX
+    if colon != std.u64.MAX {
+        let name = lower(inner[..colon].trim())
+        let val = lower(inner[colon + 1..].trim())
+        let v = c_media_len(val)
+        return match name {
+            "min-width" => w >= v
+            "max-width" => w <= v
+            "width" => w == v
+            "min-height" => h >= v
+            "max-height" => h <= v
+            "height" => h == v
+            "orientation" => (val == "landscape") == (w > h)
+            "prefers-reduced-motion" => val == "no-preference"
+            "prefers-color-scheme" => val == "light"
+            "prefers-contrast" => val == "no-preference"
+            "prefers-reduced-transparency" => val == "no-preference"
+            "forced-colors" => val == "none"
+            "hover" => val == "hover"
+            "any-hover" => val == "hover"
+            "pointer" => val == "fine"
+            "any-pointer" => val == "fine"
+            "color" => true
+            "min-resolution" => c_media_res(val) <= 1.0
+            "max-resolution" => c_media_res(val) >= 1.0
+            "-webkit-min-device-pixel-ratio" => (std.num.parse_f64(val) ?? 1.0) <= 1.0
+            "-webkit-max-device-pixel-ratio" => (std.num.parse_f64(val) ?? 1.0) >= 1.0
+            "min-aspect-ratio" => w / h >= c_media_ratio(val)
+            "max-aspect-ratio" => w / h <= c_media_ratio(val)
+            "aspect-ratio" => std.f64.abs(w / h - c_media_ratio(val)) < 0.0001
+            "display-mode" => val == "browser"
+            "scripting" => val == "enabled"
+            "update" => val == "fast"
+            _ => false
+        }
+    }
+    // a feature alone: true when it is not zero or none
+    let lw = lower(inner)
+    if lw == "color" || lw == "hover" || lw == "pointer" || lw == "width" || lw == "height" || lw == "orientation" { return true }
+    if lw == "prefers-reduced-motion" || lw == "prefers-color-scheme" || lw == "forced-colors" || lw == "prefers-contrast" { return lw == "prefers-color-scheme" }
+    // ranges
+    c_media_range(lw, w, h)
+}
+
+priv fn c_media_range(s: str, w: f64, h: f64) -> bool {
+    // tokens: values, names and comparison operators separated by spaces or not
+    let ops: Vec<str> = []
+    let vals: Vec<str> = []
+    let cur = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '<' || c == '>' || c == '=' {
+            vals.push(cur.trim())
+            cur = ""
+            let op = ""
+            while i < s.len() && (s.byte(i) == '<' || s.byte(i) == '>' || s.byte(i) == '=') {
+                op.push(s[i..i + 1])
+                i += 1
+            }
+            ops.push(op)
+            continue
+        }
+        cur.push(s[i..i + 1])
+        i += 1
+    }
+    vals.push(cur.trim())
+    if ops.is_empty() { return false }
+    for k in 0..ops.len() {
+        let a = c_media_side(vals[k], w, h)
+        let b = c_media_side(vals[k + 1], w, h)
+        let op = ops[k]
+        let ok = match op {
+            "<" => a < b
+            "<=" => a <= b
+            ">" => a > b
+            ">=" => a >= b
+            "=" => a == b
+            _ => false
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn c_media_side(v: str, w: f64, h: f64) -> f64 {
+    if v == "width" { return w }
+    if v == "height" { return h }
+    if v == "aspect-ratio" { return w / h }
+    c_media_len(v)
+}
+
+priv fn c_media_len(v: str) -> f64 {
+    let toks: Vec<Tok> = []
+    tokenize_css(v, mut toks)
+    for t in toks {
+        if t.k == .Num { return t.num }
+        if t.k == .Dim {
+            let u = lower(tok_text(v, t))
+            return match u {
+                "px" => t.num
+                "em" => t.num * 16.0
+                "rem" => t.num * 16.0
+                "pt" => t.num * 4.0 / 3.0
+                "in" => t.num * 96.0
+                "cm" => t.num * 96.0 / 2.54
+                "mm" => t.num * 96.0 / 25.4
+                _ => t.num
+            }
+        }
+    }
+    0.0
+}
+
+priv fn c_media_res(v: str) -> f64 {
+    let n = c_media_len(v)
+    if v.ends_with("dpi") { return n / 96.0 }
+    if v.ends_with("dpcm") { return n * 2.54 / 96.0 }
+    n
+}
+
+priv fn c_media_ratio(v: str) -> f64 {
+    let slash = v.find("/") ?? std.u64.MAX
+    if slash == std.u64.MAX { return std.num.parse_f64(v.trim()) ?? 1.0 }
+    let a = std.num.parse_f64(v[..slash].trim()) ?? 1.0
+    let b = std.num.parse_f64(v[slash + 1..].trim()) ?? 1.0
+    if b == 0.0 { 1.0 } else { a / b }
+}

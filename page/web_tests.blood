@@ -1,0 +1,121 @@
+namespace page
+
+priv fn hexb(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        let hi = hexv(s.byte(i))
+        let lo = hexv(s.byte(i + 1))
+        out.push((hi * 16 + lo).to_u8())
+        i += 2
+    }
+    out
+}
+priv fn hexv(c: u8) -> u64 { if c >= 'a' { (c - 'a' + 10).to_u64() } else { (c - '0').to_u64() } }
+
+test "picture sizes from PNG, WebP and JPEG heads" {
+    let png = picture_size(hexb("89504e470d0a1a0a0000000d4948445200000258000001900802000000"))
+    assert png == .Some(PicSize { w: 600.0, h: 400.0 })
+    let webp = picture_size(hexb("524946464c880000574542505650382040880000904a029d012a000200023e55268f45a3a22125a7"))
+    assert webp == .Some(PicSize { w: 512.0, h: 512.0 })
+    // SOI, APP0 of 16 bytes, SOF0 with height 480 and width 640
+    let jpg = picture_size(hexb("ffd8ffe000104a46494600010100000100010000ffc000110801e0028003012200021101031101"))
+    assert jpg == .Some(PicSize { w: 640.0, h: 480.0 })
+    let gif = picture_size(hexb("4749463839610a001400"))
+    assert gif == .Some(PicSize { w: 10.0, h: 20.0 })
+}
+
+test "SVG size from width and height, or the viewBox" {
+    let a = picture_size(std.bytes.of_str("<?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"32px\">"))
+    assert a == .Some(PicSize { w: 64.0, h: 32.0 })
+    let b = picture_size(std.bytes.of_str("<svg viewBox=\"0 0 200 100\" width=\"50\"></svg>"))
+    assert b == .Some(PicSize { w: 50.0, h: 25.0 })
+    let c = picture_size(std.bytes.of_str("<svg viewBox='0,0,30,40'></svg>"))
+    assert c == .Some(PicSize { w: 30.0, h: 40.0 })
+}
+
+test "composition CSS is scoped as the runtime does" {
+    let css = "@font-face{font-family:'O';src:url('a.ttf')}\n#root{position:absolute}\n#root *{box-sizing:border-box}\n.a, .b > i{color:red}\n@media (min-width: 10px){.c{x:y}}\nbody{margin:0}\n@keyframes k{from{opacity:0}to{opacity:1}}"
+    let out = scope_css(css, "p01", "root")
+    assert out.contains("@font-face{font-family:'O';src:url('a.ttf')}")
+    assert out.contains("[data-composition-id=\"p01\"] [data-hf-authored-id=\"root\"]{position:absolute}")
+    assert out.contains("[data-composition-id=\"p01\"] [data-hf-authored-id=\"root\"] *{box-sizing:border-box}")
+    assert out.contains("[data-composition-id=\"p01\"] .a, [data-composition-id=\"p01\"] .b > i{color:red}")
+    assert out.contains("@media (min-width: 10px){[data-composition-id=\"p01\"] .c{x:y}}")
+    assert out.contains("[data-composition-id=\"p01\"] > [data-hf-inner-root]{margin:0}")
+    assert out.contains("@keyframes k{from{opacity:0}to{opacity:1}}")
+    assert scope_selectors("#rootx", "[h]", "root") == "[h] #rootx"
+}
+
+test "local paths of URLs in the page" {
+    let p = Page.new(Doc.new(), "D:/x/")
+    assert p.folder == "D:/x"
+    assert p.local_path("assets/a%20b.png?v=1") == "assets/a b.png"
+    assert p.local_path("./assets/x.webp") == "assets/x.webp"
+    assert p.local_path("http://localhost/assets/x.webp") == "assets/x.webp"
+    assert p.local_path("https://example.com/x.png") == ""
+}
+
+test "inline style text and the style attribute" {
+    let d = parse_html("<html><body><div id=a style='color: red'></div></body></html>")
+    let p = Page.new(d, ".")
+    let a = p.doc.by_id("a")
+    p.style_set(a, "opacity", "0.5", false)
+    p.style_set(a, "visibility", "hidden", true)
+    assert p.style_text(a) == "color: red; opacity: 0.5; visibility: hidden !important;"
+    assert p.attr(a, "style") == .Some("color: red; opacity: 0.5; visibility: hidden !important;")
+    p.style_remove(a, "color")
+    assert p.style_get(a, "opacity") == "0.5"
+    assert p.outer_html(a) == "<div id=\"a\" style=\"opacity: 0.5; visibility: hidden !important;\"></div>"
+}
+
+test "a project opens: compositions mounted and scoped, clips and media timed" {
+    provide { std.sys.Host } {
+        // the test runner removes its temporary root afterwards
+        let root = std.r#test.TempDir.with_prefix("bf-web")?.keep().replace("\\", "/")
+        std.sys.Fs.make_dir_all("${root}/compositions")?
+        std.sys.write_text("${root}/index.html", "<!doctype html><html><head><style>#root{width:640px}</style></head><body>\n<div id=\"root\" data-composition-id=\"main\" data-start=\"0\" data-duration=\"20\" data-width=\"640\" data-height=\"360\" data-fps=\"30\">\n<div id=\"a\" data-composition-id=\"a\" data-composition-src=\"compositions/a.html\" data-start=\"2\" data-duration=\"5\"></div>\n<audio id=\"music\" src=\"assets/m.mp3\" data-start=\"1\" data-duration=\"10\" data-volume=\"0.5\"></audio>\n</div></body></html>")?
+        std.sys.write_text("${root}/compositions/a.html", "<template><style>#root{color:red} .t{opacity:0}</style>\n<div id=\"root\" data-composition-id=\"a\" data-width=\"640\" data-height=\"360\" data-duration=\"5\">\n<p class=\"t\" id=\"t\" data-start=\"1\" data-duration=\"2\">hi</p><script>var x = 1</script></div></template>")?
+        let w = open(root)?
+        assert w.width == 640.0 && w.height == 360.0 && w.fps == 30.0 && w.length == 20.0
+        assert w.media.len() == 1
+        assert w.media[0].start == 1.0 && w.media[0].duration == 10.0 && w.media[0].volume == 0.5 && w.media[0].src == "assets/m.mp3"
+        let d = w.vm.host.doc
+        let host = d.by_id("a")
+        let inner = d.nodes[host.to_u64()].first
+        while d.nodes[inner.to_u64()].kind != .Element { inner = d.nodes[inner.to_u64()].next }
+        assert d.attr(inner, "data-hf-authored-id") == .Some("root")
+        assert d.attr(inner, "data-hf-inner-root") == .Some("true")
+        assert !d.has_attr(inner, "data-composition-id")
+        // the script was taken out of the tree
+        let t = d.by_id("t")
+        assert d.nodes[t.to_u64()].next == NONE || d.nodes[d.nodes[t.to_u64()].next.to_u64()].kind != .Element
+        let css = ""
+        let at = d.next_in(d.root, d.root)
+        while at != NONE {
+            if d.nodes[at.to_u64()].kind == .Element && d.attr(at, "data-hf-composition") == .Some("a") { css = d.text_content(at) }
+            at = d.next_in(at, d.root)
+        }
+        assert css.contains("[data-composition-id=\"a\"] [data-hf-authored-id=\"root\"]{color:red}")
+        // the paragraph starts 1 s into its composition, which starts at 2 s
+        w.seek(0.5)
+        assert w.vm.host.style_get(t, "visibility") == "hidden" && w.vm.host.style_priority(t, "visibility") == "important"
+        w.seek(3.5)
+        assert w.vm.host.style_get(t, "visibility") == "visible"
+        assert !w.vm.host.doc.has_attr(t, "data-hf-clip-hidden")
+        w.seek(5.0)
+        assert w.vm.host.style_get(t, "visibility") == "hidden"
+    }
+}
+
+test "canvas calls from a script reach the commands" {
+    let vm = js.Vm.create(Page.new(parse_html("<html><body><canvas id=c width=100 height=50></canvas></body></html>"), "."))
+    install_web(mut vm)?
+    let _ = vm.run("const x = document.getElementById('c').getContext('2d'); x.fillText('Prague', 10, 20); x.beginPath(); x.arc(5, 6, 4, 0, 7); x.fill();", "t.js")?
+    let c = vm.host.ctxs[0].cmds
+    // TEXT: string id, x, y
+    assert c[0] == 3.0 && vm.host.tables.strings[c[1].to_u64()] == "Prague" && c[2] == 10.0
+    // then FILL of an inline circle path: -1, length 4, verb 6, x, y, r
+    let f: u64 = 21
+    assert c[f] == 1.0 && c[f + 13] == -1.0 && c[f + 15] == 6.0 && c[f + 16] == 5.0 && c[f + 17] == 6.0 && c[f + 18] == 4.0
+}

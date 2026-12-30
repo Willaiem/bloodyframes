@@ -1,0 +1,183 @@
+namespace page
+
+// The fonts of a page: faces by family, the choice of a face for a style, and text widths with a cache.
+
+/// One face of a family, as named by @font-face or the font file.
+pub struct FontFace {
+    pub family: str // small letters
+    pub face: font.Face
+    pub file: str = "" // path under the project, for the renderer
+}
+
+/// Widths measured in one face, size, weight, letter spacing and tabular setting.
+priv struct WidthSlot {
+    face: u32
+    size: f64
+    weight: f64
+    spacing: f64
+    tabular: bool
+    m: Map<str, f64> = Map.new()
+}
+
+/// The faces of the page, and widths measured so far.
+pub struct Fonts {
+    pub faces: Vec<FontFace> = []
+    priv slots: Vec<WidthSlot> = []
+    priv last: u64 = 0
+    priv known_metrics: Vec<(f64, f64, f64, f64)> = [] // size, weight, ascent, descent
+    priv buf: font.Buf = font.Buf.new()
+}
+
+pub fn Fonts.new() -> Fonts { Fonts {} }
+
+/// Adds a face under a family name (case is ignored).
+pub fn Fonts.add(mut fonts: Fonts, family: str, move face: font.Face) {
+    fonts.faces.push(FontFace { family: lower(family), face })
+    fonts.slots = []
+}
+
+/// The same for a face from a file of the project.
+pub fn Fonts.add_file(mut fonts: Fonts, family: str, move face: font.Face, file: str) {
+    fonts.add(family, face)
+    fonts.faces[fonts.faces.len() - 1].file = file.clone()
+}
+
+/// Gives the DOM width of a text, as if measured, for tests: it wins over the font.
+pub fn Fonts.know_width(mut fonts: Fonts, face: u32, text: str, size: f64, weight: f64, spacing: f64, tabular: bool, w: f64) {
+    let i = slot(mut fonts, face, size, weight, spacing, tabular)
+    fonts.slots[i].m.insert(text.clone(), w)
+}
+
+/// Gives ascent and descent for a size and weight, for tests: they win over the font.
+pub fn Fonts.know_metrics(mut fonts: Fonts, size: f64, weight: f64, ascent: f64, descent: f64) {
+    fonts.known_metrics.push((size, weight, ascent, descent))
+}
+
+/// Number of the face for a family list, weight and italic: the first family that has a face, and in it
+/// the nearest weight by the CSS Fonts 4 rules. NONE when no family has a face.
+pub fn Fonts.find(fonts: Fonts, families: Vec<str>, weight: f64, italic: bool) -> u32 {
+    for fam in families {
+        let best: u32 = NONE
+        let best_score: f64 = std.f64.INFINITY
+        for i in 0..fonts.faces.len() {
+            if !same_name(fonts.faces[i].family, fam) { continue }
+            let fc = fonts.faces[i].face
+            let s = weight_distance(fc, weight) + (if fc.italic != italic { 10000.0 } else { 0.0 })
+            if s < best_score {
+                best_score = s
+                best = i.to_u32()
+            }
+        }
+        if best != NONE { return best }
+    }
+    NONE
+}
+
+/// Family names compare without regard to ASCII case.
+priv fn same_name(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        let xl = if x >= 'A' && x <= 'Z' { x + 32 } else { x }
+        let yl = if y >= 'A' && y <= 'Z' { y + 32 } else { y }
+        if xl != yl { return false }
+    }
+    true
+}
+
+/// How far a face is from a wanted weight, smaller is better, by the CSS Fonts 4 matching order.
+priv fn weight_distance(f: font.Face, w: f64) -> f64 {
+    if w >= f.weight_min && w <= f.weight_max { return 0.0 }
+    let near = if w < f.weight_min { f.weight_min } else { f.weight_max }
+    let d = std.f64.max(near - w, w - near)
+    if w < 400.0 {
+        if near < w { d } else { 1000.0 + d }
+    } else if w <= 500.0 {
+        if near > w && near <= 500.0 { d } else if near < w { 1000.0 + d } else { 2000.0 + d }
+    } else {
+        if near > w { d } else { 1000.0 + d }
+    }
+}
+
+/// The face that draws character `c`: `primary` when it has it, else the first face of the family list that has it.
+/// NONE when no face has it.
+pub fn Fonts.face_for_char(fonts: Fonts, families: Vec<str>, weight: f64, italic: bool, primary: u32, c: u32) -> u32 {
+    if primary != NONE && primary.to_u64() < fonts.faces.len() && fonts.faces[primary.to_u64()].face.has(c) { return primary }
+    for fam in families {
+        for i in 0..fonts.faces.len() {
+            if same_name(fonts.faces[i].family, fam) && fonts.faces[i].face.has(c) { return i.to_u32() }
+        }
+    }
+    NONE
+}
+
+/// The face has a glyph for c.
+pub fn Fonts.has(fonts: Fonts, face: u32, c: u32) -> bool {
+    face != NONE && face.to_u64() < fonts.faces.len() && fonts.faces[face.to_u64()].face.has(c)
+}
+
+priv fn slot(mut fonts: Fonts, face: u32, size: f64, weight: f64, spacing: f64, tabular: bool) -> u64 {
+    let l = fonts.last
+    if l < fonts.slots.len() {
+        let s = fonts.slots[l]
+        if s.face == face && s.size == size && s.weight == weight && s.spacing == spacing && s.tabular == tabular { return l }
+    }
+    for i in 0..fonts.slots.len() {
+        let s = fonts.slots[i]
+        if s.face == face && s.size == size && s.weight == weight && s.spacing == spacing && s.tabular == tabular {
+            fonts.last = i
+            return i
+        }
+    }
+    fonts.slots.push(WidthSlot { face, size, weight, spacing, tabular })
+    fonts.last = fonts.slots.len() - 1
+    fonts.last
+}
+
+/// Width of a text as a span in Chrome, in px with 1/64 px steps.
+pub fn Fonts.width(mut fonts: Fonts, face: u32, text: view str, size: f64, weight: f64, spacing: f64, tabular: bool) -> f64 {
+    if text.len() == 0 { return 0.0 }
+    let i = slot(mut fonts, face, size, weight, spacing, tabular)
+    if fonts.slots[i].m.get_view(text) is .Some(w) { return w }
+    let w = if face != NONE && face.to_u64() < fonts.faces.len() {
+        fonts.faces[face.to_u64()].face.measure_dom_with(text.to_owned(), size, weight, spacing, tabular, mut fonts.buf)
+    } else { 0.0 }
+    fonts.slots[i].m.insert(text.to_owned(), w)
+    w
+}
+
+/// Width of `text` shaped in one run with `next` after it: kerning with `next` counts, `next` itself does not.
+pub fn Fonts.width_before(mut fonts: Fonts, face: u32, text: view str, next: view str, size: f64, weight: f64, spacing: f64, tabular: bool) -> f64 {
+    if text.len() == 0 { return 0.0 }
+    if face == NONE || face.to_u64() >= fonts.faces.len() { return 0.0 }
+    let key = text.to_owned()
+    key.push("\u{0}")
+    key.push(next.to_owned())
+    let i = slot(mut fonts, face, size, weight, spacing, tabular)
+    if fonts.slots[i].m.get_view(key) is .Some(w) { return w }
+    let whole = text.to_owned()
+    whole.push(next.to_owned())
+    let gs = fonts.faces[face.to_u64()].face.shape_dom(whole, size, weight, spacing, tabular)
+    let sum: f32 = 0.0
+    for g in gs { if g.cluster < text.len() { sum = sum + g.advance.to_f32() } }
+    let w = std.f64.ceil(sum.to_f64() * 64.0) / 64.0
+    fonts.slots[i].m.insert(key, w)
+    w
+}
+
+/// Ascent and descent of a face at a size, rounded as Chrome does.
+pub fn Fonts.metrics(fonts: Fonts, face: u32, size: f64, weight: f64) -> (f64, f64) {
+    for m in fonts.known_metrics {
+        if m.0 == size && m.1 == weight { return (m.2, m.3) }
+    }
+    if face == NONE || face.to_u64() >= fonts.faces.len() { return (std.f64.round(size * 0.9), std.f64.round(size * 0.25)) }
+    let f = fonts.faces[face.to_u64()].face
+    (f.ascent(size), f.descent(size))
+}
+
+/// Line gap of a face at a size, unrounded px.
+pub fn Fonts.line_gap(fonts: Fonts, face: u32, size: f64) -> f64 {
+    if face == NONE || face.to_u64() >= fonts.faces.len() { return 0.0 }
+    fonts.faces[face.to_u64()].face.line_gap(size)
+}

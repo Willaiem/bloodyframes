@@ -1,0 +1,440 @@
+namespace page
+
+// Layout on small trees, for what the film's compositions do not use. Expected values follow from the CSS specs.
+
+priv fn t_doc() -> (Doc, u32) {
+    let d = Doc.new()
+    let html = d.create_element("html")
+    d.append(d.root, html)
+    let body = d.create_element("body")
+    d.append(html, body)
+    (d, body)
+}
+
+priv fn t_el(mut d: Doc, parent: u32) -> u32 {
+    let n = d.create_element("div")
+    d.append(parent, n)
+    n
+}
+
+priv fn t_styles(mut d: Doc) {
+    while d.style.len() < d.nodes.len() { d.style.push(Computed { display: .Block }) }
+}
+
+priv fn t_px(v: f64) -> Len { .Px { v } }
+
+priv fn t_run(mut d: Doc) {
+    let f = Fonts.new()
+    layout(mut d, mut f, 800.0, 600.0)
+}
+
+priv fn t_at(d: Doc, n: u32) -> (f64, f64, f64, f64) {
+    let a = d.area[n.to_u64()]
+    (a.x, a.y, a.w, a.h)
+}
+
+test "block: width fills, margins between siblings collapse to the largest" {
+    let (d, body) = t_doc()
+    let a = t_el(mut d, body)
+    let b = t_el(mut d, body)
+    t_styles(mut d)
+    d.style[a.to_u64()].h = t_px(10.0)
+    d.style[a.to_u64()].mb = t_px(20.0)
+    d.style[b.to_u64()].h = t_px(10.0)
+    d.style[b.to_u64()].mt = t_px(30.0)
+    t_run(mut d)
+    assert t_at(d, a) == (0.0, 0.0, 800.0, 10.0)
+    assert t_at(d, b) == (0.0, 40.0, 800.0, 10.0)
+    assert t_at(d, body).3 == 50.0
+}
+
+test "block: a negative margin is added to the largest positive one" {
+    let (d, body) = t_doc()
+    let a = t_el(mut d, body)
+    let b = t_el(mut d, body)
+    t_styles(mut d)
+    d.style[a.to_u64()].h = t_px(10.0)
+    d.style[a.to_u64()].mb = t_px(20.0)
+    d.style[b.to_u64()].h = t_px(10.0)
+    d.style[b.to_u64()].mt = t_px(-5.0)
+    t_run(mut d)
+    assert t_at(d, b).1 == 25.0
+}
+
+test "block: the first child's top margin leaves a parent without border or padding" {
+    let (d, body) = t_doc()
+    let p = t_el(mut d, body)
+    let c = t_el(mut d, p)
+    t_styles(mut d)
+    d.style[p.to_u64()].mt = t_px(10.0)
+    d.style[c.to_u64()].mt = t_px(25.0)
+    d.style[c.to_u64()].h = t_px(5.0)
+    t_run(mut d)
+    // the margins collapse to 25: parent and child both start there
+    assert t_at(d, p).1 == 25.0
+    assert t_at(d, c).1 == 25.0
+    assert t_at(d, p).3 == 5.0
+    // with padding they do not
+    let (d2, body2) = t_doc()
+    let p2 = t_el(mut d2, body2)
+    let c2 = t_el(mut d2, p2)
+    t_styles(mut d2)
+    d2.style[p2.to_u64()].mt = t_px(10.0)
+    d2.style[p2.to_u64()].pt = t_px(1.0)
+    d2.style[c2.to_u64()].mt = t_px(25.0)
+    d2.style[c2.to_u64()].h = t_px(5.0)
+    t_run(mut d2)
+    assert t_at(d2, p2).1 == 10.0
+    assert t_at(d2, c2).1 == 36.0
+    assert t_at(d2, p2).3 == 31.0
+}
+
+test "block: an empty box lets margins collapse through it" {
+    let (d, body) = t_doc()
+    let a = t_el(mut d, body)
+    let e = t_el(mut d, body)
+    let b = t_el(mut d, body)
+    t_styles(mut d)
+    d.style[a.to_u64()].h = t_px(10.0)
+    d.style[a.to_u64()].mb = t_px(10.0)
+    d.style[e.to_u64()].mt = t_px(15.0)
+    d.style[e.to_u64()].mb = t_px(5.0)
+    d.style[b.to_u64()].h = t_px(10.0)
+    d.style[b.to_u64()].mt = t_px(12.0)
+    t_run(mut d)
+    // 10, 15, 5 and 12 collapse into 15
+    assert t_at(d, b).1 == 25.0
+}
+
+test "block: percentages, box-sizing, min and max width, auto margins" {
+    let (d, body) = t_doc()
+    let a = t_el(mut d, body)
+    let b = t_el(mut d, body)
+    let c = t_el(mut d, body)
+    t_styles(mut d)
+    d.style[a.to_u64()].w = .Pct { v: 50.0 }
+    d.style[a.to_u64()].pl = t_px(10.0)
+    d.style[a.to_u64()].border = Sides { t: 0.0, r: 0.0, b: 0.0, l: 5.0 }
+    d.style[a.to_u64()].h = t_px(1.0)
+    d.style[b.to_u64()].w = .Pct { v: 50.0 }
+    d.style[b.to_u64()].pl = t_px(10.0)
+    d.style[b.to_u64()].border_box = true
+    d.style[b.to_u64()].max_w = t_px(300.0)
+    d.style[b.to_u64()].h = t_px(1.0)
+    d.style[c.to_u64()].w = t_px(200.0)
+    d.style[c.to_u64()].ml = .Auto
+    d.style[c.to_u64()].mr = .Auto
+    d.style[c.to_u64()].h = t_px(1.0)
+    t_run(mut d)
+    assert t_at(d, a).2 == 415.0
+    assert t_at(d, b).2 == 300.0
+    assert t_at(d, c).0 == 300.0
+}
+
+test "abs: insets, shrink to fit, bottom and right, auto margins centre" {
+    let (d, body) = t_doc()
+    let r = t_el(mut d, body)
+    let a = t_el(mut d, r)
+    let b = t_el(mut d, r)
+    let c = t_el(mut d, r)
+    let ca = t_el(mut d, c)
+    t_styles(mut d)
+    d.style[r.to_u64()].position = .Relative
+    d.style[r.to_u64()].h = t_px(400.0)
+    d.style[r.to_u64()].w = t_px(600.0)
+    d.style[r.to_u64()].border = Sides { t: 2.0, r: 2.0, b: 2.0, l: 2.0 }
+    d.style[a.to_u64()].position = .Absolute
+    d.style[a.to_u64()].left = t_px(10.0)
+    d.style[a.to_u64()].right = t_px(20.0)
+    d.style[a.to_u64()].top = t_px(5.0)
+    d.style[a.to_u64()].h = t_px(30.0)
+    d.style[b.to_u64()].position = .Absolute
+    d.style[b.to_u64()].right = t_px(0.0)
+    d.style[b.to_u64()].bottom = t_px(0.0)
+    d.style[b.to_u64()].w = t_px(50.0)
+    d.style[b.to_u64()].h = t_px(40.0)
+    d.style[c.to_u64()].position = .Absolute
+    d.style[c.to_u64()].left = t_px(0.0)
+    d.style[c.to_u64()].right = t_px(0.0)
+    d.style[c.to_u64()].top = t_px(0.0)
+    d.style[c.to_u64()].bottom = t_px(0.0)
+    d.style[c.to_u64()].w = t_px(100.0)
+    d.style[c.to_u64()].h = t_px(100.0)
+    d.style[c.to_u64()].ml = .Auto
+    d.style[c.to_u64()].mr = .Auto
+    d.style[c.to_u64()].mt = .Auto
+    d.style[c.to_u64()].mb = .Auto
+    d.style[ca.to_u64()].w = t_px(30.0)
+    d.style[ca.to_u64()].h = t_px(7.0)
+    t_run(mut d)
+    // the padding box of r is 600 x 400 at (2, 2)
+    assert t_at(d, a) == (12.0, 7.0, 570.0, 30.0)
+    assert t_at(d, b) == (552.0, 362.0, 50.0, 40.0)
+    assert t_at(d, c) == (252.0, 152.0, 100.0, 100.0)
+}
+
+test "abs: width auto with one inset shrinks to the content" {
+    let (d, body) = t_doc()
+    let a = t_el(mut d, body)
+    let k = t_el(mut d, a)
+    t_styles(mut d)
+    d.style[a.to_u64()].position = .Absolute
+    d.style[a.to_u64()].left = t_px(10.0)
+    d.style[a.to_u64()].top = t_px(10.0)
+    d.style[a.to_u64()].pl = t_px(4.0)
+    d.style[k.to_u64()].w = t_px(123.0)
+    d.style[k.to_u64()].h = t_px(9.0)
+    t_run(mut d)
+    assert t_at(d, a) == (10.0, 10.0, 127.0, 9.0)
+}
+
+priv fn t_flex(mut d: Doc, parent: u32, w: f64, n: u64) -> (u32, Vec<u32>) {
+    let c = t_el(mut d, parent)
+    let ks: Vec<u32> = []
+    for i in 0..n { ks.push(t_el(mut d, c)) }
+    t_styles(mut d)
+    d.style[c.to_u64()].display = .Flex
+    d.style[c.to_u64()].w = t_px(w)
+    (c, ks)
+}
+
+test "flex: grow shares the free space by factor" {
+    let (d, body) = t_doc()
+    let (c, ks) = t_flex(mut d, body, 600.0, 3)
+    for k in ks {
+        d.style[k.to_u64()].basis = t_px(100.0)
+        d.style[k.to_u64()].h = t_px(10.0)
+    }
+    d.style[ks[0].to_u64()].grow = 1.0
+    d.style[ks[1].to_u64()].grow = 2.0
+    t_run(mut d)
+    // free 300: 100 and 200
+    assert t_at(d, ks[0]) == (0.0, 0.0, 200.0, 10.0)
+    assert t_at(d, ks[1]) == (200.0, 0.0, 300.0, 10.0)
+    assert t_at(d, ks[2]) == (500.0, 0.0, 100.0, 10.0)
+}
+
+test "flex: an item that hits its min width is frozen and the rest flex again" {
+    let (d, body) = t_doc()
+    let (c, ks) = t_flex(mut d, body, 300.0, 2)
+    for k in ks {
+        d.style[k.to_u64()].basis = t_px(200.0)
+        d.style[k.to_u64()].h = t_px(10.0)
+    }
+    d.style[ks[0].to_u64()].min_w = t_px(180.0)
+    t_run(mut d)
+    // shrinking 100 evenly gives 150 each; the first is held at 180, the second takes 120
+    assert t_at(d, ks[0]).2 == 180.0
+    assert t_at(d, ks[1]).2 == 120.0
+    assert t_at(d, ks[1]).0 == 180.0
+}
+
+test "flex: grow with a max width gives the rest to the others" {
+    let (d, body) = t_doc()
+    let (c, ks) = t_flex(mut d, body, 500.0, 2)
+    for k in ks {
+        d.style[k.to_u64()].basis = t_px(100.0)
+        d.style[k.to_u64()].grow = 1.0
+        d.style[k.to_u64()].h = t_px(10.0)
+    }
+    d.style[ks[0].to_u64()].max_w = t_px(150.0)
+    t_run(mut d)
+    assert t_at(d, ks[0]).2 == 150.0
+    assert t_at(d, ks[1]).2 == 350.0
+}
+
+test "flex: shrink is weighted by the base size" {
+    let (d, body) = t_doc()
+    let (c, ks) = t_flex(mut d, body, 300.0, 2)
+    d.style[ks[0].to_u64()].basis = t_px(100.0)
+    d.style[ks[1].to_u64()].basis = t_px(300.0)
+    for k in ks { d.style[k.to_u64()].h = t_px(10.0) }
+    t_run(mut d)
+    // 100 too much: 25 from the first, 75 from the second
+    assert t_at(d, ks[0]).2 == 75.0
+    assert t_at(d, ks[1]).2 == 225.0
+}
+
+test "flex: wrap breaks lines, gaps, align-content stretch shares the height" {
+    let (d, body) = t_doc()
+    let (c, ks) = t_flex(mut d, body, 300.0, 4)
+    d.style[c.to_u64()].flex_wrap = true
+    d.style[c.to_u64()].gap_col = 10.0
+    d.style[c.to_u64()].gap_row = 20.0
+    d.style[c.to_u64()].h = t_px(200.0)
+    for k in ks { d.style[k.to_u64()].w = t_px(140.0) }
+    d.style[ks[0].to_u64()].h = t_px(30.0)
+    t_run(mut d)
+    // two lines of two; lines 30 and 0 tall, 150 left over shared: 105 and 75
+    assert t_at(d, ks[0]) == (0.0, 0.0, 140.0, 30.0)
+    assert t_at(d, ks[1]) == (150.0, 0.0, 140.0, 105.0)
+    assert t_at(d, ks[2]) == (0.0, 125.0, 140.0, 75.0)
+    assert t_at(d, ks[3]) == (150.0, 125.0, 140.0, 75.0)
+}
+
+test "flex: justify and align" {
+    let (d, body) = t_doc()
+    let (c, ks) = t_flex(mut d, body, 400.0, 2)
+    d.style[c.to_u64()].content = .Between
+    d.style[c.to_u64()].items = .Center
+    d.style[c.to_u64()].h = t_px(100.0)
+    d.style[ks[0].to_u64()].w = t_px(50.0)
+    d.style[ks[0].to_u64()].h = t_px(20.0)
+    d.style[ks[1].to_u64()].w = t_px(50.0)
+    d.style[ks[1].to_u64()].h = t_px(40.0)
+    d.style[ks[1].to_u64()].self_ = .Some(.End)
+    t_run(mut d)
+    assert t_at(d, ks[0]) == (0.0, 40.0, 50.0, 20.0)
+    assert t_at(d, ks[1]) == (350.0, 60.0, 50.0, 40.0)
+}
+
+test "flex: column stretches the width and grows in height" {
+    let (d, body) = t_doc()
+    let (c, ks) = t_flex(mut d, body, 300.0, 2)
+    d.style[c.to_u64()].row = false
+    d.style[c.to_u64()].h = t_px(100.0)
+    d.style[ks[0].to_u64()].h = t_px(20.0)
+    d.style[ks[1].to_u64()].grow = 1.0
+    t_run(mut d)
+    assert t_at(d, ks[0]) == (0.0, 0.0, 300.0, 20.0)
+    assert t_at(d, ks[1]) == (0.0, 20.0, 300.0, 80.0)
+}
+
+test "flex: auto margins take the free space first" {
+    let (d, body) = t_doc()
+    let (c, ks) = t_flex(mut d, body, 300.0, 2)
+    d.style[c.to_u64()].content = .Center
+    for k in ks {
+        d.style[k.to_u64()].w = t_px(50.0)
+        d.style[k.to_u64()].h = t_px(5.0)
+    }
+    d.style[ks[1].to_u64()].ml = .Auto
+    t_run(mut d)
+    assert t_at(d, ks[0]).0 == 0.0
+    assert t_at(d, ks[1]).0 == 250.0
+}
+
+test "inline: inline blocks sit on the baseline, the line is as tall as the tallest" {
+    let (d, body) = t_doc()
+    let p = t_el(mut d, body)
+    let a = t_el(mut d, p)
+    let b = t_el(mut d, p)
+    t_styles(mut d)
+    d.style[p.to_u64()].line = .Px { v: 20.0 }
+    for k in [a, b] {
+        d.style[k.to_u64()].display = .InlineBlock
+        d.style[k.to_u64()].w = t_px(30.0)
+    }
+    d.style[a.to_u64()].h = t_px(10.0)
+    d.style[b.to_u64()].h = t_px(50.0)
+    d.style[b.to_u64()].mr = t_px(5.0)
+    t_run(mut d)
+    // no faces: ascent 14, descent 4 at 16px, leading 2 split 1 and 1; strut 15 above, 5 below the baseline
+    // b's bottom margin edge sits on the baseline: baseline at 50, line 55 tall
+    assert t_at(d, b) == (30.0, 0.0, 30.0, 50.0)
+    assert t_at(d, a) == (0.0, 40.0, 30.0, 10.0)
+    assert t_at(d, p).3 == 55.0
+}
+
+test "inline: vertical-align moves an inline block by a length" {
+    let (d, body) = t_doc()
+    let p = t_el(mut d, body)
+    let a = t_el(mut d, p)
+    t_styles(mut d)
+    d.style[p.to_u64()].line = .Px { v: 20.0 }
+    d.style[a.to_u64()].display = .InlineBlock
+    d.style[a.to_u64()].w = t_px(30.0)
+    d.style[a.to_u64()].h = t_px(10.0)
+    d.style[a.to_u64()].valign = .Px { v: 10.0 }
+    t_run(mut d)
+    // raised by 10: its bottom 10 above the baseline; the strut keeps 15 above the baseline, so the baseline is at 20
+    assert t_at(d, a) == (0.0, 0.0, 30.0, 10.0)
+    assert t_at(d, p).3 == 25.0
+}
+
+test "display none and contents" {
+    let (d, body) = t_doc()
+    let a = t_el(mut d, body)
+    let b = t_el(mut d, body)
+    let bc = t_el(mut d, b)
+    let c = t_el(mut d, body)
+    t_styles(mut d)
+    d.style[a.to_u64()].display = .None
+    d.style[a.to_u64()].h = t_px(100.0)
+    d.style[b.to_u64()].display = .Contents
+    d.style[bc.to_u64()].h = t_px(7.0)
+    d.style[c.to_u64()].h = t_px(3.0)
+    t_run(mut d)
+    assert !d.area[a.to_u64()].there
+    assert !d.area[b.to_u64()].there
+    assert t_at(d, bc) == (0.0, 0.0, 800.0, 7.0)
+    assert t_at(d, c) == (0.0, 7.0, 800.0, 3.0)
+}
+
+test "images: natural size, one side given, the other from the ratio" {
+    let (d, body) = t_doc()
+    let i = d.create_element("img")
+    d.append(body, i)
+    let j = d.create_element("img")
+    d.append(body, j)
+    t_styles(mut d)
+    d.nodes[i.to_u64()].pic_w = 200.0
+    d.nodes[i.to_u64()].pic_h = 100.0
+    d.nodes[j.to_u64()].pic_w = 200.0
+    d.nodes[j.to_u64()].pic_h = 100.0
+    d.style[j.to_u64()].h = t_px(30.0)
+    t_run(mut d)
+    assert t_at(d, i) == (0.0, 0.0, 200.0, 100.0)
+    assert t_at(d, j) == (0.0, 100.0, 60.0, 30.0)
+}
+
+test "relative position moves the box, not its neighbours" {
+    let (d, body) = t_doc()
+    let a = t_el(mut d, body)
+    let b = t_el(mut d, body)
+    t_styles(mut d)
+    d.style[a.to_u64()].position = .Relative
+    d.style[a.to_u64()].left = t_px(7.0)
+    d.style[a.to_u64()].bottom = t_px(3.0)
+    d.style[a.to_u64()].h = t_px(10.0)
+    d.style[b.to_u64()].h = t_px(10.0)
+    t_run(mut d)
+    assert t_at(d, a) == (7.0, -3.0, 800.0, 10.0)
+    assert t_at(d, b).1 == 10.0
+}
+
+test "break classes: spaces, hyphens, dashes, no-break spaces" {
+    assert can_break(LB_SP, LB_AL, LB_AL)
+    assert !can_break(LB_AL, LB_AL, LB_AL)
+    assert can_break(LB_HY, LB_AL, LB_AL)
+    assert !can_break(LB_HY, LB_NU, LB_AL)
+    assert can_break(LB_BA, LB_AL, LB_AL)
+    assert !can_break(LB_GL, LB_BA, LB_AL)
+    assert !can_break(LB_AL, LB_GL, LB_AL)
+    assert !can_break(LB_SP, LB_SY, LB_AL)
+    assert can_break(LB_SY, LB_AL, LB_AL)
+    assert !can_break(LB_AL, LB_IS, LB_AL)
+    assert lb_class(0x2013) == LB_BA
+    assert lb_class(0xA0) == LB_GL
+}
+
+test "flex: a text item laid out twice keeps one set of lines" {
+    let (d, body) = t_doc()
+    let (c, ks) = t_flex(mut d, body, 300.0, 2)
+    let t = d.create_text("376 km")
+    d.append(ks[1], t)
+    t_styles(mut d)
+    d.style[t.to_u64()] = Computed {}
+    d.style[c.to_u64()].items = .Center
+    d.style[c.to_u64()].h = t_px(47.0)
+    d.style[ks[0].to_u64()].grow = 1.0
+    d.style[ks[0].to_u64()].h = t_px(18.0)
+    d.style[ks[1].to_u64()].w = t_px(108.0)
+    d.style[ks[1].to_u64()].align = .Right
+    let f = Fonts.new()
+    f.know_width(NONE, "376 km", 16.0, 400.0, 0.0, false, 50.0)
+    layout(mut d, mut f, 800.0, 600.0)
+    assert d.runs.len() == 1
+    layout(mut d, mut f, 800.0, 600.0)
+    assert d.runs.len() == 1
+}

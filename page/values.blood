@@ -1,0 +1,2922 @@
+namespace page
+
+// CSS values: property names, shorthands, lengths, calc(), colours, gradients, shadows, and the text getComputedStyle gives.
+
+// Longhands. Inherited ones come first, up to P_LAST_INHERITED.
+pub const P_FONT_SIZE: u16 = 0
+pub const P_COLOR: u16 = 1
+pub const P_FONT_FAMILY: u16 = 2
+pub const P_FONT_WEIGHT: u16 = 3
+pub const P_FONT_STYLE: u16 = 4
+pub const P_LINE_HEIGHT: u16 = 5
+pub const P_LETTER_SPACING: u16 = 6
+pub const P_FONT_VARIANT_NUMERIC: u16 = 7
+pub const P_TEXT_ALIGN: u16 = 8
+pub const P_TEXT_WRAP_MODE: u16 = 9
+pub const P_TEXT_WRAP_STYLE: u16 = 10
+pub const P_WHITE_SPACE_COLLAPSE: u16 = 11
+pub const P_TEXT_SHADOW: u16 = 12
+pub const P_VISIBILITY: u16 = 13
+pub const P_LAST_INHERITED: u16 = 13
+pub const P_DISPLAY: u16 = 14
+pub const P_POSITION: u16 = 15
+pub const P_OPACITY: u16 = 16
+pub const P_Z_INDEX: u16 = 17
+pub const P_BOX_SIZING: u16 = 18
+pub const P_WIDTH: u16 = 19
+pub const P_HEIGHT: u16 = 20
+pub const P_MIN_WIDTH: u16 = 21
+pub const P_MIN_HEIGHT: u16 = 22
+pub const P_MAX_WIDTH: u16 = 23
+pub const P_MAX_HEIGHT: u16 = 24
+pub const P_TOP: u16 = 25
+pub const P_RIGHT: u16 = 26
+pub const P_BOTTOM: u16 = 27
+pub const P_LEFT: u16 = 28
+pub const P_MARGIN_TOP: u16 = 29 // +1 right, +2 bottom, +3 left
+pub const P_PADDING_TOP: u16 = 33
+pub const P_BORDER_TOP_WIDTH: u16 = 37
+pub const P_BORDER_TOP_STYLE: u16 = 41
+pub const P_BORDER_TOP_COLOR: u16 = 45
+pub const P_RADIUS_TL: u16 = 49 // top left, top right, bottom right, bottom left
+pub const P_OUTLINE_STYLE: u16 = 53
+pub const P_OUTLINE_WIDTH: u16 = 54
+pub const P_OUTLINE_COLOR: u16 = 55
+pub const P_OUTLINE_OFFSET: u16 = 56
+pub const P_BACKGROUND_COLOR: u16 = 57
+pub const P_BACKGROUND_IMAGE: u16 = 58
+pub const P_BOX_SHADOW: u16 = 59
+pub const P_OVERFLOW_X: u16 = 60
+pub const P_OVERFLOW_Y: u16 = 61
+pub const P_TEXT_OVERFLOW: u16 = 62
+pub const P_VERTICAL_ALIGN: u16 = 63
+pub const P_FLEX_DIRECTION: u16 = 64
+pub const P_FLEX_WRAP: u16 = 65
+pub const P_ALIGN_ITEMS: u16 = 66
+pub const P_ALIGN_SELF: u16 = 67
+pub const P_JUSTIFY_CONTENT: u16 = 68
+pub const P_ALIGN_CONTENT: u16 = 69
+pub const P_ROW_GAP: u16 = 70
+pub const P_COLUMN_GAP: u16 = 71
+pub const P_FLEX_GROW: u16 = 72
+pub const P_FLEX_SHRINK: u16 = 73
+pub const P_FLEX_BASIS: u16 = 74
+pub const P_OBJECT_FIT: u16 = 75
+pub const P_TRANSFORM: u16 = 76
+pub const P_TRANSFORM_ORIGIN: u16 = 77
+pub const P_CLIP_PATH: u16 = 78
+pub const P_COUNT: u16 = 79
+// Shorthands
+pub const P_MARGIN: u16 = 100
+pub const P_PADDING: u16 = 101
+pub const P_BORDER: u16 = 102
+pub const P_BORDER_TOP: u16 = 103 // +1 right, +2 bottom, +3 left
+pub const P_BORDER_WIDTH: u16 = 107
+pub const P_BORDER_STYLE: u16 = 108
+pub const P_BORDER_COLOR: u16 = 109
+pub const P_BORDER_RADIUS: u16 = 110
+pub const P_OUTLINE: u16 = 111
+pub const P_BACKGROUND: u16 = 112
+pub const P_FONT: u16 = 113
+pub const P_FLEX: u16 = 114
+pub const P_FLEX_FLOW: u16 = 115
+pub const P_GAP: u16 = 116
+pub const P_OVERFLOW: u16 = 117
+pub const P_INSET: u16 = 118
+pub const P_WHITE_SPACE: u16 = 119
+pub const P_TEXT_WRAP: u16 = 120
+pub const P_PLACE_ITEMS: u16 = 121
+pub const P_PLACE_CONTENT: u16 = 122
+pub const P_PLACE_SELF: u16 = 123
+pub const P_MARGIN_INLINE: u16 = 124
+pub const P_MARGIN_BLOCK: u16 = 125
+pub const P_PADDING_INLINE: u16 = 126
+pub const P_PADDING_BLOCK: u16 = 127
+pub const P_INSET_INLINE: u16 = 128
+pub const P_INSET_BLOCK: u16 = 129
+// Others
+pub const P_CUSTOM: u16 = 200 // --name
+pub const P_UNSUPPORTED: u16 = 201 // valid CSS the engine does not do
+pub const P_SILENT: u16 = 202 // valid CSS that changes nothing in a picture
+pub const P_NONE: u16 = 0xffff // not CSS
+
+/// The id of a property name (small letters), P_NONE when it is not CSS.
+pub fn prop_id(name: str) -> u16 {
+    if name.starts_with("--") { return P_CUSTOM }
+    match name {
+        "font-size" => P_FONT_SIZE
+        "color" => P_COLOR
+        "font-family" => P_FONT_FAMILY
+        "font-weight" => P_FONT_WEIGHT
+        "font-style" => P_FONT_STYLE
+        "line-height" => P_LINE_HEIGHT
+        "letter-spacing" => P_LETTER_SPACING
+        "font-variant-numeric" => P_FONT_VARIANT_NUMERIC
+        "text-align" => P_TEXT_ALIGN
+        "text-wrap-mode" => P_TEXT_WRAP_MODE
+        "text-wrap-style" => P_TEXT_WRAP_STYLE
+        "white-space-collapse" => P_WHITE_SPACE_COLLAPSE
+        "text-shadow" => P_TEXT_SHADOW
+        "visibility" => P_VISIBILITY
+        "display" => P_DISPLAY
+        "position" => P_POSITION
+        "opacity" => P_OPACITY
+        "z-index" => P_Z_INDEX
+        "box-sizing" => P_BOX_SIZING
+        "width" => P_WIDTH
+        "inline-size" => P_WIDTH
+        "height" => P_HEIGHT
+        "block-size" => P_HEIGHT
+        "min-width" => P_MIN_WIDTH
+        "min-inline-size" => P_MIN_WIDTH
+        "min-height" => P_MIN_HEIGHT
+        "min-block-size" => P_MIN_HEIGHT
+        "max-width" => P_MAX_WIDTH
+        "max-inline-size" => P_MAX_WIDTH
+        "max-height" => P_MAX_HEIGHT
+        "max-block-size" => P_MAX_HEIGHT
+        "top" => P_TOP
+        "inset-block-start" => P_TOP
+        "right" => P_RIGHT
+        "inset-inline-end" => P_RIGHT
+        "bottom" => P_BOTTOM
+        "inset-block-end" => P_BOTTOM
+        "left" => P_LEFT
+        "inset-inline-start" => P_LEFT
+        "margin-top" => P_MARGIN_TOP
+        "margin-block-start" => P_MARGIN_TOP
+        "margin-right" => P_MARGIN_TOP + 1
+        "margin-inline-end" => P_MARGIN_TOP + 1
+        "margin-bottom" => P_MARGIN_TOP + 2
+        "margin-block-end" => P_MARGIN_TOP + 2
+        "margin-left" => P_MARGIN_TOP + 3
+        "margin-inline-start" => P_MARGIN_TOP + 3
+        "padding-top" => P_PADDING_TOP
+        "padding-block-start" => P_PADDING_TOP
+        "padding-right" => P_PADDING_TOP + 1
+        "padding-inline-end" => P_PADDING_TOP + 1
+        "padding-bottom" => P_PADDING_TOP + 2
+        "padding-block-end" => P_PADDING_TOP + 2
+        "padding-left" => P_PADDING_TOP + 3
+        "padding-inline-start" => P_PADDING_TOP + 3
+        "border-top-width" => P_BORDER_TOP_WIDTH
+        "border-right-width" => P_BORDER_TOP_WIDTH + 1
+        "border-bottom-width" => P_BORDER_TOP_WIDTH + 2
+        "border-left-width" => P_BORDER_TOP_WIDTH + 3
+        "border-top-style" => P_BORDER_TOP_STYLE
+        "border-right-style" => P_BORDER_TOP_STYLE + 1
+        "border-bottom-style" => P_BORDER_TOP_STYLE + 2
+        "border-left-style" => P_BORDER_TOP_STYLE + 3
+        "border-top-color" => P_BORDER_TOP_COLOR
+        "border-right-color" => P_BORDER_TOP_COLOR + 1
+        "border-bottom-color" => P_BORDER_TOP_COLOR + 2
+        "border-left-color" => P_BORDER_TOP_COLOR + 3
+        "border-top-left-radius" => P_RADIUS_TL
+        "border-top-right-radius" => P_RADIUS_TL + 1
+        "border-bottom-right-radius" => P_RADIUS_TL + 2
+        "border-bottom-left-radius" => P_RADIUS_TL + 3
+        "outline-style" => P_OUTLINE_STYLE
+        "outline-width" => P_OUTLINE_WIDTH
+        "outline-color" => P_OUTLINE_COLOR
+        "outline-offset" => P_OUTLINE_OFFSET
+        "background-color" => P_BACKGROUND_COLOR
+        "background-image" => P_BACKGROUND_IMAGE
+        "box-shadow" => P_BOX_SHADOW
+        "-webkit-box-shadow" => P_BOX_SHADOW
+        "overflow-x" => P_OVERFLOW_X
+        "overflow-y" => P_OVERFLOW_Y
+        "text-overflow" => P_TEXT_OVERFLOW
+        "vertical-align" => P_VERTICAL_ALIGN
+        "flex-direction" => P_FLEX_DIRECTION
+        "flex-wrap" => P_FLEX_WRAP
+        "align-items" => P_ALIGN_ITEMS
+        "align-self" => P_ALIGN_SELF
+        "justify-content" => P_JUSTIFY_CONTENT
+        "align-content" => P_ALIGN_CONTENT
+        "row-gap" => P_ROW_GAP
+        "grid-row-gap" => P_ROW_GAP
+        "column-gap" => P_COLUMN_GAP
+        "grid-column-gap" => P_COLUMN_GAP
+        "flex-grow" => P_FLEX_GROW
+        "flex-shrink" => P_FLEX_SHRINK
+        "flex-basis" => P_FLEX_BASIS
+        "object-fit" => P_OBJECT_FIT
+        "transform" => P_TRANSFORM
+        "-webkit-transform" => P_TRANSFORM
+        "transform-origin" => P_TRANSFORM_ORIGIN
+        "-webkit-transform-origin" => P_TRANSFORM_ORIGIN
+        "clip-path" => P_CLIP_PATH
+        "-webkit-clip-path" => P_CLIP_PATH
+        "margin" => P_MARGIN
+        "padding" => P_PADDING
+        "border" => P_BORDER
+        "border-top" => P_BORDER_TOP
+        "border-right" => P_BORDER_TOP + 1
+        "border-bottom" => P_BORDER_TOP + 2
+        "border-left" => P_BORDER_TOP + 3
+        "border-width" => P_BORDER_WIDTH
+        "border-style" => P_BORDER_STYLE
+        "border-color" => P_BORDER_COLOR
+        "border-radius" => P_BORDER_RADIUS
+        "outline" => P_OUTLINE
+        "background" => P_BACKGROUND
+        "font" => P_FONT
+        "flex" => P_FLEX
+        "flex-flow" => P_FLEX_FLOW
+        "gap" => P_GAP
+        "grid-gap" => P_GAP
+        "overflow" => P_OVERFLOW
+        "inset" => P_INSET
+        "white-space" => P_WHITE_SPACE
+        "text-wrap" => P_TEXT_WRAP
+        "place-items" => P_PLACE_ITEMS
+        "place-content" => P_PLACE_CONTENT
+        "place-self" => P_PLACE_SELF
+        "margin-inline" => P_MARGIN_INLINE
+        "margin-block" => P_MARGIN_BLOCK
+        "padding-inline" => P_PADDING_INLINE
+        "padding-block" => P_PADDING_BLOCK
+        "inset-inline" => P_INSET_INLINE
+        "inset-block" => P_INSET_BLOCK
+        // nothing to see in a still picture
+        "cursor" => P_SILENT
+        "pointer-events" => P_SILENT
+        "user-select" => P_SILENT
+        "-webkit-user-select" => P_SILENT
+        "-moz-user-select" => P_SILENT
+        "-ms-user-select" => P_SILENT
+        "will-change" => P_SILENT
+        "touch-action" => P_SILENT
+        "caret-color" => P_SILENT
+        "-webkit-tap-highlight-color" => P_SILENT
+        "-webkit-font-smoothing" => P_SILENT
+        "-moz-osx-font-smoothing" => P_SILENT
+        "text-rendering" => P_SILENT
+        "text-size-adjust" => P_SILENT
+        "-webkit-text-size-adjust" => P_SILENT
+        "-ms-text-size-adjust" => P_SILENT
+        "resize" => P_SILENT
+        "scroll-behavior" => P_SILENT
+        "scrollbar-width" => P_SILENT
+        "scrollbar-color" => P_SILENT
+        "scrollbar-gutter" => P_SILENT
+        "overscroll-behavior" => P_SILENT
+        "scroll-snap-type" => P_SILENT
+        "scroll-snap-align" => P_SILENT
+        "scroll-margin" => P_SILENT
+        "scroll-padding" => P_SILENT
+        "speak" => P_SILENT
+        "accent-color" => P_SILENT
+        "appearance" => P_SILENT
+        "-webkit-appearance" => P_SILENT
+        "color-scheme" => P_SILENT
+        "forced-color-adjust" => P_SILENT
+        "print-color-adjust" => P_SILENT
+        "-webkit-print-color-adjust" => P_SILENT
+        "image-rendering" => P_SILENT
+        "font-display" => P_SILENT
+        "contain-intrinsic-size" => P_SILENT
+        _ => if v_known_unsupported(name) { P_UNSUPPORTED } else { P_NONE }
+    }
+}
+
+priv fn v_known_unsupported(name: str) -> bool {
+    let n: view str = if name.starts_with("-webkit-") { name[8..] } else if name.starts_with("-moz-") { name[5..] } else { name[..] }
+    let list = [
+        "all", "animation", "animation-name", "animation-duration", "animation-delay", "animation-timing-function", "animation-iteration-count",
+        "animation-direction", "animation-fill-mode", "animation-play-state", "animation-composition", "animation-timeline",
+        "transition", "transition-property", "transition-duration", "transition-delay", "transition-timing-function", "transition-behavior",
+        "aspect-ratio", "backdrop-filter", "backface-visibility", "background-attachment", "background-blend-mode", "background-clip",
+        "background-origin", "background-position", "background-position-x", "background-position-y", "background-repeat", "background-size",
+        "border-collapse", "border-image", "border-image-source", "border-image-slice", "border-image-width", "border-image-outset", "border-image-repeat",
+        "border-spacing", "border-block", "border-inline", "border-block-start", "border-block-end", "border-inline-start", "border-inline-end",
+        "box-decoration-break", "break-before", "break-after", "break-inside", "caption-side", "clear", "clip", "column-count", "column-fill",
+        "column-rule", "column-rule-color", "column-rule-style", "column-rule-width", "column-span", "column-width", "columns", "contain",
+        "container", "container-name", "container-type", "content", "content-visibility", "counter-increment", "counter-reset", "counter-set",
+        "direction", "empty-cells", "filter", "float", "font-feature-settings", "font-kerning", "font-optical-sizing", "font-stretch",
+        "font-synthesis", "font-variant", "font-variant-caps", "font-variant-ligatures", "font-variant-east-asian", "font-variant-alternates",
+        "font-variant-position", "font-variation-settings", "font-size-adjust", "font-palette", "grid", "grid-area", "grid-auto-columns", "grid-auto-flow",
+        "grid-auto-rows", "grid-column", "grid-column-start", "grid-column-end", "grid-row", "grid-row-start", "grid-row-end", "grid-template",
+        "grid-template-areas", "grid-template-columns", "grid-template-rows", "hyphens", "isolation", "justify-items", "justify-self",
+        "line-break", "line-clamp", "list-style", "list-style-type", "list-style-position", "list-style-image", "mask", "mask-image", "mask-size",
+        "mask-position", "mask-repeat", "mask-mode", "mask-composite", "mask-clip", "mask-origin", "mix-blend-mode", "object-position", "offset",
+        "offset-path", "offset-distance", "offset-rotate", "offset-anchor", "order", "orphans", "overflow-wrap", "word-wrap", "paint-order",
+        "perspective", "perspective-origin", "quotes", "rotate", "scale", "translate", "shape-outside", "shape-margin", "tab-size", "table-layout",
+        "text-align-last", "text-decoration", "text-decoration-line", "text-decoration-color", "text-decoration-style", "text-decoration-thickness",
+        "text-decoration-skip-ink", "text-emphasis", "text-emphasis-color", "text-emphasis-style", "text-emphasis-position", "text-indent",
+        "text-justify", "text-orientation", "text-transform", "text-underline-offset", "text-underline-position", "transform-box",
+        "transform-style", "unicode-bidi", "white-space-trim", "widows", "word-break", "word-spacing", "writing-mode", "box-orient",
+        "text-stroke", "text-stroke-width", "text-stroke-color", "text-fill-color", "box-reflect", "zoom",
+        "overflow-anchor", "overflow-clip-margin", "shape-image-threshold", "initial-letter", "hanging-punctuation", "ruby-position",
+        "math-style", "math-depth", "anchor-name", "position-anchor", "view-transition-name", "box-pack", "box-align", "box-flex",
+        "text-box", "text-box-trim", "text-box-edge", "dominant-baseline", "alignment-baseline", "baseline-shift", "fill", "stroke",
+        "stroke-width", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "fill-opacity", "stroke-opacity",
+        "stop-color", "stop-opacity", "flood-color", "lighting-color", "marker", "vector-effect", "r", "cx", "cy", "rx", "ry", "x", "y", "d",
+    ]
+    for x in list {
+        if x == n { return true }
+    }
+    false
+}
+
+/// The CSS name of a longhand id.
+pub fn prop_name(p: u16) -> str {
+    match p {
+        0 => "font-size"
+        1 => "color"
+        2 => "font-family"
+        3 => "font-weight"
+        4 => "font-style"
+        5 => "line-height"
+        6 => "letter-spacing"
+        7 => "font-variant-numeric"
+        8 => "text-align"
+        9 => "text-wrap-mode"
+        10 => "text-wrap-style"
+        11 => "white-space-collapse"
+        12 => "text-shadow"
+        13 => "visibility"
+        14 => "display"
+        15 => "position"
+        16 => "opacity"
+        17 => "z-index"
+        18 => "box-sizing"
+        19 => "width"
+        20 => "height"
+        21 => "min-width"
+        22 => "min-height"
+        23 => "max-width"
+        24 => "max-height"
+        25 => "top"
+        26 => "right"
+        27 => "bottom"
+        28 => "left"
+        29 => "margin-top"
+        30 => "margin-right"
+        31 => "margin-bottom"
+        32 => "margin-left"
+        33 => "padding-top"
+        34 => "padding-right"
+        35 => "padding-bottom"
+        36 => "padding-left"
+        37 => "border-top-width"
+        38 => "border-right-width"
+        39 => "border-bottom-width"
+        40 => "border-left-width"
+        41 => "border-top-style"
+        42 => "border-right-style"
+        43 => "border-bottom-style"
+        44 => "border-left-style"
+        45 => "border-top-color"
+        46 => "border-right-color"
+        47 => "border-bottom-color"
+        48 => "border-left-color"
+        49 => "border-top-left-radius"
+        50 => "border-top-right-radius"
+        51 => "border-bottom-right-radius"
+        52 => "border-bottom-left-radius"
+        53 => "outline-style"
+        54 => "outline-width"
+        55 => "outline-color"
+        56 => "outline-offset"
+        57 => "background-color"
+        58 => "background-image"
+        59 => "box-shadow"
+        60 => "overflow-x"
+        61 => "overflow-y"
+        62 => "text-overflow"
+        63 => "vertical-align"
+        64 => "flex-direction"
+        65 => "flex-wrap"
+        66 => "align-items"
+        67 => "align-self"
+        68 => "justify-content"
+        69 => "align-content"
+        70 => "row-gap"
+        71 => "column-gap"
+        72 => "flex-grow"
+        73 => "flex-shrink"
+        74 => "flex-basis"
+        75 => "object-fit"
+        76 => "transform"
+        77 => "transform-origin"
+        78 => "clip-path"
+        _ => ""
+    }
+}
+
+/// Whether a longhand is inherited.
+pub fn prop_inherited(p: u16) -> bool { p <= P_LAST_INHERITED }
+
+/// Whether a change of this longhand needs layout again.
+pub fn prop_layout(p: u16) -> bool {
+    !(p == P_COLOR || p == P_TEXT_SHADOW || p == P_VISIBILITY || p == P_OPACITY || p == P_Z_INDEX || (p >= P_BORDER_TOP_COLOR && p < P_BORDER_TOP_COLOR + 4)
+        || (p >= P_RADIUS_TL && p < P_RADIUS_TL + 4) || p == P_OUTLINE_STYLE || p == P_OUTLINE_WIDTH || p == P_OUTLINE_COLOR || p == P_OUTLINE_OFFSET
+        || p == P_BACKGROUND_COLOR || p == P_BACKGROUND_IMAGE || p == P_BOX_SHADOW || p == P_OBJECT_FIT || p == P_TRANSFORM || p == P_TRANSFORM_ORIGIN || p == P_CLIP_PATH)
+}
+
+/// A longhand with its value text, from a declaration or a shorthand.
+/// `name` keeps the written name of a custom, unsupported or not yet split (var()) property.
+pub struct LDecl { pub prop: u16, pub value: str, pub important: bool = false, pub name: str = "" }
+
+/// Expands a declaration into longhands. False when it is not valid CSS (the declaration is then dropped).
+/// A shorthand whose value holds var() cannot be split before the value is known: it stays one LDecl with the shorthand id.
+pub fn expand_decl(name: str, value: str, important: bool, mut out: Vec<LDecl>, mut toks: Vec<Tok>) -> bool {
+    let p = prop_id(name)
+    if p == P_NONE { return false }
+    if p == P_CUSTOM {
+        out.push(LDecl { prop: P_CUSTOM, value: value.clone(), important, name: name.clone() })
+        return true
+    }
+    if p == P_UNSUPPORTED || p == P_SILENT {
+        out.push(LDecl { prop: p, value: value.clone(), important, name: name.clone() })
+        return true
+    }
+    if p < 100 {
+        out.push(LDecl { prop: p, value: value.clone(), important })
+        return true
+    }
+    if v_has_var(value) {
+        out.push(LDecl { prop: p, value: value.clone(), important, name: name.clone() })
+        return true
+    }
+    expand_short(p, value, important, mut out, mut toks)
+}
+
+/// Whether a value uses var().
+pub fn v_has_var(value: str) -> bool { value.contains("var(") || value.contains("VAR(") || value.contains("env(") }
+
+/// Splits a shorthand whose value is known.
+pub fn expand_short(p: u16, value: str, important: bool, mut out: Vec<LDecl>, mut toks: Vec<Tok>) -> bool {
+    tokenize_css(value, mut toks)
+    let comps: Vec<(u64, u64)> = []
+    v_comps(toks, 0, toks.len(), mut comps)
+    let n = comps.len()
+    let start = out.len()
+    if v_wide_kw(value) {
+        // inherit, initial, unset and revert go to every longhand
+        let ls: Vec<u16> = []
+        v_short_longhands(p, mut ls)
+        for l in ls { out.push(LDecl { prop: l, value: value.trim(), important }) }
+        return true
+    }
+    let ok = if p == P_MARGIN || p == P_PADDING || p == P_INSET || p == P_BORDER_WIDTH || p == P_BORDER_STYLE || p == P_BORDER_COLOR {
+        let base = if p == P_MARGIN { P_MARGIN_TOP } else if p == P_PADDING { P_PADDING_TOP } else if p == P_INSET { P_TOP } else if p == P_BORDER_WIDTH { P_BORDER_TOP_WIDTH } else if p == P_BORDER_STYLE { P_BORDER_TOP_STYLE } else { P_BORDER_TOP_COLOR }
+        v_four(value, toks, comps, base, important, mut out)
+    } else if p == P_BORDER_RADIUS {
+        v_radius_short(value, toks, comps, important, mut out)
+    } else if p == P_MARGIN_INLINE || p == P_MARGIN_BLOCK || p == P_PADDING_INLINE || p == P_PADDING_BLOCK || p == P_INSET_INLINE || p == P_INSET_BLOCK {
+        if n < 1 || n > 2 { false } else {
+            let a = v_comp_text(value, toks, comps[0])
+            let b = if n == 2 { v_comp_text(value, toks, comps[1]) } else { a.clone() }
+            let ls: Vec<u16> = []
+            v_short_longhands(p, mut ls)
+            out.push(LDecl { prop: ls[0], value: a, important })
+            out.push(LDecl { prop: ls[1], value: b, important })
+            true
+        }
+    } else if p == P_BORDER || (p >= P_BORDER_TOP && p < P_BORDER_TOP + 4) || p == P_OUTLINE {
+        v_border_short(p, value, toks, comps, important, mut out)
+    } else if p == P_BACKGROUND {
+        v_background_short(value, toks, comps, important, mut out)
+    } else if p == P_FONT {
+        v_font_short(value, toks, comps, important, mut out)
+    } else if p == P_FLEX {
+        v_flex_short(value, toks, comps, important, mut out)
+    } else if p == P_FLEX_FLOW {
+        let ok2 = n >= 1 && n <= 2
+        let dir = "initial"
+        let wrap = "initial"
+        for c in comps {
+            let t = lower(v_comp_text(value, toks, c))
+            if t == "row" || t == "row-reverse" || t == "column" || t == "column-reverse" { dir = t } else if t == "nowrap" || t == "wrap" || t == "wrap-reverse" { wrap = t } else { ok2 = false }
+        }
+        if ok2 {
+            out.push(LDecl { prop: P_FLEX_DIRECTION, value: dir, important })
+            out.push(LDecl { prop: P_FLEX_WRAP, value: wrap, important })
+        }
+        ok2
+    } else if p == P_GAP || p == P_OVERFLOW || p == P_PLACE_ITEMS || p == P_PLACE_CONTENT || p == P_PLACE_SELF {
+        if n < 1 || n > 2 { false } else {
+            let a = v_comp_text(value, toks, comps[0])
+            let b = if n == 2 { v_comp_text(value, toks, comps[1]) } else { a.clone() }
+            if p == P_GAP {
+                out.push(LDecl { prop: P_ROW_GAP, value: a, important })
+                out.push(LDecl { prop: P_COLUMN_GAP, value: b, important })
+            } else if p == P_OVERFLOW {
+                out.push(LDecl { prop: P_OVERFLOW_X, value: a, important })
+                out.push(LDecl { prop: P_OVERFLOW_Y, value: b, important })
+            } else if p == P_PLACE_ITEMS {
+                out.push(LDecl { prop: P_ALIGN_ITEMS, value: a, important })
+                out.push(LDecl { prop: P_UNSUPPORTED, value: b, important, name: "justify-items" })
+            } else if p == P_PLACE_SELF {
+                out.push(LDecl { prop: P_ALIGN_SELF, value: a, important })
+                out.push(LDecl { prop: P_UNSUPPORTED, value: b, important, name: "justify-self" })
+            } else {
+                out.push(LDecl { prop: P_ALIGN_CONTENT, value: a, important })
+                out.push(LDecl { prop: P_JUSTIFY_CONTENT, value: b, important })
+            }
+            true
+        }
+    } else if p == P_WHITE_SPACE {
+        if n != 1 { false } else {
+            let t = lower(v_comp_text(value, toks, comps[0]))
+            let (col, mode) = match t {
+                "normal" => ("collapse", "wrap")
+                "nowrap" => ("collapse", "nowrap")
+                "pre" => ("preserve", "nowrap")
+                "pre-wrap" => ("preserve", "wrap")
+                "pre-line" => ("preserve-breaks", "wrap")
+                "break-spaces" => ("break-spaces", "wrap")
+                _ => ("", "")
+            }
+            if col.is_empty() { false } else {
+                out.push(LDecl { prop: P_WHITE_SPACE_COLLAPSE, value: col, important })
+                out.push(LDecl { prop: P_TEXT_WRAP_MODE, value: mode, important })
+                true
+            }
+        }
+    } else if p == P_TEXT_WRAP {
+        let mode = "initial"
+        let style = "initial"
+        let ok3 = n >= 1 && n <= 2
+        for c in comps {
+            let t = lower(v_comp_text(value, toks, c))
+            if t == "wrap" || t == "nowrap" { mode = t } else if t == "balance" || t == "pretty" || t == "stable" || t == "auto" { style = t } else { ok3 = false }
+        }
+        if ok3 {
+            out.push(LDecl { prop: P_TEXT_WRAP_MODE, value: mode, important })
+            out.push(LDecl { prop: P_TEXT_WRAP_STYLE, value: style, important })
+        }
+        ok3
+    } else {
+        false
+    }
+    if !ok { out.truncate(start) }
+    ok
+}
+
+/// The longhands a shorthand sets.
+pub fn v_short_longhands(p: u16, mut out: Vec<u16>) {
+    let base: u16 = if p == P_MARGIN { P_MARGIN_TOP } else if p == P_PADDING { P_PADDING_TOP } else if p == P_INSET { P_TOP } else if p == P_BORDER_WIDTH { P_BORDER_TOP_WIDTH } else if p == P_BORDER_STYLE { P_BORDER_TOP_STYLE } else if p == P_BORDER_COLOR { P_BORDER_TOP_COLOR } else if p == P_BORDER_RADIUS { P_RADIUS_TL } else { P_NONE }
+    if base != P_NONE {
+        for k in 0..4 { out.push(base + k.to_u16()) }
+        return
+    }
+    if p == P_BORDER {
+        for k in 0..4 { out.push(P_BORDER_TOP_WIDTH + k.to_u16()) }
+        for k in 0..4 { out.push(P_BORDER_TOP_STYLE + k.to_u16()) }
+        for k in 0..4 { out.push(P_BORDER_TOP_COLOR + k.to_u16()) }
+    } else if p >= P_BORDER_TOP && p < P_BORDER_TOP + 4 {
+        let s = p - P_BORDER_TOP
+        out.push(P_BORDER_TOP_WIDTH + s)
+        out.push(P_BORDER_TOP_STYLE + s)
+        out.push(P_BORDER_TOP_COLOR + s)
+    } else if p == P_OUTLINE {
+        out.push(P_OUTLINE_STYLE)
+        out.push(P_OUTLINE_WIDTH)
+        out.push(P_OUTLINE_COLOR)
+    } else if p == P_BACKGROUND {
+        out.push(P_BACKGROUND_COLOR)
+        out.push(P_BACKGROUND_IMAGE)
+    } else if p == P_FONT {
+        out.push(P_FONT_STYLE)
+        out.push(P_FONT_WEIGHT)
+        out.push(P_FONT_SIZE)
+        out.push(P_LINE_HEIGHT)
+        out.push(P_FONT_FAMILY)
+        out.push(P_FONT_VARIANT_NUMERIC)
+    } else if p == P_FLEX {
+        out.push(P_FLEX_GROW)
+        out.push(P_FLEX_SHRINK)
+        out.push(P_FLEX_BASIS)
+    } else if p == P_FLEX_FLOW {
+        out.push(P_FLEX_DIRECTION)
+        out.push(P_FLEX_WRAP)
+    } else if p == P_GAP {
+        out.push(P_ROW_GAP)
+        out.push(P_COLUMN_GAP)
+    } else if p == P_OVERFLOW {
+        out.push(P_OVERFLOW_X)
+        out.push(P_OVERFLOW_Y)
+    } else if p == P_WHITE_SPACE {
+        out.push(P_WHITE_SPACE_COLLAPSE)
+        out.push(P_TEXT_WRAP_MODE)
+    } else if p == P_TEXT_WRAP {
+        out.push(P_TEXT_WRAP_MODE)
+        out.push(P_TEXT_WRAP_STYLE)
+    } else if p == P_PLACE_ITEMS {
+        out.push(P_ALIGN_ITEMS)
+    } else if p == P_PLACE_SELF {
+        out.push(P_ALIGN_SELF)
+    } else if p == P_PLACE_CONTENT {
+        out.push(P_ALIGN_CONTENT)
+        out.push(P_JUSTIFY_CONTENT)
+    } else if p == P_MARGIN_INLINE {
+        out.push(P_MARGIN_TOP + 3)
+        out.push(P_MARGIN_TOP + 1)
+    } else if p == P_MARGIN_BLOCK {
+        out.push(P_MARGIN_TOP)
+        out.push(P_MARGIN_TOP + 2)
+    } else if p == P_PADDING_INLINE {
+        out.push(P_PADDING_TOP + 3)
+        out.push(P_PADDING_TOP + 1)
+    } else if p == P_PADDING_BLOCK {
+        out.push(P_PADDING_TOP)
+        out.push(P_PADDING_TOP + 2)
+    } else if p == P_INSET_INLINE {
+        out.push(P_LEFT)
+        out.push(P_RIGHT)
+    } else if p == P_INSET_BLOCK {
+        out.push(P_TOP)
+        out.push(P_BOTTOM)
+    }
+}
+
+/// Whether the value is one of the CSS-wide keywords.
+pub fn v_wide_kw(value: str) -> bool {
+    let t = value.trim()
+    if t.len() > 12 { return false }
+    let l = lower(t)
+    l == "inherit" || l == "initial" || l == "unset" || l == "revert" || l == "revert-layer"
+}
+
+/// Top-level component values of toks[i..end]: ranges of tokens, white space dropped. A comma is its own component.
+pub fn v_comps(toks: Vec<Tok>, i0: u64, end: u64, mut out: Vec<(u64, u64)>) {
+    out.clear()
+    let i = i0
+    while i < end {
+        let k = toks[i].k
+        if k == .Ws {
+            i += 1
+            continue
+        }
+        if k == .Func || k == .LParen || k == .LBrack || k == .LBrace {
+            let j = tok_skip(toks, i, end)
+            out.push((i, j))
+            i = j
+        } else {
+            out.push((i, i + 1))
+            i += 1
+        }
+    }
+}
+
+/// The source text of a component.
+pub fn v_comp_text(src: str, toks: Vec<Tok>, c: (u64, u64)) -> str {
+    src[toks[c.0].a.to_u64()..toks[c.1 - 1].b.to_u64()].clone()
+}
+
+priv fn v_four(src: str, toks: Vec<Tok>, comps: Vec<(u64, u64)>, base: u16, important: bool, mut out: Vec<LDecl>) -> bool {
+    let n = comps.len()
+    if n < 1 || n > 4 { return false }
+    for c in comps {
+        if toks[c.0].k == .Comma { return false }
+    }
+    let t = v_comp_text(src, toks, comps[0])
+    let r = if n >= 2 { v_comp_text(src, toks, comps[1]) } else { t.clone() }
+    let b = if n >= 3 { v_comp_text(src, toks, comps[2]) } else { t.clone() }
+    let l = if n >= 4 { v_comp_text(src, toks, comps[3]) } else { r.clone() }
+    out.push(LDecl { prop: base, value: t, important })
+    out.push(LDecl { prop: base + 1, value: r, important })
+    out.push(LDecl { prop: base + 2, value: b, important })
+    out.push(LDecl { prop: base + 3, value: l, important })
+    true
+}
+
+priv fn v_radius_short(src: str, toks: Vec<Tok>, comps: Vec<(u64, u64)>, important: bool, mut out: Vec<LDecl>) -> bool {
+    // horizontal radii [ / vertical radii ]
+    let h: Vec<str> = []
+    let v: Vec<str> = []
+    let slash = false
+    for c in comps {
+        let t = toks[c.0]
+        if t.k == .Delim && t.ch == '/' {
+            if slash { return false }
+            slash = true
+            continue
+        }
+        if t.k == .Comma { return false }
+        if slash { v.push(v_comp_text(src, toks, c)) } else { h.push(v_comp_text(src, toks, c)) }
+    }
+    if h.is_empty() || h.len() > 4 || v.len() > 4 || (slash && v.is_empty()) { return false }
+    let hx = v_expand4(h)
+    let vx = if slash { v_expand4(v) } else { hx.clone() }
+    for i in 0..4 {
+        let val = if hx[i] == vx[i] { hx[i].clone() } else { "${hx[i]} ${vx[i]}" }
+        out.push(LDecl { prop: P_RADIUS_TL + i.to_u16(), value: val, important })
+    }
+    true
+}
+
+/// 1 to 4 values to top, right, bottom, left (radii: top left, top right, bottom right, bottom left).
+priv fn v_expand4(v: Vec<str>) -> Vec<str> {
+    let a = v[0].clone()
+    let b = if v.len() >= 2 { v[1].clone() } else { a.clone() }
+    let c = if v.len() >= 3 { v[2].clone() } else { a.clone() }
+    let d = if v.len() >= 4 { v[3].clone() } else { b.clone() }
+    [a, b, c, d]
+}
+
+priv fn v_border_short(p: u16, src: str, toks: Vec<Tok>, comps: Vec<(u64, u64)>, important: bool, mut out: Vec<LDecl>) -> bool {
+    let w = "initial"
+    let s = "initial"
+    let c = "initial"
+    let n = comps.len()
+    if n < 1 || n > 3 { return false }
+    for cp in comps {
+        let t = toks[cp.0]
+        let text = v_comp_text(src, toks, cp)
+        let lt = lower(text)
+        if t.k == .Comma { return false }
+        if v_line_style(lt) is .Some(_) {
+            if s != "initial" { return false }
+            s = text
+        } else if t.k == .Dim || (t.k == .Num && t.num == 0.0) || lt == "thin" || lt == "medium" || lt == "thick" || v_is_math(src, t) {
+            if w != "initial" { return false }
+            w = text
+        } else {
+            if c != "initial" { return false }
+            c = text
+        }
+    }
+    if p == P_OUTLINE {
+        out.push(LDecl { prop: P_OUTLINE_WIDTH, value: w, important })
+        out.push(LDecl { prop: P_OUTLINE_STYLE, value: s, important })
+        out.push(LDecl { prop: P_OUTLINE_COLOR, value: c, important })
+        return true
+    }
+    let first: u16 = if p == P_BORDER { 0 } else { p - P_BORDER_TOP }
+    let last: u16 = if p == P_BORDER { 3 } else { p - P_BORDER_TOP }
+    for i in first..(last + 1) {
+        out.push(LDecl { prop: P_BORDER_TOP_WIDTH + i, value: w.clone(), important })
+        out.push(LDecl { prop: P_BORDER_TOP_STYLE + i, value: s.clone(), important })
+        out.push(LDecl { prop: P_BORDER_TOP_COLOR + i, value: c.clone(), important })
+    }
+    true
+}
+
+priv fn v_is_math(src: str, t: Tok) -> bool {
+    if t.k != .Func { return false }
+    let n = lower(tok_text(src, t))
+    n == "calc" || n == "min" || n == "max" || n == "clamp" || n == "-webkit-calc"
+}
+
+priv fn v_is_image_fn(src: str, t: Tok) -> bool {
+    if t.k == .Url { return true }
+    if t.k != .Func { return false }
+    let f = lower(tok_text(src, t))
+    f.ends_with("gradient") || f == "url" || f == "image-set" || f == "-webkit-image-set" || f == "cross-fade" || f == "image" || f == "-webkit-gradient"
+}
+
+priv fn v_background_short(src: str, toks: Vec<Tok>, comps: Vec<(u64, u64)>, important: bool, mut out: Vec<LDecl>) -> bool {
+    // only the last layer has a colour
+    let last_comma: u64 = 0
+    let layers: u64 = 1
+    for i in 0..comps.len() {
+        if toks[comps[i].0].k == .Comma {
+            last_comma = i + 1
+            layers += 1
+        }
+    }
+    let color = "initial"
+    let image = "initial"
+    let rest = ""
+    for i in last_comma..comps.len() {
+        let cp = comps[i]
+        let t = toks[cp.0]
+        let text = v_comp_text(src, toks, cp)
+        let lt = lower(text)
+        if v_is_image_fn(src, t) || lt == "none" {
+            image = text
+        } else if v_color_any(src, toks, cp) {
+            color = text
+        } else {
+            if !rest.is_empty() { rest.push(" ") }
+            rest.push(text)
+        }
+    }
+    if layers > 1 {
+        // the images of all layers go to background-image, which reports the layers it cannot draw
+        let imgs = ""
+        for cp in comps {
+            if v_is_image_fn(src, toks[cp.0]) {
+                if !imgs.is_empty() { imgs.push(", ") }
+                imgs.push(v_comp_text(src, toks, cp))
+            }
+        }
+        if !imgs.is_empty() { image = imgs }
+    }
+    out.push(LDecl { prop: P_BACKGROUND_COLOR, value: color, important })
+    let has_image = image != "initial" && lower(image) != "none"
+    out.push(LDecl { prop: P_BACKGROUND_IMAGE, value: image, important })
+    if !rest.is_empty() && has_image {
+        let lr = lower(rest)
+        let neutral = lr == "repeat" || lr == "scroll" || lr == "0 0" || lr == "0% 0%" || lr == "left top" || lr == "top left"
+        if !neutral { out.push(LDecl { prop: P_UNSUPPORTED, value: rest, important, name: "background" }) }
+    }
+    true
+}
+
+priv fn v_color_any(src: str, toks: Vec<Tok>, cp: (u64, u64)) -> bool {
+    v_color(src, toks, cp.0, cp.1, BLACK) is .Some(_)
+}
+
+priv fn v_font_short(src: str, toks: Vec<Tok>, comps: Vec<(u64, u64)>, important: bool, mut out: Vec<LDecl>) -> bool {
+    let n = comps.len()
+    if n == 1 {
+        let lt = lower(v_comp_text(src, toks, comps[0]))
+        if lt == "caption" || lt == "icon" || lt == "menu" || lt == "message-box" || lt == "small-caption" || lt == "status-bar" {
+            out.push(LDecl { prop: P_UNSUPPORTED, value: lt, important, name: "font" })
+            return true
+        }
+    }
+    let style = "initial"
+    let weight = "initial"
+    let i: u64 = 0
+    // style, variant, weight, stretch in any order, then size
+    while i < n {
+        let cp = comps[i]
+        let t = toks[cp.0]
+        let lt = lower(v_comp_text(src, toks, cp))
+        if lt == "normal" {
+            i += 1
+        } else if lt == "italic" || lt == "oblique" {
+            style = lt
+            i += 1
+        } else if lt == "bold" || lt == "bolder" || lt == "lighter" || (t.k == .Num && t.num >= 1.0 && t.num <= 1000.0 && i + 1 < n) {
+            weight = lt
+            i += 1
+        } else if lt == "small-caps" || lt.ends_with("condensed") || lt.ends_with("expanded") {
+            out.push(LDecl { prop: P_UNSUPPORTED, value: lt, important, name: "font" })
+            i += 1
+        } else {
+            break
+        }
+    }
+    if i >= n { return false }
+    let size = v_comp_text(src, toks, comps[i])
+    i += 1
+    let lh = "initial"
+    if i < n && toks[comps[i].0].k == .Delim && toks[comps[i].0].ch == '/' {
+        if i + 1 >= n { return false }
+        lh = v_comp_text(src, toks, comps[i + 1])
+        i += 2
+    }
+    if i >= n { return false }
+    let fam = src[toks[comps[i].0].a.to_u64()..toks[comps[n - 1].1 - 1].b.to_u64()].clone()
+    out.push(LDecl { prop: P_FONT_STYLE, value: style, important })
+    out.push(LDecl { prop: P_FONT_WEIGHT, value: weight, important })
+    out.push(LDecl { prop: P_FONT_SIZE, value: size, important })
+    out.push(LDecl { prop: P_LINE_HEIGHT, value: lh, important })
+    out.push(LDecl { prop: P_FONT_FAMILY, value: fam, important })
+    out.push(LDecl { prop: P_FONT_VARIANT_NUMERIC, value: "initial", important })
+    true
+}
+
+priv fn v_flex_short(src: str, toks: Vec<Tok>, comps: Vec<(u64, u64)>, important: bool, mut out: Vec<LDecl>) -> bool {
+    let n = comps.len()
+    if n == 1 {
+        let lt = lower(v_comp_text(src, toks, comps[0]))
+        if lt == "none" || lt == "auto" {
+            let g = if lt == "none" { "0" } else { "1" }
+            out.push(LDecl { prop: P_FLEX_GROW, value: g.clone(), important })
+            out.push(LDecl { prop: P_FLEX_SHRINK, value: g, important })
+            out.push(LDecl { prop: P_FLEX_BASIS, value: "auto", important })
+            return true
+        }
+    }
+    if n < 1 || n > 3 { return false }
+    let grow = ""
+    let shrink = ""
+    let basis = ""
+    for cp in comps {
+        let t = toks[cp.0]
+        let text = v_comp_text(src, toks, cp)
+        if t.k == .Num && cp.1 == cp.0 + 1 && !(t.num == 0.0 && !grow.is_empty() && !shrink.is_empty()) {
+            if grow.is_empty() { grow = text } else if shrink.is_empty() && basis.is_empty() { shrink = text } else { return false }
+        } else {
+            if !basis.is_empty() { return false }
+            basis = text
+        }
+    }
+    if grow.is_empty() { grow = "1" }
+    if shrink.is_empty() { shrink = "1" }
+    if basis.is_empty() { basis = "0%" }
+    out.push(LDecl { prop: P_FLEX_GROW, value: grow, important })
+    out.push(LDecl { prop: P_FLEX_SHRINK, value: shrink, important })
+    out.push(LDecl { prop: P_FLEX_BASIS, value: basis, important })
+    true
+}
+
+// Applying a longhand value to a computed style
+
+/// What a value is computed against.
+@derive(Copy) pub struct VCtx {
+    pub pem: f64 = 16.0 // font size of the parent
+    pub rem: f64 = 16.0 // font size of the root
+    pub vw: f64 = 1920.0
+    pub vh: f64 = 1080.0
+}
+
+/// Reports a valid feature that is not supported, once.
+pub fn note_unsupported(mut list: Vec<Attr>, name: str, value: str) {
+    for a in list {
+        if a.name == name && a.value == value { return }
+    }
+    list.push(Attr { name: name.clone(), value: value.clone() })
+}
+
+/// Whether a value of an unsupported property changes nothing (its initial value or a neutral one).
+pub fn v_neutral(name: str, value: str) -> bool {
+    let l = lower(value.trim())
+    if l == "none" || l == "normal" || l == "initial" || l == "unset" || l == "inherit" || l == "revert" || l == "0" || l == "0s" || l == "0px" { return true }
+    if l == "auto" && name != "hyphens" && name != "text-underline-position" { return true }
+    if l == "visible" && name == "backface-visibility" { return true }
+    if l == "flat" && name == "transform-style" { return true }
+    if l == "ltr" && name == "direction" { return true }
+    if l == "horizontal-tb" && name == "writing-mode" { return true }
+    if l == "isolate" && name == "isolation" { return true }
+    if l == "legacy" && name == "justify-items" { return true }
+    if l == "1" && (name == "zoom" || name == "scale") { return true }
+    if l == "manual" && name == "hyphens" { return true }
+    if l == "separate" && name == "border-collapse" { return true }
+    if l == "outside" && name == "list-style-position" { return true }
+    if l == "border-box" && name == "background-origin" { return false }
+    if l == "padding-box" && name == "background-origin" { return true }
+    if l == "border-box" && name == "background-clip" { return true }
+    if (l == "repeat" || l == "scroll") && (name == "background-repeat" || name == "background-attachment") { return true }
+    if (l == "0 0" || l == "0% 0%" || l == "left top") && name == "background-position" { return true }
+    false
+}
+
+/// Sets one longhand from its text. `p` is the parent's style. False when the value is not valid for the property.
+/// Valid values that are not supported are added to `un`.
+pub fn apply_value(mut c: Computed, p: Computed, prop: u16, value: str, x: VCtx, mut toks: Vec<Tok>, mut un: Vec<Attr>) -> bool {
+    // fast paths for values that scripts set every frame
+    if prop == P_TRANSFORM {
+        let t: view str = value.trim_view()
+        if t.is_empty() { return false }
+        if t.len() == 4 && lower(t.to_owned()) == "none" {
+            if c.transform != "none" { c.transform = "none" }
+            return true
+        }
+        if t.contains("perspective") { note_unsupported(mut un, "transform", "perspective()") }
+        if c.transform != t { c.transform = t.to_owned() }
+        return true
+    }
+    if prop == P_OPACITY {
+        if v_fast_number(value) is .Some(v) {
+            c.opacity = std.f64.clamp(v, 0.0, 1.0)
+            return true
+        }
+    }
+    tokenize_css(value, mut toks)
+    let comps: Vec<(u64, u64)> = []
+    v_comps(toks, 0, toks.len(), mut comps)
+    if comps.is_empty() { return false }
+    let n = comps.len()
+    let t0 = toks[comps[0].0]
+    let k0 = if t0.k == .Ident && n == 1 { lower(tok_text(value, t0)) } else { "" }
+    let em = c.size
+    if prop == P_FONT_SIZE {
+        let v: f64 = match k0 {
+            "xx-small" => 9.0
+            "x-small" => 10.0
+            "small" => 13.0
+            "medium" => 16.0
+            "large" => 18.0
+            "x-large" => 24.0
+            "xx-large" => 32.0
+            "xxx-large" => 48.0
+            "larger" => p.size * 1.2
+            "smaller" => p.size / 1.2
+            _ => -1.0
+        }
+        if v >= 0.0 {
+            c.size = v
+            return true
+        }
+        if n != 1 { return false }
+        let l = v_len(value, toks, comps[0], x, x.pem, mut un) ?? .Auto
+        let px: f64 = match l {
+            .Px(v2) => v2
+            .Pct(v2) => p.size * v2 / 100.0
+            .Calc { px, pct } => px + p.size * pct / 100.0
+            .Auto => -1.0
+        }
+        if px < 0.0 { return false }
+        c.size = px
+        return true
+    }
+    if prop == P_COLOR {
+        if n == 1 && v_color(value, toks, comps[0].0, comps[0].1, p.color) is .Some(cc) {
+            c.color = cc
+            return true
+        }
+        v_note_color(value, toks, comps, mut un, "color")
+        return false
+    }
+    if prop == P_FONT_FAMILY {
+        let fams: Vec<str> = []
+        let cur = ""
+        for cp in comps {
+            let t = toks[cp.0]
+            if t.k == .Comma {
+                if cur.is_empty() { return false }
+                fams.push(cur)
+                cur = ""
+            } else if t.k == .Str {
+                if !cur.is_empty() { return false }
+                cur = tok_text(value, t)
+            } else if t.k == .Ident {
+                if !cur.is_empty() { cur.push(" ") }
+                cur.push(tok_text(value, t))
+            } else {
+                return false
+            }
+        }
+        if cur.is_empty() { return false }
+        fams.push(cur)
+        c.family = fams
+        return true
+    }
+    if prop == P_FONT_WEIGHT {
+        let w: f64 = match k0 {
+            "normal" => 400.0
+            "bold" => 700.0
+            "bolder" => if p.weight < 350.0 { 400.0 } else if p.weight < 550.0 { 700.0 } else if p.weight < 900.0 { 900.0 } else { p.weight }
+            "lighter" => if p.weight < 550.0 { 100.0 } else if p.weight < 750.0 { 400.0 } else { 700.0 }
+            _ => -1.0
+        }
+        if w > 0.0 {
+            c.weight = w
+            return true
+        }
+        if n == 1 {
+            let v = v_number(value, toks, comps[0], x) ?? -1.0
+            if v >= 1.0 && v <= 1000.0 {
+                c.weight = v
+                return true
+            }
+        }
+        return false
+    }
+    if prop == P_FONT_STYLE {
+        if k0 == "normal" { c.italic = false } else if k0 == "italic" || (t0.k == .Ident && lower(tok_text(value, t0)) == "oblique") { c.italic = true } else { return false }
+        return true
+    }
+    if prop == P_LINE_HEIGHT {
+        if k0 == "normal" {
+            c.line = .Normal
+            return true
+        }
+        if n != 1 { return false }
+        if v_number(value, toks, comps[0], x) is .Some(v) {
+            if v < 0.0 { return false }
+            c.line = .Times(v)
+            return true
+        }
+        let l = v_len(value, toks, comps[0], x, em, mut un) ?? .Auto
+        let px: f64 = match l {
+            .Px(v) => v
+            .Pct(v) => em * v / 100.0
+            .Calc { px, pct } => px + em * pct / 100.0
+            .Auto => -1.0
+        }
+        if px < 0.0 { return false }
+        c.line = .Px(px)
+        return true
+    }
+    if prop == P_LETTER_SPACING {
+        if k0 == "normal" {
+            c.spacing = 0.0
+            return true
+        }
+        if n != 1 { return false }
+        let l = v_len(value, toks, comps[0], x, em, mut un) ?? .Auto
+        c.spacing = match l {
+            .Px(v) => v
+            .Pct(v) => em * v / 100.0
+            .Calc { px, pct } => px + em * pct / 100.0
+            .Auto => return false
+        }
+        return true
+    }
+    if prop == P_FONT_VARIANT_NUMERIC {
+        let tab = false
+        for cp in comps {
+            let w = lower(v_comp_text(value, toks, cp))
+            if w == "tabular-nums" { tab = true } else if w == "normal" || w == "proportional-nums" || w == "lining-nums" {
+            } else if w == "oldstyle-nums" || w == "diagonal-fractions" || w == "stacked-fractions" || w == "ordinal" || w == "slashed-zero" {
+                note_unsupported(mut un, "font-variant-numeric", w)
+            } else {
+                return false
+            }
+        }
+        c.tabular = tab
+        return true
+    }
+    if prop == P_TEXT_ALIGN {
+        let a: TextAlign = match k0 {
+            "start" => .Start
+            "left" => .Left
+            "right" => .Right
+            "center" => .Center
+            "-webkit-center" => .Center
+            "justify" => .Justify
+            "end" => .Right
+            "-webkit-left" => .Left
+            "-webkit-right" => .Right
+            "match-parent" => p.align
+            _ => return false
+        }
+        if k0 == "end" || k0 == "justify" { note_unsupported(mut un, "text-align", k0) }
+        c.align = a
+        return true
+    }
+    if prop == P_TEXT_WRAP_MODE {
+        let nowrap = if k0 == "nowrap" { true } else if k0 == "wrap" { false } else { return false }
+        c.space = v_space(v_space_collapse(c.space), nowrap)
+        return true
+    }
+    if prop == P_TEXT_WRAP_STYLE {
+        c.wrap = match k0 {
+            "auto" => .Normal
+            "balance" => .Balance
+            "pretty" => .Pretty
+            "stable" => .Normal
+            _ => return false
+        }
+        return true
+    }
+    if prop == P_WHITE_SPACE_COLLAPSE {
+        let col: u8 = match k0 {
+            "collapse" => 0
+            "preserve" => 1
+            "preserve-breaks" => 2
+            "break-spaces" => 1
+            "preserve-spaces" => 1
+            _ => return false
+        }
+        if k0 == "break-spaces" || k0 == "preserve-spaces" { note_unsupported(mut un, "white-space", k0) }
+        c.space = v_space(col, v_space_nowrap(c.space))
+        return true
+    }
+    if prop == P_TEXT_SHADOW || prop == P_BOX_SHADOW {
+        let box = prop == P_BOX_SHADOW
+        if k0 == "none" {
+            if box { c.box_shadow = [] } else { c.text_shadow = [] }
+            return true
+        }
+        let sh: Vec<Shadow> = []
+        if !v_shadows(value, toks, comps, x, em, c.color, box, mut sh, mut un) { return false }
+        if box { c.box_shadow = sh } else { c.text_shadow = sh }
+        return true
+    }
+    if prop == P_VISIBILITY {
+        c.visible = match k0 {
+            "visible" => true
+            "hidden" => false
+            "collapse" => false
+            _ => return false
+        }
+        return true
+    }
+    if prop == P_DISPLAY {
+        let words: Vec<str> = []
+        for cp in comps {
+            if toks[cp.0].k != .Ident { return false }
+            words.push(lower(v_comp_text(value, toks, cp)))
+        }
+        return v_display(mut c, words, mut un)
+    }
+    if prop == P_POSITION {
+        c.position = match k0 {
+            "static" => .Static
+            "relative" => .Relative
+            "absolute" => .Absolute
+            "fixed" => .Fixed
+            "sticky" => .Relative
+            _ => return false
+        }
+        if k0 == "sticky" { note_unsupported(mut un, "position", "sticky") }
+        return true
+    }
+    if prop == P_OPACITY {
+        if n != 1 { return false }
+        if t0.k == .Pct {
+            c.opacity = std.f64.clamp(t0.num / 100.0, 0.0, 1.0)
+            return true
+        }
+        let v = v_number(value, toks, comps[0], x) ?? std.f64.NAN
+        if std.f64.is_nan(v) { return false }
+        c.opacity = std.f64.clamp(v, 0.0, 1.0)
+        return true
+    }
+    if prop == P_Z_INDEX {
+        if k0 == "auto" {
+            c.z = .None
+            return true
+        }
+        if n == 1 && (t0.k != .Num || t0.int) {
+            let v = v_number(value, toks, comps[0], x) ?? std.f64.NAN
+            if !std.f64.is_nan(v) {
+                c.z = .Some(std.f64.round(v).to_i64())
+                return true
+            }
+        }
+        return false
+    }
+    if prop == P_BOX_SIZING {
+        c.border_box = match k0 {
+            "border-box" => true
+            "content-box" => false
+            _ => return false
+        }
+        return true
+    }
+    if prop >= P_WIDTH && prop <= P_MAX_HEIGHT {
+        let is_max = prop == P_MAX_WIDTH || prop == P_MAX_HEIGHT
+        let is_min = prop == P_MIN_WIDTH || prop == P_MIN_HEIGHT
+        let sizing = k0 == "min-content" || k0 == "max-content" || k0 == "fit-content" || k0 == "-webkit-fill-available" || k0 == "stretch" || k0 == "-webkit-min-content" || k0 == "-webkit-max-content" || k0 == "-moz-available" || k0 == "-webkit-fit-content" || (t0.k == .Func && lower(tok_text(value, t0)) == "fit-content")
+        let l: Len = if (k0 == "auto" && !is_max) || (k0 == "none" && is_max) {
+            .Auto
+        } else if sizing {
+            note_unsupported(mut un, prop_name(prop), lower(value.trim()))
+            if is_min { .Px(0.0) } else { .Auto }
+        } else {
+            if n != 1 || !k0.is_empty() { return false }
+            let v = v_len(value, toks, comps[0], x, em, mut un) ?? .Auto
+            if v == .Auto || v_len_negative(v) { return false }
+            v
+        }
+        if prop == P_WIDTH { c.w = l } else if prop == P_HEIGHT { c.h = l } else if prop == P_MIN_WIDTH { c.min_w = l } else if prop == P_MIN_HEIGHT { c.min_h = l } else if prop == P_MAX_WIDTH { c.max_w = l } else { c.max_h = l }
+        return true
+    }
+    if prop >= P_TOP && prop <= P_MARGIN_TOP + 3 {
+        let l: Len = if k0 == "auto" { .Auto } else {
+            if n != 1 || !k0.is_empty() { return false }
+            let v = v_len(value, toks, comps[0], x, em, mut un) ?? .Auto
+            if v == .Auto { return false }
+            v
+        }
+        if prop == P_TOP { c.top = l } else if prop == P_RIGHT { c.right = l } else if prop == P_BOTTOM { c.bottom = l } else if prop == P_LEFT { c.left = l } else if prop == P_MARGIN_TOP { c.mt = l } else if prop == P_MARGIN_TOP + 1 { c.mr = l } else if prop == P_MARGIN_TOP + 2 { c.mb = l } else { c.ml = l }
+        return true
+    }
+    if prop >= P_PADDING_TOP && prop <= P_PADDING_TOP + 3 {
+        if n != 1 { return false }
+        let v = v_len(value, toks, comps[0], x, em, mut un) ?? .Auto
+        if v == .Auto || v_len_negative(v) { return false }
+        if prop == P_PADDING_TOP { c.pt = v } else if prop == P_PADDING_TOP + 1 { c.pr = v } else if prop == P_PADDING_TOP + 2 { c.pb = v } else { c.pl = v }
+        return true
+    }
+    if (prop >= P_BORDER_TOP_WIDTH && prop <= P_BORDER_TOP_WIDTH + 3) || prop == P_OUTLINE_WIDTH {
+        let w: f64 = if k0 == "thin" { 1.0 } else if k0 == "medium" { 3.0 } else if k0 == "thick" { 5.0 } else {
+            if n != 1 { return false }
+            let v = v_len(value, toks, comps[0], x, em, mut un) ?? .Auto
+            match v {
+                .Px(px) => px
+                _ => return false
+            }
+        }
+        if w < 0.0 { return false }
+        let snapped = v_snap_width(w)
+        if prop == P_OUTLINE_WIDTH { c.outline_w = snapped } else { v_set_side(mut c.border, prop - P_BORDER_TOP_WIDTH, snapped) }
+        return true
+    }
+    if (prop >= P_BORDER_TOP_STYLE && prop <= P_BORDER_TOP_STYLE + 3) || prop == P_OUTLINE_STYLE {
+        let ls = v_line_style(k0) ?? .Auto
+        if !(v_line_style(k0) is .Some(_)) { return false }
+        if prop == P_OUTLINE_STYLE {
+            if ls == .Hidden { return false }
+            c.outline_style = ls
+            c.outline = v_line(ls)
+            if ls != .None && ls != .Solid && ls != .Auto { note_unsupported(mut un, "outline-style", k0) }
+        } else {
+            if ls == .Auto { return false }
+            c.border_style[(prop - P_BORDER_TOP_STYLE).to_u64()] = ls
+            if ls != .None && ls != .Hidden && ls != .Solid { note_unsupported(mut un, "border-style", k0) }
+        }
+        return true
+    }
+    if (prop >= P_BORDER_TOP_COLOR && prop <= P_BORDER_TOP_COLOR + 3) || prop == P_OUTLINE_COLOR || prop == P_BACKGROUND_COLOR {
+        let col: Rgba = if n == 1 && v_color(value, toks, comps[0].0, comps[0].1, c.color) is .Some(v) { v } else {
+            if prop == P_OUTLINE_COLOR && k0 == "invert" {
+                note_unsupported(mut un, "outline-color", "invert")
+                c.color
+            } else {
+                v_note_color(value, toks, comps, mut un, prop_name(prop))
+                return false
+            }
+        }
+        if prop == P_OUTLINE_COLOR { c.outline_color = col } else if prop == P_BACKGROUND_COLOR { c.back_color = col } else { c.border_color[(prop - P_BORDER_TOP_COLOR).to_u64()] = col }
+        return true
+    }
+    if prop >= P_RADIUS_TL && prop <= P_RADIUS_TL + 3 {
+        if n < 1 || n > 2 { return false }
+        let a = v_len(value, toks, comps[0], x, em, mut un) ?? .Auto
+        if a == .Auto || v_len_negative(a) { return false }
+        if n == 2 {
+            let b = v_len(value, toks, comps[1], x, em, mut un) ?? .Auto
+            if b == .Auto || v_len_negative(b) { return false }
+            if b != a { note_unsupported(mut un, "border-radius", "elliptical corners") }
+        }
+        c.radius[(prop - P_RADIUS_TL).to_u64()] = a
+        return true
+    }
+    if prop == P_OUTLINE_OFFSET {
+        if n != 1 { return false }
+        let v = v_len(value, toks, comps[0], x, em, mut un) ?? .Auto
+        c.outline_offset = match v {
+            .Px(px) => px
+            _ => return false
+        }
+        return true
+    }
+    if prop == P_BACKGROUND_IMAGE {
+        if k0 == "none" {
+            c.back = .None
+            c.back_corner = 0
+            return true
+        }
+        return v_background_image(mut c, value, toks, comps, x, em, mut un)
+    }
+    if prop == P_OVERFLOW_X || prop == P_OVERFLOW_Y {
+        let o: Overflow = match k0 {
+            "visible" => .Visible
+            "hidden" => .Hidden
+            "clip" => .Clip
+            "scroll" => .Scroll
+            "auto" => .Auto
+            "overlay" => .Auto
+            _ => return false
+        }
+        if prop == P_OVERFLOW_X { c.overflow_x = o } else { c.overflow_y = o }
+        return true
+    }
+    if prop == P_TEXT_OVERFLOW {
+        c.ellipsis = match k0 {
+            "clip" => false
+            "ellipsis" => true
+            _ => return false
+        }
+        return true
+    }
+    if prop == P_VERTICAL_ALIGN {
+        let va: VAlign = match k0 {
+            "baseline" => .Baseline
+            "top" => .Top
+            "middle" => .Middle
+            "bottom" => .Bottom
+            "sub" => .Sub
+            "super" => .Super
+            "text-top" => .Top
+            "text-bottom" => .Bottom
+            _ => {
+                if n != 1 || !k0.is_empty() { return false }
+                let v = v_len(value, toks, comps[0], x, em, mut un) ?? .Auto
+                match v {
+                    .Px(px) => .Px(px)
+                    .Pct(pc) => .Px(pc / 100.0 * v_line_px(c))
+                    .Calc { px, pct } => .Px(px + pct / 100.0 * v_line_px(c))
+                    .Auto => return false
+                }
+            }
+        }
+        if k0 == "text-top" || k0 == "text-bottom" { note_unsupported(mut un, "vertical-align", k0) }
+        c.valign = va
+        return true
+    }
+    if prop == P_FLEX_DIRECTION {
+        let (row, rev) = match k0 {
+            "row" => (true, false)
+            "row-reverse" => (true, true)
+            "column" => (false, false)
+            "column-reverse" => (false, true)
+            _ => return false
+        }
+        c.row = row
+        c.reverse = rev
+        return true
+    }
+    if prop == P_FLEX_WRAP {
+        c.flex_wrap = match k0 {
+            "nowrap" => false
+            "wrap" => true
+            "wrap-reverse" => true
+            _ => return false
+        }
+        if k0 == "wrap-reverse" { note_unsupported(mut un, "flex-wrap", k0) }
+        return true
+    }
+    if prop == P_ALIGN_ITEMS || prop == P_ALIGN_SELF {
+        let words = v_words(value, toks, comps)
+        if prop == P_ALIGN_SELF && words == "auto" {
+            c.self_ = .None
+            return true
+        }
+        let r = v_align(words, mut un, prop_name(prop))
+        let a = r ?? .Normal
+        if r is .None { return false }
+        if prop == P_ALIGN_ITEMS { c.items = a } else { c.self_ = .Some(a) }
+        return true
+    }
+    if prop == P_JUSTIFY_CONTENT || prop == P_ALIGN_CONTENT {
+        let words = v_words(value, toks, comps)
+        let j: Justify = match words {
+            "normal" => .Normal
+            "flex-start" => .Start
+            "start" => .Start
+            "left" => .Start
+            "flex-end" => .End
+            "end" => .End
+            "right" => .End
+            "center" => .Center
+            "safe center" => .Center
+            "unsafe center" => .Center
+            "space-between" => .Between
+            "space-around" => .Around
+            "space-evenly" => .Evenly
+            "stretch" => .Normal
+            "baseline" => .Start
+            "first baseline" => .Start
+            "last baseline" => .End
+            _ => return false
+        }
+        if words.contains("baseline") || words == "left" || words == "right" { note_unsupported(mut un, prop_name(prop), words) }
+        if prop == P_JUSTIFY_CONTENT { c.content = j } else { c.lines = j }
+        return true
+    }
+    if prop == P_ROW_GAP || prop == P_COLUMN_GAP {
+        let normal = k0 == "normal"
+        let px: f64 = if normal { 0.0 } else {
+            if n != 1 { return false }
+            let v = v_len(value, toks, comps[0], x, em, mut un) ?? .Auto
+            match v {
+                .Px(px) => px
+                .Auto => return false
+                _ => {
+                    note_unsupported(mut un, prop_name(prop), "percentage")
+                    0.0
+                }
+            }
+        }
+        if px < 0.0 { return false }
+        if prop == P_ROW_GAP {
+            c.gap_row = px
+            c.gap_row_normal = normal
+        } else {
+            c.gap_col = px
+            c.gap_col_normal = normal
+        }
+        return true
+    }
+    if prop == P_FLEX_GROW || prop == P_FLEX_SHRINK {
+        if n != 1 { return false }
+        let v = v_number(value, toks, comps[0], x) ?? -1.0
+        if v < 0.0 { return false }
+        if prop == P_FLEX_GROW { c.grow = v } else { c.shrink = v }
+        return true
+    }
+    if prop == P_FLEX_BASIS {
+        if k0 == "auto" {
+            c.basis = .Auto
+            return true
+        }
+        if k0 == "content" || k0 == "min-content" || k0 == "max-content" || k0 == "fit-content" {
+            note_unsupported(mut un, "flex-basis", k0)
+            c.basis = .Auto
+            return true
+        }
+        if n != 1 { return false }
+        let v = v_len(value, toks, comps[0], x, em, mut un) ?? .Auto
+        if v == .Auto || v_len_negative(v) { return false }
+        c.basis = v
+        return true
+    }
+    if prop == P_OBJECT_FIT {
+        c.fit = match k0 {
+            "fill" => .Fill
+            "contain" => .Contain
+            "cover" => .Cover
+            "none" => .None
+            "scale-down" => .ScaleDown
+            _ => return false
+        }
+        return true
+    }
+    if prop == P_TRANSFORM_ORIGIN { return v_origin(mut c, value, toks, comps, x, em, mut un) }
+    if prop == P_CLIP_PATH {
+        if k0 == "none" {
+            c.clip = .None
+            return true
+        }
+        if t0.k == .Func && lower(tok_text(value, t0)) == "inset" {
+            if v_inset(value, toks, comps[0], x, em, mut un) is .Some(ins) {
+                c.clip = .Some(ins)
+                if n > 1 { note_unsupported(mut un, "clip-path", "geometry box") }
+                return true
+            }
+            return false
+        }
+        if t0.k == .Func || t0.k == .Url {
+            let fname = if t0.k == .Url { "url" } else { lower(tok_text(value, t0)) }
+            if fname == "circle" || fname == "ellipse" || fname == "polygon" || fname == "path" || fname == "url" || fname == "rect" || fname == "xywh" || fname == "shape" {
+                note_unsupported(mut un, "clip-path", "${fname}()")
+                return true
+            }
+        }
+        if k0 == "border-box" || k0 == "padding-box" || k0 == "content-box" || k0 == "margin-box" || k0 == "fill-box" || k0 == "stroke-box" || k0 == "view-box" {
+            note_unsupported(mut un, "clip-path", k0)
+            return true
+        }
+        return false
+    }
+    false
+}
+
+/// The words of a value in small letters, one space between them.
+priv fn v_words(src: str, toks: Vec<Tok>, comps: Vec<(u64, u64)>) -> str {
+    let out = ""
+    for cp in comps {
+        if !out.is_empty() { out.push(" ") }
+        out.push(lower(v_comp_text(src, toks, cp)))
+    }
+    out
+}
+
+/// A number written plainly, without tokenizing ("0.5", "1", "-2e3", ".25").
+priv fn v_fast_number(s: str) -> Option<f64> {
+    let t: view str = s.trim_view()
+    if t.is_empty() || t.len() > 24 { return .None }
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if !((c >= '0' && c <= '9') || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E') { return .None }
+    }
+    let r = std.num.parse_f64(t.to_owned()) catch { std.Malformed { .. } => return .None }
+    .Some(r)
+}
+
+priv fn v_len_negative(l: Len) -> bool {
+    match l {
+        .Px(v) => v < 0.0
+        .Pct(v) => v < 0.0
+        _ => false
+    }
+}
+
+/// Border and outline widths as Chrome keeps them: whole pixels, at least 1 when not 0.
+pub fn v_snap_width(w: f64) -> f64 {
+    if w <= 0.0 { return 0.0 }
+    if w < 1.0 { return 1.0 }
+    std.f64.floor(w + 0.0000001)
+}
+
+priv fn v_set_side(mut s: Sides, i: u16, v: f64) {
+    if i == 0 { s.t = v } else if i == 1 { s.r = v } else if i == 2 { s.b = v } else { s.l = v }
+}
+
+/// The width of a side: 0 top, 1 right, 2 bottom, 3 left.
+pub fn v_side(s: Sides, i: u64) -> f64 {
+    if i == 0 { s.t } else if i == 1 { s.r } else if i == 2 { s.b } else { s.l }
+}
+
+pub fn v_line_style(k: str) -> Option<LineStyle> {
+    match k {
+        "none" => .Some(.None)
+        "hidden" => .Some(.Hidden)
+        "dotted" => .Some(.Dotted)
+        "dashed" => .Some(.Dashed)
+        "solid" => .Some(.Solid)
+        "double" => .Some(.Double)
+        "groove" => .Some(.Groove)
+        "ridge" => .Some(.Ridge)
+        "inset" => .Some(.Inset)
+        "outset" => .Some(.Outset)
+        "auto" => .Some(.Auto)
+        _ => .None
+    }
+}
+
+pub fn v_line(s: LineStyle) -> Line {
+    match s {
+        .None => .None
+        .Hidden => .None
+        .Solid => .Solid
+        .Auto => .Solid
+        _ => .Other
+    }
+}
+
+pub fn v_line_style_text(s: LineStyle) -> str {
+    match s {
+        .None => "none"
+        .Hidden => "hidden"
+        .Dotted => "dotted"
+        .Dashed => "dashed"
+        .Solid => "solid"
+        .Double => "double"
+        .Groove => "groove"
+        .Ridge => "ridge"
+        .Inset => "inset"
+        .Outset => "outset"
+        .Auto => "auto"
+    }
+}
+
+/// white-space-collapse (0 collapse, 1 preserve, 2 preserve-breaks) and text-wrap-mode to `Space`.
+priv fn v_space(col: u8, nowrap: bool) -> Space {
+    if col == 0 { if nowrap { .Nowrap } else { .Normal } } else if col == 1 { if nowrap { .Pre } else { .PreWrap } } else { .PreLine }
+}
+priv fn v_space_collapse(s: Space) -> u8 {
+    match s {
+        .Normal => 0
+        .Nowrap => 0
+        .Pre => 1
+        .PreWrap => 1
+        .PreLine => 2
+    }
+}
+priv fn v_space_nowrap(s: Space) -> bool { s == .Nowrap || s == .Pre }
+
+priv fn v_align(w: str, mut un: Vec<Attr>, name: str) -> Option<Align> {
+    let a: Align = match w {
+        "normal" => .Normal
+        "stretch" => .Stretch
+        "flex-start" => .Start
+        "start" => .Start
+        "self-start" => .Start
+        "left" => .Start
+        "flex-end" => .End
+        "end" => .End
+        "self-end" => .End
+        "right" => .End
+        "center" => .Center
+        "safe center" => .Center
+        "unsafe center" => .Center
+        "baseline" => .Baseline
+        "first baseline" => .Baseline
+        "last baseline" => .Baseline
+        "anchor-center" => .Center
+        _ => return .None
+    }
+    if w == "last baseline" || w == "anchor-center" { note_unsupported(mut un, name, w) }
+    .Some(a)
+}
+
+priv fn v_display(mut c: Computed, words: Vec<str>, mut un: Vec<Attr>) -> bool {
+    if words.len() == 1 {
+        let w = words[0].clone()
+        let d: Display = match w {
+            "none" => .None
+            "contents" => .Contents
+            "block" => .Block
+            "inline" => .Inline
+            "inline-block" => .InlineBlock
+            "flex" => .Flex
+            "inline-flex" => .InlineFlex
+            "-webkit-flex" => .Flex
+            "-webkit-inline-flex" => .InlineFlex
+            "-webkit-box" => .Flex
+            "-webkit-inline-box" => .InlineFlex
+            "flow-root" => .Block
+            "list-item" => .Block
+            "grid" => .Block
+            "inline-grid" => .InlineBlock
+            "table" => .Block
+            "inline-table" => .InlineBlock
+            "table-row" => .Block
+            "table-cell" => .InlineBlock
+            "table-row-group" => .Block
+            "table-header-group" => .Block
+            "table-footer-group" => .Block
+            "table-column" => .None
+            "table-column-group" => .None
+            "table-caption" => .Block
+            "run-in" => .Block
+            "ruby" => .Inline
+            "ruby-text" => .Inline
+            "math" => .Inline
+            _ => return false
+        }
+        c.display = d
+        c.display_text = ""
+        let plain = w == "none" || w == "contents" || w == "block" || w == "inline" || w == "inline-block" || w == "flex" || w == "inline-flex" || w == "-webkit-flex" || w == "-webkit-inline-flex"
+        if !plain {
+            c.display_text = w.clone()
+            if w != "table-column" && w != "table-column-group" { note_unsupported(mut un, "display", w) }
+        }
+        return true
+    }
+    // two keywords: outside inside, or list-item with others
+    let outside = ""
+    let inside = ""
+    let list = false
+    for w in words {
+        if w == "block" || w == "inline" || w == "run-in" { outside = w.clone() } else if w == "flow" || w == "flow-root" || w == "flex" || w == "grid" || w == "table" || w == "ruby" { inside = w.clone() } else if w == "list-item" { list = true } else { return false }
+    }
+    if outside.is_empty() { outside = "block" }
+    if inside.is_empty() { inside = "flow" }
+    c.display_text = ""
+    if list {
+        note_unsupported(mut un, "display", "list-item")
+        c.display = .Block
+        c.display_text = "list-item"
+        return true
+    }
+    let inl = outside == "inline"
+    c.display = if inside == "flow" { if inl { .Inline } else { .Block } } else if inside == "flow-root" { if inl { .InlineBlock } else { .Block } } else if inside == "flex" { if inl { .InlineFlex } else { .Flex } } else if inl { .InlineBlock } else { .Block }
+    if inside == "grid" || inside == "table" || inside == "ruby" || (inside == "flow-root" && !inl) || outside == "run-in" {
+        let txt = if inl { "inline-${inside}" } else { inside.clone() }
+        note_unsupported(mut un, "display", txt)
+        c.display_text = txt
+    }
+    true
+}
+
+/// The used line height in pixels, with `normal` as 1.2 em (the font decides it in layout).
+pub fn v_line_px(c: Computed) -> f64 {
+    match c.line {
+        .Normal => c.size * 1.2
+        .Px(v) => v
+        .Times(v) => v * c.size
+    }
+}
+
+// Lengths, numbers and calc()
+
+/// What calc() holds. kind: 0 number, 1 length (px + pct), 2 angle (deg), 3 time (s).
+@derive(Copy) pub struct CalcV { pub px: f64 = 0.0, pub pct: f64 = 0.0, pub num: f64 = 0.0, pub kind: u8 = 0, pub has_px: bool = false, pub has_pct: bool = false, pub ok: bool = true }
+
+/// A length or percentage: lengths become px, `em` is `em` px. Zero alone is 0px.
+pub fn v_len(src: str, toks: Vec<Tok>, cp: (u64, u64), x: VCtx, em: f64, mut un: Vec<Attr>) -> Option<Len> {
+    let t = toks[cp.0]
+    if t.k == .Dim {
+        if v_unit(src, t, x, em) is .Some(v) { return .Some(.Px(v)) }
+        return .None
+    }
+    if t.k == .Pct { return .Some(.Pct(t.num)) }
+    if t.k == .Num && t.num == 0.0 { return .Some(.Px(0.0)) }
+    if v_is_math(src, t) {
+        let r = v_calc_fn(src, toks, cp.0, cp.1, x, em)
+        if !r.ok || (r.kind != 1 && !(r.kind == 0 && r.num == 0.0)) { return .None }
+        if r.has_pct && r.has_px {
+            if r.pct == 0.0 { return .Some(.Px(r.px)) }
+            if r.px == 0.0 { return .Some(.Pct(r.pct)) }
+            return .Some(.Calc { px: r.px, pct: r.pct })
+        }
+        if r.has_pct { return .Some(.Pct(r.pct)) }
+        return .Some(.Px(r.px))
+    }
+    .None
+}
+
+/// A dimension to px. `em` is the font size that em is measured against.
+pub fn v_unit(src: str, t: Tok, x: VCtx, em: f64) -> Option<f64> {
+    let u = lower(tok_text(src, t))
+    let v = t.num
+    let r: f64 = match u {
+        "px" => v
+        "em" => v * em
+        "rem" => v * x.rem
+        "vw" => v * x.vw / 100.0
+        "vh" => v * x.vh / 100.0
+        "vmin" => v * std.f64.min(x.vw, x.vh) / 100.0
+        "vmax" => v * std.f64.max(x.vw, x.vh) / 100.0
+        "svw" => v * x.vw / 100.0
+        "lvw" => v * x.vw / 100.0
+        "dvw" => v * x.vw / 100.0
+        "svh" => v * x.vh / 100.0
+        "lvh" => v * x.vh / 100.0
+        "dvh" => v * x.vh / 100.0
+        "pt" => v * 4.0 / 3.0
+        "pc" => v * 16.0
+        "in" => v * 96.0
+        "cm" => v * 96.0 / 2.54
+        "mm" => v * 96.0 / 25.4
+        "q" => v * 96.0 / 101.6
+        "ch" => v * em * 0.5
+        "ex" => v * em * 0.5
+        "ic" => v * em
+        "cap" => v * em * 0.7
+        "lh" => v * em * 1.2
+        "rlh" => v * x.rem * 1.2
+        _ => return .None
+    }
+    .Some(r)
+}
+
+/// A plain number, also from calc().
+pub fn v_number(src: str, toks: Vec<Tok>, cp: (u64, u64), x: VCtx) -> Option<f64> {
+    let t = toks[cp.0]
+    if t.k == .Num && cp.1 == cp.0 + 1 { return .Some(t.num) }
+    if v_is_math(src, t) {
+        let r = v_calc_fn(src, toks, cp.0, cp.1, x, 16.0)
+        if r.ok && r.kind == 0 { return .Some(r.num) }
+    }
+    .None
+}
+
+/// An angle in degrees: deg, rad, grad, turn, or 0.
+pub fn v_angle(src: str, t: Tok) -> Option<f64> {
+    if t.k == .Num && t.num == 0.0 { return .Some(0.0) }
+    if t.k != .Dim { return .None }
+    let u = lower(tok_text(src, t))
+    match u {
+        "deg" => .Some(t.num)
+        "rad" => .Some(t.num * 180.0 / std.f64.PI)
+        "grad" => .Some(t.num * 0.9)
+        "turn" => .Some(t.num * 360.0)
+        _ => .None
+    }
+}
+
+/// calc(), min(), max(), clamp() at toks[i..end] (the function token first).
+pub fn v_calc_fn(src: str, toks: Vec<Tok>, i: u64, end: u64, x: VCtx, em: f64) -> CalcV {
+    let name = lower(tok_text(src, toks[i]))
+    let close = if end > i + 1 && toks[end - 1].k == .RParen { end - 1 } else { end }
+    if name == "calc" || name == "-webkit-calc" {
+        let (v, j) = v_calc_sum(src, toks, i + 1, close, x, em)
+        if v_ws(toks, j, close) != close { return CalcV { ok: false } }
+        return v
+    }
+    // arguments split at commas
+    let args: Vec<CalcV> = []
+    let a = i + 1
+    while a < close {
+        let (v, j) = v_calc_sum(src, toks, a, close, x, em)
+        let k = v_ws(toks, j, close)
+        args.push(v)
+        if k < close && toks[k].k == .Comma { a = k + 1 } else if k == close { a = close } else { return CalcV { ok: false } }
+    }
+    if args.is_empty() { return CalcV { ok: false } }
+    let kind = args[0].kind
+    let pct = false
+    for v in args {
+        if !v.ok || v.kind != kind || (v.has_pct && v.has_px) { return CalcV { ok: false } }
+        if v.has_pct { pct = true }
+    }
+    for v in args {
+        if kind == 1 && pct && !v.has_pct && !(v.px == 0.0) { return CalcV { ok: false } }
+    }
+    let r: f64 = v_calc_scalar(args[0])
+    if name == "min" || name == "max" {
+        for v in args {
+            let q = v_calc_scalar(v)
+            if name == "min" { r = std.f64.min(r, q) } else { r = std.f64.max(r, q) }
+        }
+    } else if name == "clamp" {
+        if args.len() != 3 { return CalcV { ok: false } }
+        r = std.f64.max(v_calc_scalar(args[0]), std.f64.min(v_calc_scalar(args[1]), v_calc_scalar(args[2])))
+    } else {
+        return CalcV { ok: false }
+    }
+    if kind == 1 {
+        if pct { CalcV { pct: r, kind: 1, has_pct: true } } else { CalcV { px: r, kind: 1, has_px: true } }
+    } else { CalcV { num: r, kind } }
+}
+
+priv fn v_calc_scalar(v: CalcV) -> f64 { if v.kind == 1 { if v.has_pct { v.pct } else { v.px } } else { v.num } }
+
+priv fn v_ws(toks: Vec<Tok>, i: u64, end: u64) -> u64 {
+    let j = i
+    while j < end && toks[j].k == .Ws { j += 1 }
+    j
+}
+
+priv fn v_calc_sum(src: str, toks: Vec<Tok>, i: u64, end: u64, x: VCtx, em: f64) -> (CalcV, u64) {
+    let (a, j0) = v_calc_prod(src, toks, i, end, x, em)
+    let acc = a
+    let j = j0
+    loop {
+        let k = v_ws(toks, j, end)
+        if k >= end { return (acc, k) }
+        let t = toks[k]
+        let sign: f64 = 1.0
+        let next = k
+        if t.k == .Delim && (t.ch == '+' || t.ch == '-') {
+            sign = if t.ch == '+' { 1.0 } else { -1.0 }
+            next = k + 1
+        } else if (t.k == .Num || t.k == .Dim || t.k == .Pct) && k > j && (src.byte(t.a.to_u64()) == '-' || src.byte(t.a.to_u64()) == '+') {
+            // "100% -20px": the sign is part of the number
+            next = k
+        } else {
+            return (acc, k)
+        }
+        let (b, j2) = v_calc_prod(src, toks, next, end, x, em)
+        if !b.ok { return (CalcV { ok: false }, j2) }
+        let zero_a = acc.kind == 0 && acc.num == 0.0
+        let zero_b = b.kind == 0 && b.num == 0.0
+        if b.kind != acc.kind && !zero_a && !zero_b { return (CalcV { ok: false }, j2) }
+        acc = CalcV {
+            px: acc.px + sign * b.px, pct: acc.pct + sign * b.pct, num: acc.num + sign * b.num
+            kind: std.num.max(acc.kind, b.kind), has_px: acc.has_px || b.has_px, has_pct: acc.has_pct || b.has_pct, ok: acc.ok
+        }
+        j = j2
+    }
+}
+
+priv fn v_calc_prod(src: str, toks: Vec<Tok>, i: u64, end: u64, x: VCtx, em: f64) -> (CalcV, u64) {
+    let (a, j0) = v_calc_val(src, toks, i, end, x, em)
+    let acc = a
+    let j = j0
+    loop {
+        let k = v_ws(toks, j, end)
+        if k >= end { return (acc, k) }
+        let t = toks[k]
+        if !(t.k == .Delim && (t.ch == '*' || t.ch == '/')) { return (acc, k) }
+        let (b, j2) = v_calc_val(src, toks, k + 1, end, x, em)
+        if !b.ok { return (CalcV { ok: false }, j2) }
+        if t.ch == '*' {
+            if acc.kind == 0 {
+                acc = CalcV { px: b.px * acc.num, pct: b.pct * acc.num, num: b.num * acc.num, kind: b.kind, has_px: b.has_px, has_pct: b.has_pct, ok: acc.ok }
+            } else if b.kind == 0 {
+                acc = CalcV { px: acc.px * b.num, pct: acc.pct * b.num, num: acc.num * b.num, ..acc }
+            } else {
+                return (CalcV { ok: false }, j2)
+            }
+        } else {
+            if b.kind != 0 || b.num == 0.0 { return (CalcV { ok: false }, j2) }
+            acc = CalcV { px: acc.px / b.num, pct: acc.pct / b.num, num: acc.num / b.num, ..acc }
+        }
+        j = j2
+    }
+}
+
+priv fn v_calc_val(src: str, toks: Vec<Tok>, i: u64, end: u64, x: VCtx, em: f64) -> (CalcV, u64) {
+    let k = v_ws(toks, i, end)
+    if k >= end { return (CalcV { ok: false }, k) }
+    let t = toks[k]
+    if t.k == .Num { return (CalcV { num: t.num, kind: 0 }, k + 1) }
+    if t.k == .Pct { return (CalcV { pct: t.num, kind: 1, has_pct: true }, k + 1) }
+    if t.k == .Dim {
+        if v_angle(src, t) is .Some(deg) { return (CalcV { num: deg, kind: 2 }, k + 1) }
+        let u = lower(tok_text(src, t))
+        if u == "s" { return (CalcV { num: t.num, kind: 3 }, k + 1) }
+        if u == "ms" { return (CalcV { num: t.num / 1000.0, kind: 3 }, k + 1) }
+        if v_unit(src, t, x, em) is .Some(px) { return (CalcV { px, kind: 1, has_px: true }, k + 1) }
+        return (CalcV { ok: false }, k + 1)
+    }
+    if t.k == .LParen {
+        let close = tok_skip(toks, k, end)
+        let inner_end = if toks[close - 1].k == .RParen { close - 1 } else { close }
+        let (v, j) = v_calc_sum(src, toks, k + 1, inner_end, x, em)
+        if v_ws(toks, j, inner_end) != inner_end { return (CalcV { ok: false }, close) }
+        return (v, close)
+    }
+    if t.k == .Func {
+        let close = tok_skip(toks, k, end)
+        if v_is_math(src, t) { return (v_calc_fn(src, toks, k, close, x, em), close) }
+        return (CalcV { ok: false }, close)
+    }
+    if t.k == .Ident {
+        let w = lower(tok_text(src, t))
+        if w == "pi" { return (CalcV { num: std.f64.PI, kind: 0 }, k + 1) }
+        if w == "e" { return (CalcV { num: std.f64.E, kind: 0 }, k + 1) }
+    }
+    (CalcV { ok: false }, k + 1)
+}
+
+// Colours
+
+/// A colour at toks[i..end] (one component). `current` is currentcolor. .None when it is not a colour.
+pub fn v_color(src: str, toks: Vec<Tok>, i: u64, end: u64, current: Rgba) -> Option<Rgba> {
+    let t = toks[i]
+    if t.k == .Hash {
+        if t.esc { return .None }
+        return v_hex(src[t.na.to_u64()..t.nb.to_u64()])
+    }
+    if t.k == .Ident {
+        let w = lower(tok_text(src, t))
+        if w == "currentcolor" { return .Some(current) }
+        if w == "transparent" { return .Some(CLEAR) }
+        let v = named_color(w)
+        if v != 0xffffffff { return .Some(v_rgb_u32(v)) }
+        return .None
+    }
+    if t.k != .Func { return .None }
+    let name = lower(tok_text(src, t))
+    if !(name == "rgb" || name == "rgba" || name == "hsl" || name == "hsla" || name == "hwb" || name == "oklch" || name == "oklab" || name == "lab" || name == "lch") { return .None }
+    let close = if end > i + 1 && toks[end - 1].k == .RParen { end - 1 } else { end }
+    // arguments: numbers, percentages, angles, `none`, separated by spaces or commas, `/` before alpha
+    let vals: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+    let pcts: [bool; 4] = [false, false, false, false]
+    let n: u64 = 0
+    let slash_at: u64 = 99
+    let commas: u64 = 0
+    let k = i + 1
+    while k < close {
+        let a = toks[k]
+        if a.k == .Ws {
+            k += 1
+            continue
+        }
+        if n >= 4 && a.k != .Comma { return .None }
+        if a.k == .Comma {
+            commas += 1
+        } else if a.k == .Delim && a.ch == '/' {
+            slash_at = n
+        } else if a.k == .Num {
+            vals[n] = a.num
+            n += 1
+        } else if a.k == .Pct {
+            vals[n] = a.num
+            pcts[n] = true
+            n += 1
+        } else if a.k == .Dim {
+            if v_angle(src, a) is .Some(dg) {
+                vals[n] = dg
+                n += 1
+            } else {
+                return .None
+            }
+        } else if a.k == .Ident && lower(tok_text(src, a)) == "none" {
+            vals[n] = 0.0
+            n += 1
+        } else if v_is_math(src, a) {
+            let e = tok_skip(toks, k, close)
+            let r = v_calc_fn(src, toks, k, e, VCtx {}, 16.0)
+            if !r.ok { return .None }
+            if r.kind == 1 && r.has_pct && !r.has_px {
+                vals[n] = r.pct
+                pcts[n] = true
+            } else if r.kind == 0 || r.kind == 2 {
+                vals[n] = r.num
+            } else {
+                return .None
+            }
+            n += 1
+            k = e
+            continue
+        } else {
+            return .None
+        }
+        k += 1
+    }
+    if n < 3 || n > 4 { return .None }
+    if commas > 0 && commas != n - 1 { return .None }
+    if n == 4 && commas == 0 && slash_at != 3 { return .None }
+    let alpha: f64 = if n == 4 { if pcts[3] { vals[3] / 100.0 } else { vals[3] } } else { 1.0 }
+    let a2 = std.f64.clamp(alpha, 0.0, 1.0)
+    if name == "rgb" || name == "rgba" {
+        let r = std.f64.clamp(if pcts[0] { vals[0] * 2.55 } else { vals[0] }, 0.0, 255.0) / 255.0
+        let g = std.f64.clamp(if pcts[1] { vals[1] * 2.55 } else { vals[1] }, 0.0, 255.0) / 255.0
+        let b = std.f64.clamp(if pcts[2] { vals[2] * 2.55 } else { vals[2] }, 0.0, 255.0) / 255.0
+        return .Some(Rgba { r, g, b, a: a2 })
+    }
+    if name == "hsl" || name == "hsla" {
+        return .Some(v_hsl(vals[0], std.f64.clamp(vals[1], 0.0, 100.0) / 100.0, std.f64.clamp(vals[2], 0.0, 100.0) / 100.0, a2))
+    }
+    if name == "hwb" {
+        let w = std.f64.clamp(vals[1], 0.0, 100.0) / 100.0
+        let b = std.f64.clamp(vals[2], 0.0, 100.0) / 100.0
+        if w + b >= 1.0 {
+            let g = w / (w + b)
+            return .Some(Rgba { r: g, g, b: g, a: a2 })
+        }
+        let base = v_hsl(vals[0], 1.0, 0.5, a2)
+        let s = 1.0 - w - b
+        return .Some(Rgba { r: base.r * s + w, g: base.g * s + w, b: base.b * s + w, a: a2 })
+    }
+    if name == "oklch" || name == "oklab" {
+        let lv = if pcts[0] { vals[0] / 100.0 } else { vals[0] }
+        if name == "oklch" {
+            let ch = if pcts[1] { vals[1] * 0.004 } else { vals[1] }
+            let hr = vals[2] * std.f64.PI / 180.0
+            return .Some(v_oklab(lv, ch * std.f64.cos(hr), ch * std.f64.sin(hr), a2))
+        }
+        return .Some(v_oklab(lv, if pcts[1] { vals[1] * 0.004 } else { vals[1] }, if pcts[2] { vals[2] * 0.004 } else { vals[2] }, a2))
+    }
+    if name == "lch" {
+        let ch = if pcts[1] { vals[1] * 1.5 } else { vals[1] }
+        let hr = vals[2] * std.f64.PI / 180.0
+        return .Some(v_lab(vals[0], ch * std.f64.cos(hr), ch * std.f64.sin(hr), a2))
+    }
+    .Some(v_lab(vals[0], if pcts[1] { vals[1] * 1.25 } else { vals[1] }, if pcts[2] { vals[2] * 1.25 } else { vals[2] }, a2))
+}
+
+priv fn v_note_color(src: str, toks: Vec<Tok>, comps: Vec<(u64, u64)>, mut un: Vec<Attr>, name: str) {
+    if comps.is_empty() { return }
+    let t = toks[comps[0].0]
+    if t.k == .Func {
+        let f = lower(tok_text(src, t))
+        if f == "color-mix" || f == "color" || f == "light-dark" || f == "device-cmyk" || f == "contrast-color" { note_unsupported(mut un, name, "${f}()") }
+    }
+}
+
+priv fn v_hex(h: view str) -> Option<Rgba> {
+    let n = h.len()
+    if n != 3 && n != 4 && n != 6 && n != 8 { return .None }
+    let d: [u32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..n {
+        let c = h.byte(i)
+        d[i] = if c >= '0' && c <= '9' { (c - '0').to_u32() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u32() + 10 } else { return .None }
+    }
+    if n <= 4 {
+        let a = if n == 4 { d[3] * 17 } else { 255 }
+        return .Some(Rgba { r: (d[0] * 17).to_f64() / 255.0, g: (d[1] * 17).to_f64() / 255.0, b: (d[2] * 17).to_f64() / 255.0, a: a.to_f64() / 255.0 })
+    }
+    let a = if n == 8 { d[6] * 16 + d[7] } else { 255 }
+    .Some(Rgba { r: (d[0] * 16 + d[1]).to_f64() / 255.0, g: (d[2] * 16 + d[3]).to_f64() / 255.0, b: (d[4] * 16 + d[5]).to_f64() / 255.0, a: a.to_f64() / 255.0 })
+}
+
+priv fn v_rgb_u32(v: u32) -> Rgba {
+    Rgba { r: ((v >> 16) & 255).to_f64() / 255.0, g: ((v >> 8) & 255).to_f64() / 255.0, b: (v & 255).to_f64() / 255.0, a: 1.0 }
+}
+
+pub fn v_hsl(h0: f64, s: f64, l: f64, a: f64) -> Rgba {
+    let h = std.f64.rem_euclid(h0, 360.0) / 360.0
+    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s }
+    let p = 2.0 * l - q
+    Rgba { r: v_hue(p, q, h + 1.0 / 3.0), g: v_hue(p, q, h), b: v_hue(p, q, h - 1.0 / 3.0), a }
+}
+
+priv fn v_hue(p: f64, q: f64, t0: f64) -> f64 {
+    let t = if t0 < 0.0 { t0 + 1.0 } else if t0 > 1.0 { t0 - 1.0 } else { t0 }
+    if t < 1.0 / 6.0 { return p + (q - p) * 6.0 * t }
+    if t < 0.5 { return q }
+    if t < 2.0 / 3.0 { return p + (q - p) * (2.0 / 3.0 - t) * 6.0 }
+    p
+}
+
+priv fn v_gamma(x: f64) -> f64 {
+    let c = if std.f64.abs(x) <= 0.0031308 { 12.92 * x } else { std.f64.copysign(1.055 * std.f64.pow(std.f64.abs(x), 1.0 / 2.4) - 0.055, x) }
+    std.f64.clamp(c, 0.0, 1.0)
+}
+
+priv fn v_oklab(l: f64, a: f64, b: f64, alpha: f64) -> Rgba {
+    let l_ = l + 0.3963377774 * a + 0.2158037573 * b
+    let m_ = l - 0.1055613458 * a - 0.0638541728 * b
+    let s_ = l - 0.0894841775 * a - 1.2914855480 * b
+    let ll = l_ * l_ * l_
+    let mm = m_ * m_ * m_
+    let ss = s_ * s_ * s_
+    Rgba {
+        r: v_gamma(4.0767416621 * ll - 3.3077115913 * mm + 0.2309699292 * ss)
+        g: v_gamma(0.0 - 1.2684380046 * ll + 2.6097574011 * mm - 0.3413193965 * ss)
+        b: v_gamma(0.0 - 0.0041960863 * ll - 0.7034186147 * mm + 1.7076147010 * ss)
+        a: alpha
+    }
+}
+
+priv fn v_lab(l: f64, a: f64, b: f64, alpha: f64) -> Rgba {
+    // CIE Lab (D50) to XYZ, adapted to D65, to linear sRGB
+    let fy = (l + 16.0) / 116.0
+    let fx = fy + a / 500.0
+    let fz = fy - b / 200.0
+    let e: f64 = 216.0 / 24389.0
+    let k: f64 = 24389.0 / 27.0
+    let xr = if fx * fx * fx > e { fx * fx * fx } else { (116.0 * fx - 16.0) / k }
+    let yr = if l > k * e { fy * fy * fy } else { l / k }
+    let zr = if fz * fz * fz > e { fz * fz * fz } else { (116.0 * fz - 16.0) / k }
+    let x = xr * 0.3457 / 0.3585
+    let y = yr
+    let z = zr * (1.0 - 0.3457 - 0.3585) / 0.3585
+    let x65 = 0.9554734527042182 * x - 0.023098536874261423 * y + 0.0632593086610217 * z
+    let y65 = 0.0 - 0.028369706963208136 * x + 1.0099954580058226 * y + 0.021041398966943008 * z
+    let z65 = 0.012314001688319899 * x - 0.020507696433477912 * y + 1.3303659366080753 * z
+    Rgba {
+        r: v_gamma(3.2409699419045226 * x65 - 1.537383177570094 * y65 - 0.4986107602930034 * z65)
+        g: v_gamma(0.0 - 0.9692436362808796 * x65 + 1.8759675015077202 * y65 + 0.04155505740717559 * z65)
+        b: v_gamma(0.05563007969699366 * x65 - 0.20397695888897652 * y65 + 1.0569715142428786 * z65)
+        a: alpha
+    }
+}
+
+/// The colours CSS names, as 0xRRGGBB; 0xffffffff when the name is not one.
+pub fn named_color(n: str) -> u32 {
+    match n {
+        "black" => 0x000000
+        "white" => 0xffffff
+        "red" => 0xff0000
+        "green" => 0x008000
+        "blue" => 0x0000ff
+        "yellow" => 0xffff00
+        "gray" => 0x808080
+        "grey" => 0x808080
+        "aliceblue" => 0xf0f8ff
+        "antiquewhite" => 0xfaebd7
+        "aqua" => 0x00ffff
+        "aquamarine" => 0x7fffd4
+        "azure" => 0xf0ffff
+        "beige" => 0xf5f5dc
+        "bisque" => 0xffe4c4
+        "blanchedalmond" => 0xffebcd
+        "blueviolet" => 0x8a2be2
+        "brown" => 0xa52a2a
+        "burlywood" => 0xdeb887
+        "cadetblue" => 0x5f9ea0
+        "chartreuse" => 0x7fff00
+        "chocolate" => 0xd2691e
+        "coral" => 0xff7f50
+        "cornflowerblue" => 0x6495ed
+        "cornsilk" => 0xfff8dc
+        "crimson" => 0xdc143c
+        "cyan" => 0x00ffff
+        "darkblue" => 0x00008b
+        "darkcyan" => 0x008b8b
+        "darkgoldenrod" => 0xb8860b
+        "darkgray" => 0xa9a9a9
+        "darkgrey" => 0xa9a9a9
+        "darkgreen" => 0x006400
+        "darkkhaki" => 0xbdb76b
+        "darkmagenta" => 0x8b008b
+        "darkolivegreen" => 0x556b2f
+        "darkorange" => 0xff8c00
+        "darkorchid" => 0x9932cc
+        "darkred" => 0x8b0000
+        "darksalmon" => 0xe9967a
+        "darkseagreen" => 0x8fbc8f
+        "darkslateblue" => 0x483d8b
+        "darkslategray" => 0x2f4f4f
+        "darkslategrey" => 0x2f4f4f
+        "darkturquoise" => 0x00ced1
+        "darkviolet" => 0x9400d3
+        "deeppink" => 0xff1493
+        "deepskyblue" => 0x00bfff
+        "dimgray" => 0x696969
+        "dimgrey" => 0x696969
+        "dodgerblue" => 0x1e90ff
+        "firebrick" => 0xb22222
+        "floralwhite" => 0xfffaf0
+        "forestgreen" => 0x228b22
+        "fuchsia" => 0xff00ff
+        "gainsboro" => 0xdcdcdc
+        "ghostwhite" => 0xf8f8ff
+        "gold" => 0xffd700
+        "goldenrod" => 0xdaa520
+        "greenyellow" => 0xadff2f
+        "honeydew" => 0xf0fff0
+        "hotpink" => 0xff69b4
+        "indianred" => 0xcd5c5c
+        "indigo" => 0x4b0082
+        "ivory" => 0xfffff0
+        "khaki" => 0xf0e68c
+        "lavender" => 0xe6e6fa
+        "lavenderblush" => 0xfff0f5
+        "lawngreen" => 0x7cfc00
+        "lemonchiffon" => 0xfffacd
+        "lightblue" => 0xadd8e6
+        "lightcoral" => 0xf08080
+        "lightcyan" => 0xe0ffff
+        "lightgoldenrodyellow" => 0xfafad2
+        "lightgray" => 0xd3d3d3
+        "lightgrey" => 0xd3d3d3
+        "lightgreen" => 0x90ee90
+        "lightpink" => 0xffb6c1
+        "lightsalmon" => 0xffa07a
+        "lightseagreen" => 0x20b2aa
+        "lightskyblue" => 0x87cefa
+        "lightslategray" => 0x778899
+        "lightslategrey" => 0x778899
+        "lightsteelblue" => 0xb0c4de
+        "lightyellow" => 0xffffe0
+        "lime" => 0x00ff00
+        "limegreen" => 0x32cd32
+        "linen" => 0xfaf0e6
+        "magenta" => 0xff00ff
+        "maroon" => 0x800000
+        "mediumaquamarine" => 0x66cdaa
+        "mediumblue" => 0x0000cd
+        "mediumorchid" => 0xba55d3
+        "mediumpurple" => 0x9370db
+        "mediumseagreen" => 0x3cb371
+        "mediumslateblue" => 0x7b68ee
+        "mediumspringgreen" => 0x00fa9a
+        "mediumturquoise" => 0x48d1cc
+        "mediumvioletred" => 0xc71585
+        "midnightblue" => 0x191970
+        "mintcream" => 0xf5fffa
+        "mistyrose" => 0xffe4e1
+        "moccasin" => 0xffe4b5
+        "navajowhite" => 0xffdead
+        "navy" => 0x000080
+        "oldlace" => 0xfdf5e6
+        "olive" => 0x808000
+        "olivedrab" => 0x6b8e23
+        "orange" => 0xffa500
+        "orangered" => 0xff4500
+        "orchid" => 0xda70d6
+        "palegoldenrod" => 0xeee8aa
+        "palegreen" => 0x98fb98
+        "paleturquoise" => 0xafeeee
+        "palevioletred" => 0xdb7093
+        "papayawhip" => 0xffefd5
+        "peachpuff" => 0xffdab9
+        "peru" => 0xcd853f
+        "pink" => 0xffc0cb
+        "plum" => 0xdda0dd
+        "powderblue" => 0xb0e0e6
+        "purple" => 0x800080
+        "rebeccapurple" => 0x663399
+        "rosybrown" => 0xbc8f8f
+        "royalblue" => 0x4169e1
+        "saddlebrown" => 0x8b4513
+        "salmon" => 0xfa8072
+        "sandybrown" => 0xf4a460
+        "seagreen" => 0x2e8b57
+        "seashell" => 0xfff5ee
+        "sienna" => 0xa0522d
+        "silver" => 0xc0c0c0
+        "skyblue" => 0x87ceeb
+        "slateblue" => 0x6a5acd
+        "slategray" => 0x708090
+        "slategrey" => 0x708090
+        "snow" => 0xfffafa
+        "springgreen" => 0x00ff7f
+        "steelblue" => 0x4682b4
+        "tan" => 0xd2b48c
+        "teal" => 0x008080
+        "thistle" => 0xd8bfd8
+        "tomato" => 0xff6347
+        "turquoise" => 0x40e0d0
+        "violet" => 0xee82ee
+        "wheat" => 0xf5deb3
+        "whitesmoke" => 0xf5f5f5
+        "yellowgreen" => 0x9acd32
+        // system colours, as Chrome in light mode
+        "canvas" => 0xffffff
+        "canvastext" => 0x000000
+        "linktext" => 0x0000ee
+        "visitedtext" => 0x551a8b
+        "activetext" => 0xff0000
+        "buttonface" => 0xefefef
+        "buttontext" => 0x000000
+        "buttonborder" => 0x767676
+        "field" => 0xffffff
+        "fieldtext" => 0x000000
+        "highlight" => 0xb5d5ff
+        "highlighttext" => 0x000000
+        "graytext" => 0x6d6d6d
+        "mark" => 0xffff00
+        "marktext" => 0x000000
+        _ => 0xffffffff
+    }
+}
+
+// Shadows, gradients, origin, clip
+
+/// A shadow list. `box`: spread and inset are allowed.
+priv fn v_shadows(src: str, toks: Vec<Tok>, comps: Vec<(u64, u64)>, x: VCtx, em: f64, current: Rgba, box: bool, mut out: Vec<Shadow>, mut un: Vec<Attr>) -> bool {
+    let lens: Vec<f64> = []
+    let color: Option<Rgba> = .None
+    let inset = false
+    let i: u64 = 0
+    let most: u64 = if box { 4 } else { 3 }
+    while i <= comps.len() {
+        if i == comps.len() || toks[comps[i].0].k == .Comma {
+            if lens.len() < 2 || lens.len() > most { return false }
+            let blur = if lens.len() >= 3 { lens[2] } else { 0.0 }
+            if blur < 0.0 { return false }
+            out.push(Shadow { x: lens[0], y: lens[1], blur, spread: if lens.len() >= 4 { lens[3] } else { 0.0 }, color: color ?? current, inset })
+            lens.clear()
+            color = .None
+            inset = false
+            i += 1
+            continue
+        }
+        let cp = comps[i]
+        let t = toks[cp.0]
+        if t.k == .Ident && box && lower(tok_text(src, t)) == "inset" {
+            if inset { return false }
+            inset = true
+        } else if t.k == .Dim || t.k == .Num || v_is_math(src, t) {
+            let l = v_len(src, toks, cp, x, em, mut un) ?? .Auto
+            match l {
+                .Px(v) => lens.push(v)
+                _ => return false
+            }
+        } else {
+            if color is .Some(_) { return false }
+            if v_color(src, toks, cp.0, cp.1, current) is .Some(cc) { color = .Some(cc) } else { return false }
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn v_background_image(mut c: Computed, src: str, toks: Vec<Tok>, comps: Vec<(u64, u64)>, x: VCtx, em: f64, mut un: Vec<Attr>) -> bool {
+    // several layers: the first one is drawn, the others reported
+    let layers: u64 = 1
+    for cp in comps {
+        if toks[cp.0].k == .Comma { layers += 1 }
+    }
+    let cp = comps[0]
+    let t = toks[cp.0]
+    if layers > 1 { note_unsupported(mut un, "background-image", "several layers") }
+    if t.k == .Url {
+        c.back = .Url(tok_text(src, t))
+        c.back_corner = 0
+        return true
+    }
+    if t.k != .Func { return false }
+    let f = lower(tok_text(src, t))
+    if f == "url" {
+        let k = v_ws(toks, cp.0 + 1, cp.1)
+        if k < cp.1 && toks[k].k == .Str {
+            c.back = .Url(tok_text(src, toks[k]))
+            c.back_corner = 0
+            return true
+        }
+        return false
+    }
+    if f == "linear-gradient" || f == "-webkit-linear-gradient" {
+        return v_linear(mut c, src, toks, cp, x, em, mut un, f == "-webkit-linear-gradient")
+    }
+    if v_is_image_fn(src, t) {
+        note_unsupported(mut un, "background-image", "${f}()")
+        c.back = .None
+        return true
+    }
+    false
+}
+
+priv fn v_linear(mut c: Computed, src: str, toks: Vec<Tok>, cp: (u64, u64), x: VCtx, em: f64, mut un: Vec<Attr>, webkit: bool) -> bool {
+    let inner: Vec<(u64, u64)> = []
+    let close = if toks[cp.1 - 1].k == .RParen { cp.1 - 1 } else { cp.1 }
+    v_comps(toks, cp.0 + 1, close, mut inner)
+    // groups between commas: [start, end) in `inner`
+    let bounds: Vec<u64> = [0]
+    for i in 0..inner.len() {
+        if toks[inner[i].0].k == .Comma { bounds.push(i + 1) }
+    }
+    bounds.push(inner.len() + 1)
+    let groups = bounds.len() - 1
+    let angle: f64 = 180.0
+    let corner: u8 = 0
+    let first: u64 = 0
+    let g0e = bounds[1] - 1
+    if g0e > 0 {
+        let t = toks[inner[0].0]
+        if t.k == .Dim && g0e == 1 && v_angle(src, t) is .Some(deg) {
+            angle = if webkit { 90.0 - deg } else { deg }
+            first = 1
+        } else if t.k == .Ident && lower(tok_text(src, t)) == "to" {
+            let h: i64 = 0
+            let v: i64 = 0
+            for k in 1..g0e {
+                let w = lower(v_comp_text(src, toks, inner[k]))
+                if w == "left" { h = -1 } else if w == "right" { h = 1 } else if w == "top" { v = -1 } else if w == "bottom" { v = 1 } else { return false }
+            }
+            if h == 0 && v == 0 { return false }
+            if h == 0 { angle = if v < 0 { 0.0 } else { 180.0 } } else if v == 0 { angle = if h > 0 { 90.0 } else { 270.0 } } else {
+                corner = if h > 0 && v < 0 { 1 } else if h > 0 && v > 0 { 2 } else if h < 0 && v > 0 { 3 } else { 4 }
+                angle = if corner == 1 { 45.0 } else if corner == 2 { 135.0 } else if corner == 3 { 225.0 } else { 315.0 }
+            }
+            first = 1
+        } else if webkit && t.k == .Ident {
+            let w = lower(tok_text(src, t))
+            angle = if w == "left" { 90.0 } else if w == "right" { 270.0 } else if w == "top" { 180.0 } else if w == "bottom" { 0.0 } else { return false }
+            first = 1
+        }
+    }
+    let stops: Vec<GradStop> = []
+    for gi in first..groups {
+        let a = bounds[gi]
+        let b = bounds[gi + 1] - 1
+        if a >= b { return false }
+        let col: Option<Rgba> = .None
+        let ats: Vec<Len> = []
+        for q in a..b {
+            let cpq = inner[q]
+            if v_color(src, toks, cpq.0, cpq.1, c.color) is .Some(v) {
+                if col is .Some(_) { return false }
+                col = .Some(v)
+            } else {
+                let l = v_len(src, toks, cpq, x, em, mut un) ?? .Auto
+                if l == .Auto { return false }
+                ats.push(l)
+            }
+        }
+        if col is .Some(cv) {
+            if ats.is_empty() { stops.push(GradStop { at: .Auto, color: cv }) }
+            for l in ats { stops.push(GradStop { at: l, color: cv }) }
+        } else {
+            note_unsupported(mut un, "linear-gradient()", "colour hint")
+        }
+    }
+    if stops.is_empty() { return false }
+    if stops.len() == 1 { stops.push(stops[0]) }
+    c.back = .Linear { angle, stops }
+    c.back_corner = corner
+    true
+}
+
+priv fn v_origin(mut c: Computed, src: str, toks: Vec<Tok>, comps: Vec<(u64, u64)>, x: VCtx, em: f64, mut un: Vec<Attr>) -> bool {
+    let n = comps.len()
+    if n < 1 || n > 3 { return false }
+    let hv: Len = .Auto
+    let vv: Len = .Auto
+    let centers: u64 = 0
+    for i in 0..std.num.min(n, 2) {
+        let cp = comps[i]
+        let t = toks[cp.0]
+        if t.k == .Ident {
+            let w = lower(tok_text(src, t))
+            if w == "left" { hv = .Pct(0.0) } else if w == "right" { hv = .Pct(100.0) } else if w == "top" { vv = .Pct(0.0) } else if w == "bottom" { vv = .Pct(100.0) } else if w == "center" { centers += 1 } else { return false }
+        } else {
+            let l = v_len(src, toks, cp, x, em, mut un) ?? .Auto
+            if l == .Auto { return false }
+            if i == 0 { hv = l } else { vv = l }
+        }
+    }
+    if hv == .Auto { hv = .Pct(50.0) }
+    if vv == .Auto { vv = .Pct(50.0) }
+    if n == 3 { note_unsupported(mut un, "transform-origin", "z") }
+    c.origin = [hv, vv]
+    true
+}
+
+priv fn v_inset(src: str, toks: Vec<Tok>, cp: (u64, u64), x: VCtx, em: f64, mut un: Vec<Attr>) -> Option<Inset> {
+    let inner: Vec<(u64, u64)> = []
+    let close = if toks[cp.1 - 1].k == .RParen { cp.1 - 1 } else { cp.1 }
+    v_comps(toks, cp.0 + 1, close, mut inner)
+    let lens: Vec<Len> = []
+    let round: f64 = 0.0
+    let i: u64 = 0
+    while i < inner.len() {
+        let q = inner[i]
+        let t = toks[q.0]
+        if t.k == .Ident && lower(tok_text(src, t)) == "round" {
+            let radii: Vec<Len> = []
+            for k in (i + 1)..inner.len() {
+                let l = v_len(src, toks, inner[k], x, em, mut un) ?? .Auto
+                if l == .Auto { return .None }
+                radii.push(l)
+            }
+            if radii.is_empty() { return .None }
+            match radii[0] {
+                .Px(v) => round = v
+                _ => note_unsupported(mut un, "clip-path", "inset() with a percentage radius")
+            }
+            for r in radii {
+                if r != radii[0] { note_unsupported(mut un, "clip-path", "inset() with different radii") }
+            }
+            break
+        }
+        let l = v_len(src, toks, q, x, em, mut un) ?? .Auto
+        if l == .Auto { return .None }
+        lens.push(l)
+        i += 1
+    }
+    if lens.is_empty() || lens.len() > 4 { return .None }
+    let t = lens[0]
+    let r = if lens.len() >= 2 { lens[1] } else { t }
+    let b = if lens.len() >= 3 { lens[2] } else { t }
+    let l = if lens.len() >= 4 { lens[3] } else { r }
+    .Some(Inset { t, r, b, l, round })
+}
+
+// The text getComputedStyle gives
+
+/// A number as Chrome writes it: at most 6 significant digits, no trailing zeros.
+pub fn fmt_num(x: f64) -> str {
+    if std.f64.is_nan(x) { return "NaN" }
+    if x == 0.0 { return "0" }
+    let neg = x < 0.0
+    let a = std.f64.abs(x)
+    let e = std.f64.floor(std.f64.log10(a)).to_i64()
+    let dec: i64 = if 5 - e > 0 { 5 - e } else { 0 }
+    if dec > 15 { dec = 15 }
+    let scale = std.f64.pow(10.0, dec.to_f64())
+    let scaled = std.f64.round(a * scale)
+    if scaled == 0.0 { return "0" }
+    let ip = std.f64.floor(scaled / scale)
+    let f = std.f64.round(scaled - ip * scale).to_u64()
+    let out = ""
+    if neg { out.push("-") }
+    std.text.push_u64(mut out, ip.to_u64())
+    if dec > 0 && f > 0 {
+        // the fraction with `dec` digits, trailing zeros dropped
+        let digits: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let nd = dec.to_u64()
+        let k = nd
+        while k > 0 {
+            k -= 1
+            digits[k] = (f % 10).to_u8()
+            f = f / 10
+        }
+        let last = nd
+        while last > 0 && digits[last - 1] == 0 { last -= 1 }
+        out.push(".")
+        let b = std.bytes.Bytes.with_capacity(last)
+        for j in 0..last { b.push_byte('0' + digits[j]) }
+        out.push(b.to_str() ?? "")
+    }
+    out
+}
+
+pub fn fmt_px(x: f64) -> str {
+    let s = fmt_num(x)
+    s.push("px")
+    s
+}
+
+pub fn fmt_len(l: Len) -> str {
+    match l {
+        .Auto => "auto"
+        .Px(v) => fmt_px(v)
+        .Pct(v) => {
+            let s = fmt_num(v)
+            s.push("%")
+            s
+        }
+        .Calc { px, pct } => {
+            let s = "calc("
+            s.push(fmt_num(pct))
+            s.push(if px < 0.0 { "% - " } else { "% + " })
+            s.push(fmt_px(std.f64.abs(px)))
+            s.push(")")
+            s
+        }
+    }
+}
+
+/// A colour as Chrome writes it: rgb(r, g, b) or rgba(r, g, b, a).
+pub fn fmt_color(c: Rgba) -> str {
+    let r = v_byte(c.r)
+    let g = v_byte(c.g)
+    let b = v_byte(c.b)
+    let a8 = v_byte(c.a)
+    if a8 == 255 { return "rgb($r, $g, $b)" }
+    // the alpha byte, written with 2 decimals when they keep it, else 3
+    let a2 = std.f64.round(a8.to_f64() / 255.0 * 100.0) / 100.0
+    let txt = if v_byte(a2) == a8 { fmt_num(a2) } else { fmt_num(std.f64.round(a8.to_f64() / 255.0 * 1000.0) / 1000.0) }
+    "rgba($r, $g, $b, $txt)"
+}
+
+priv fn v_byte(v: f64) -> u64 { std.f64.round(std.f64.clamp(v, 0.0, 1.0) * 255.0).to_u64() }
+
+priv fn fmt_shadows(v: Vec<Shadow>, box: bool) -> str {
+    if v.is_empty() { return "none" }
+    let out = ""
+    for s in v {
+        if !out.is_empty() { out.push(", ") }
+        out.push(fmt_color(s.color))
+        out.push(" ")
+        out.push(fmt_px(s.x))
+        out.push(" ")
+        out.push(fmt_px(s.y))
+        out.push(" ")
+        out.push(fmt_px(s.blur))
+        if box {
+            out.push(" ")
+            out.push(fmt_px(s.spread))
+            if s.inset { out.push(" inset") }
+        }
+    }
+    out
+}
+
+/// The computed text of a longhand. `flex_item`: the element is in a flex container (min-width: auto stays auto).
+pub fn computed_value_text(c: Computed, prop: u16, flex_item: bool) -> str {
+    if prop == P_FONT_SIZE { return fmt_px(c.size) }
+    if prop == P_COLOR { return fmt_color(c.color) }
+    if prop == P_FONT_FAMILY {
+        let out = ""
+        for f in c.family {
+            if !out.is_empty() { out.push(", ") }
+            if v_family_needs_quotes(f) {
+                out.push("\"")
+                out.push(f)
+                out.push("\"")
+            } else { out.push(f) }
+        }
+        return out
+    }
+    if prop == P_FONT_WEIGHT { return fmt_num(c.weight) }
+    if prop == P_FONT_STYLE { return if c.italic { "italic" } else { "normal" } }
+    if prop == P_LINE_HEIGHT {
+        return match c.line {
+            .Normal => "normal"
+            .Px(v) => fmt_px(v)
+            .Times(v) => fmt_px(v * c.size)
+        }
+    }
+    if prop == P_LETTER_SPACING { return if c.spacing == 0.0 { "normal" } else { fmt_px(c.spacing) } }
+    if prop == P_FONT_VARIANT_NUMERIC { return if c.tabular { "tabular-nums" } else { "normal" } }
+    if prop == P_TEXT_ALIGN {
+        return match c.align {
+            .Start => "start"
+            .Left => "left"
+            .Right => "right"
+            .Center => "center"
+            .Justify => "justify"
+        }
+    }
+    if prop == P_TEXT_WRAP_MODE { return if v_space_nowrap(c.space) { "nowrap" } else { "wrap" } }
+    if prop == P_TEXT_WRAP_STYLE {
+        return match c.wrap {
+            .Balance => "balance"
+            .Pretty => "pretty"
+            _ => "auto"
+        }
+    }
+    if prop == P_WHITE_SPACE_COLLAPSE {
+        let k = v_space_collapse(c.space)
+        return if k == 0 { "collapse" } else if k == 1 { "preserve" } else { "preserve-breaks" }
+    }
+    if prop == P_TEXT_SHADOW { return fmt_shadows(c.text_shadow, false) }
+    if prop == P_VISIBILITY { return if c.visible { "visible" } else { "hidden" } }
+    if prop == P_DISPLAY {
+        if !c.display_text.is_empty() { return c.display_text.clone() }
+        return match c.display {
+            .None => "none"
+            .Contents => "contents"
+            .Block => "block"
+            .Inline => "inline"
+            .InlineBlock => "inline-block"
+            .Flex => "flex"
+            .InlineFlex => "inline-flex"
+        }
+    }
+    if prop == P_POSITION {
+        return match c.position {
+            .Static => "static"
+            .Relative => "relative"
+            .Absolute => "absolute"
+            .Fixed => "fixed"
+        }
+    }
+    if prop == P_OPACITY { return fmt_num(c.opacity) }
+    if prop == P_Z_INDEX {
+        return match c.z {
+            .Some(z) => "$z"
+            .None => "auto"
+        }
+    }
+    if prop == P_BOX_SIZING { return if c.border_box { "border-box" } else { "content-box" } }
+    if prop == P_WIDTH { return fmt_len(c.w) }
+    if prop == P_HEIGHT { return fmt_len(c.h) }
+    if prop == P_MIN_WIDTH { return if c.min_w == .Auto { if flex_item { "auto" } else { "0px" } } else { fmt_len(c.min_w) } }
+    if prop == P_MIN_HEIGHT { return if c.min_h == .Auto { if flex_item { "auto" } else { "0px" } } else { fmt_len(c.min_h) } }
+    if prop == P_MAX_WIDTH { return if c.max_w == .Auto { "none" } else { fmt_len(c.max_w) } }
+    if prop == P_MAX_HEIGHT { return if c.max_h == .Auto { "none" } else { fmt_len(c.max_h) } }
+    if prop == P_TOP { return fmt_len(c.top) }
+    if prop == P_RIGHT { return fmt_len(c.right) }
+    if prop == P_BOTTOM { return fmt_len(c.bottom) }
+    if prop == P_LEFT { return fmt_len(c.left) }
+    if prop == P_MARGIN_TOP { return fmt_len(c.mt) }
+    if prop == P_MARGIN_TOP + 1 { return fmt_len(c.mr) }
+    if prop == P_MARGIN_TOP + 2 { return fmt_len(c.mb) }
+    if prop == P_MARGIN_TOP + 3 { return fmt_len(c.ml) }
+    if prop == P_PADDING_TOP { return fmt_len(c.pt) }
+    if prop == P_PADDING_TOP + 1 { return fmt_len(c.pr) }
+    if prop == P_PADDING_TOP + 2 { return fmt_len(c.pb) }
+    if prop == P_PADDING_TOP + 3 { return fmt_len(c.pl) }
+    if prop >= P_BORDER_TOP_WIDTH && prop <= P_BORDER_TOP_WIDTH + 3 { return fmt_px(v_side(c.border, (prop - P_BORDER_TOP_WIDTH).to_u64())) }
+    if prop >= P_BORDER_TOP_STYLE && prop <= P_BORDER_TOP_STYLE + 3 { return v_line_style_text(c.border_style[(prop - P_BORDER_TOP_STYLE).to_u64()]) }
+    if prop >= P_BORDER_TOP_COLOR && prop <= P_BORDER_TOP_COLOR + 3 { return fmt_color(c.border_color[(prop - P_BORDER_TOP_COLOR).to_u64()]) }
+    if prop >= P_RADIUS_TL && prop <= P_RADIUS_TL + 3 { return fmt_len(c.radius[(prop - P_RADIUS_TL).to_u64()]) }
+    if prop == P_OUTLINE_STYLE { return v_line_style_text(c.outline_style) }
+    if prop == P_OUTLINE_WIDTH { return fmt_px(c.outline_w) }
+    if prop == P_OUTLINE_COLOR { return fmt_color(c.outline_color) }
+    if prop == P_OUTLINE_OFFSET { return fmt_px(c.outline_offset) }
+    if prop == P_BACKGROUND_COLOR { return fmt_color(c.back_color) }
+    if prop == P_BACKGROUND_IMAGE { return v_back_text(c) }
+    if prop == P_BOX_SHADOW { return fmt_shadows(c.box_shadow, true) }
+    if prop == P_OVERFLOW_X { return v_overflow_text(c.overflow_x) }
+    if prop == P_OVERFLOW_Y { return v_overflow_text(c.overflow_y) }
+    if prop == P_TEXT_OVERFLOW { return if c.ellipsis { "ellipsis" } else { "clip" } }
+    if prop == P_VERTICAL_ALIGN {
+        return match c.valign {
+            .Baseline => "baseline"
+            .Top => "top"
+            .Middle => "middle"
+            .Bottom => "bottom"
+            .Sub => "sub"
+            .Super => "super"
+            .Px(v) => fmt_px(v)
+        }
+    }
+    if prop == P_FLEX_DIRECTION { return if c.row { if c.reverse { "row-reverse" } else { "row" } } else if c.reverse { "column-reverse" } else { "column" } }
+    if prop == P_FLEX_WRAP { return if c.flex_wrap { "wrap" } else { "nowrap" } }
+    if prop == P_ALIGN_ITEMS { return v_align_text(c.items) }
+    if prop == P_ALIGN_SELF {
+        return match c.self_ {
+            .Some(a) => v_align_text(a)
+            .None => "auto"
+        }
+    }
+    if prop == P_JUSTIFY_CONTENT { return v_justify_text(c.content) }
+    if prop == P_ALIGN_CONTENT { return v_justify_text(c.lines) }
+    if prop == P_ROW_GAP { return if c.gap_row_normal { "normal" } else { fmt_px(c.gap_row) } }
+    if prop == P_COLUMN_GAP { return if c.gap_col_normal { "normal" } else { fmt_px(c.gap_col) } }
+    if prop == P_FLEX_GROW { return fmt_num(c.grow) }
+    if prop == P_FLEX_SHRINK { return fmt_num(c.shrink) }
+    if prop == P_FLEX_BASIS { return fmt_len(c.basis) }
+    if prop == P_OBJECT_FIT {
+        return match c.fit {
+            .Fill => "fill"
+            .Contain => "contain"
+            .Cover => "cover"
+            .None => "none"
+            .ScaleDown => "scale-down"
+        }
+    }
+    if prop == P_TRANSFORM { return v_transform_text(c.transform) }
+    if prop == P_TRANSFORM_ORIGIN { return "${fmt_len(c.origin[0])} ${fmt_len(c.origin[1])}" }
+    if prop == P_CLIP_PATH {
+        return match c.clip {
+            .None => "none"
+            .Some(i) => {
+                let out = "inset(${fmt_len(i.t)} ${fmt_len(i.r)} ${fmt_len(i.b)} ${fmt_len(i.l)}"
+                if i.round != 0.0 {
+                    out.push(" round ")
+                    out.push(fmt_px(i.round))
+                }
+                out.push(")")
+                out
+            }
+        }
+    }
+    ""
+}
+
+/// transform as Chrome gives it: none or matrix(a, b, c, d, e, f). Percentages are taken of a 0 by 0 box.
+priv fn v_transform_text(t: str) -> str {
+    if t == "none" { return "none" }
+    let m = css_matrix(t, 0.0, 0.0) catch { NotFlat { .. } => return t.clone() }
+    "matrix(${fmt_num(m.a)}, ${fmt_num(m.b)}, ${fmt_num(m.c)}, ${fmt_num(m.d)}, ${fmt_num(m.e)}, ${fmt_num(m.f)})"
+}
+
+priv fn v_back_text(c: Computed) -> str {
+    match c.back {
+        .None => "none"
+        .Url(u) => "url(\"${u}\")"
+        .Linear { angle, stops } => {
+            let out = "linear-gradient("
+            if c.back_corner != 0 {
+                out.push(if c.back_corner == 1 { "to right top, " } else if c.back_corner == 2 { "to right bottom, " } else if c.back_corner == 3 { "to left bottom, " } else { "to left top, " })
+            } else if angle != 180.0 {
+                out.push(fmt_num(angle))
+                out.push("deg, ")
+            }
+            let first = true
+            for s in stops {
+                if !first { out.push(", ") }
+                first = false
+                out.push(fmt_color(s.color))
+                if s.at != .Auto {
+                    out.push(" ")
+                    out.push(fmt_len(s.at))
+                }
+            }
+            out.push(")")
+            out
+        }
+    }
+}
+
+priv fn v_family_needs_quotes(f: str) -> bool {
+    if f.is_empty() { return true }
+    let generic = f == "serif" || f == "sans-serif" || f == "monospace" || f == "cursive" || f == "fantasy" || f == "system-ui" || f == "math" || f == "emoji" || f == "fangsong" || f == "ui-sans-serif" || f == "ui-serif" || f == "ui-monospace" || f == "ui-rounded"
+    if generic { return false }
+    // Chrome quotes a name unless it is plain identifiers
+    let start = true
+    for i in 0..f.len() {
+        let c = f.byte(i)
+        if c == ' ' {
+            start = true
+            continue
+        }
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-' || c >= 0x80 || (!start && c >= '0' && c <= '9')
+        if !ok { return true }
+        start = false
+    }
+    false
+}
+
+priv fn v_overflow_text(o: Overflow) -> str {
+    match o {
+        .Visible => "visible"
+        .Hidden => "hidden"
+        .Clip => "clip"
+        .Scroll => "scroll"
+        .Auto => "auto"
+    }
+}
+
+priv fn v_align_text(a: Align) -> str {
+    match a {
+        .Normal => "normal"
+        .Stretch => "stretch"
+        .Start => "flex-start"
+        .End => "flex-end"
+        .Center => "center"
+        .Baseline => "baseline"
+    }
+}
+
+priv fn v_justify_text(j: Justify) -> str {
+    match j {
+        .Normal => "normal"
+        .Start => "flex-start"
+        .End => "flex-end"
+        .Center => "center"
+        .Between => "space-between"
+        .Around => "space-around"
+        .Evenly => "space-evenly"
+    }
+}

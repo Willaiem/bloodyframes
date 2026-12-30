@@ -1,0 +1,922 @@
+namespace page
+
+// A HyperFrames project as a world that can be seeked: index.html is read, compositions are mounted as the
+// HyperFrames runtime does, scripts run in order, timelines join on the root one by data-start, and seek(t)
+// puts every timeline and clip at time t.
+
+/// An <audio> or <video> clip, in seconds of the film.
+pub struct Media {
+    pub node: u32
+    pub id: str
+    pub video: bool
+    pub src: str // path under the project
+    pub start: f64
+    pub duration: f64 // -1: the whole file
+    pub media_start: f64 = 0.0 // offset into the file
+    pub rate: f64 = 1.0
+    pub volume: f64 = 1.0
+    pub fade_in: f64 = 0.0, pub fade_out: f64 = 0.0
+    pub muted: bool = false
+}
+
+/// The project cannot be opened: no index.html, or no composition in it.
+pub struct OpenError { pub what: str }
+
+// An element with data-start: shown only inside its time.
+priv struct RunClip {
+    node: u32
+    start: f64
+    end: f64 // infinity: until its composition ends
+    parent: u32 // the nearest timed ancestor's place in `clips`, NONE when none
+    hidden: bool // data-hidden
+    vis: str // the author's inline visibility, "" when none
+    vis_important: bool
+    shown: u8 // 0 not set yet, 1 visible, 2 hidden
+}
+
+// A script to run: its text and the composition it belongs to ("" for the page).
+priv struct RunScript { text: str, file: str, comp: str, root_id: str, node: u32 }
+
+/// The wall clock scripts see at load: 1 January 2026 UTC in ms, as the prelude's Date.
+priv const RUN_EPOCH: f64 = 1767225600000.0
+
+pub struct World {
+    pub vm: js.Vm<Page>
+    /// Seconds, size in pixels and frames per second of the root composition.
+    pub length: f64, pub width: f64, pub height: f64, pub fps: f64
+    pub media: Vec<Media> = []
+    /// Uncaught script errors, as text with the place.
+    pub errors: Vec<str> = []
+    /// Milliseconds of the page clock when loading ended; seek(t) sets the clock to this plus t.
+    pub base_clock: f64 = 0.0
+    priv clips: Vec<RunClip> = []
+    priv ready: bool = false
+}
+
+// ---------------------------------------------------------------- opening
+
+/// Opens the project in `folder` and runs it until it is ready to seek.
+pub fn open(folder: str) -> World needs { std.sys.Fs } fails { OpenError } {
+    let dir = folder.replace("\\", "/")
+    while dir.ends_with("/") { dir = dir[0..dir.len() - 1].clone() }
+    let text = std.sys.Fs.read_text("${dir}/index.html") catch { _ => { fail OpenError { what: "cannot read ${dir}/index.html" } } }
+    let d = parse_html(text)
+    let main = run_main_root(d)
+    if main == NONE { fail OpenError { what: "index.html has no element with data-composition-id" } }
+    let width = run_num(d.attr_view(main, "data-width"), 1920.0)
+    let height = run_num(d.attr_view(main, "data-height"), 1080.0)
+    d.view_w = width
+    d.view_h = height
+    let fps = run_num(d.attr_view(main, "data-fps"), 30.0)
+    let length = run_num(d.attr_view(main, "data-duration"), 0.0)
+    // the page's own scripts, before compositions are mounted
+    let scripts: Vec<RunScript> = []
+    run_collect_scripts(mut d, dir, d.root, "", "", mut scripts)
+    let comp_durations: Map<str, f64> = Map.new()
+    let notes: Vec<str> = []
+    run_mount_all(mut d, dir, mut scripts, mut comp_durations, mut notes)
+    let p = Page.new(d, dir)
+    for n in notes { p.tables.note(n) }
+    run_load_fonts(mut p)
+    run_load_pictures(mut p)
+    let vm = js.Vm.create(p)
+    let w = World { vm, length, width, height, fps }
+    w.vm.clock_ms = RUN_EPOCH
+    install_web(mut w.vm) catch { js.JsError { message, .. } => { fail OpenError { what: "the prelude failed: ${message}" } } }
+    for s in scripts { run_script(mut w, s) }
+    w.call_loop("loaded()")
+    w.settle(10000.0)
+    w.vm.host.shows_inside = run_shows_inside(w.vm.host.doc)
+    run_clips(mut w, comp_durations)
+    run_join(mut w, comp_durations)
+    w.settle(10000.0)
+    w.base_clock = w.vm.host.clock
+    w.ready = true
+    w
+}
+
+/// The root composition: the first element with data-composition-id outside templates.
+priv fn run_main_root(d: Doc) -> u32 {
+    let at = d.next_in(d.root, d.root)
+    while at != NONE {
+        let n = d.nodes[at.to_u64()]
+        if n.kind == .Element && n.in_template {
+            at = d.skip_in(at, d.root)
+            continue
+        }
+        if n.kind == .Element && d.has_attr(at, "data-composition-id") { return at }
+        at = d.next_in(at, d.root)
+    }
+    NONE
+}
+
+priv fn run_shows_inside(d: Doc) -> bool {
+    for s in d.sheets {
+        if s.text.contains("visibility") && s.text.contains("visible") { return true }
+    }
+    for n in d.nodes {
+        for a in n.inline {
+            if a.name == "visibility" && a.value.trim() == "visible" { return true }
+        }
+    }
+    false
+}
+
+priv fn run_num(t: str, fallback: f64) -> f64 {
+    let s = t.trim()
+    if s.is_empty() { return fallback }
+    std.num.parse_f64(s) ?? fallback
+}
+
+/// Scripts below `top` in document order, taken out of the tree; templates are skipped.
+priv fn run_collect_scripts(mut d: Doc, dir: str, top: u32, comp: str, root_id: str, mut out: Vec<RunScript>) needs { std.sys.Fs } {
+    let found: Vec<u32> = []
+    let at = d.next_in(top, top)
+    while at != NONE {
+        let n = d.nodes[at.to_u64()]
+        if n.kind == .Element && n.tag == "template" {
+            at = d.skip_in(at, top)
+            continue
+        }
+        if n.kind == .Element && n.tag == "script" { found.push(at) }
+        at = d.next_in(at, top)
+    }
+    for s in found {
+        let ty = lower(d.attr_view(s, "type").trim())
+        if ty == "module" {
+            unsupported(mut d, "<script type=module>", d.attr_view(s, "src").to_owned())
+            continue
+        }
+        if !(ty.is_empty() || ty == "text/javascript" || ty == "application/javascript" || ty == "javascript") { continue }
+        let src = d.attr_view(s, "src").to_owned()
+        if !src.is_empty() {
+            let path = run_rel(src)
+            let text = std.sys.Fs.read_text("${dir}/${path}") catch { _ => {
+                unsupported(mut d, "a script file that cannot be read", src)
+                continue
+            } }
+            out.push(RunScript { text, file: path, comp: comp.clone(), root_id: root_id.clone(), node: s })
+        } else {
+            let file = if comp.is_empty() { "index.html" } else { "${comp}.html" }
+            out.push(RunScript { text: d.text_content(s), file, comp: comp.clone(), root_id: root_id.clone(), node: s })
+        }
+    }
+}
+
+/// A URL in the project as a path under it.
+priv fn run_rel(url: str) -> str { local_url_path(url) }
+
+// ---------------------------------------------------------------- compositions
+
+/// Mounts every host with data-composition-src, also those that mounted compositions bring.
+priv fn run_mount_all(mut d: Doc, dir: str, mut scripts: Vec<RunScript>, mut durations: Map<str, f64>, mut notes: Vec<str>) needs { std.sys.Fs } {
+    let done: Set<u32> = Set.new()
+    let depth: u64 = 0
+    loop {
+        let hosts: Vec<u32> = []
+        let at = d.next_in(d.root, d.root)
+        while at != NONE {
+            let n = d.nodes[at.to_u64()]
+            if n.kind == .Element && n.in_template {
+                at = d.skip_in(at, d.root)
+                continue
+            }
+            if n.kind == .Element && d.has_attr(at, "data-composition-src") && !done.contains(at) { hosts.push(at) }
+            at = d.next_in(at, d.root)
+        }
+        if hosts.is_empty() || depth > 16 { break }
+        for h in hosts {
+            let _ = done.insert(h)
+            run_mount(mut d, dir, h, mut scripts, mut durations, mut notes)
+        }
+        depth += 1
+    }
+}
+
+/// Mounts one composition file into its host.
+priv fn run_mount(mut d: Doc, dir: str, host: u32, mut scripts: Vec<RunScript>, mut durations: Map<str, f64>, mut notes: Vec<str>) needs { std.sys.Fs } {
+    let src = d.attr_view(host, "data-composition-src").to_owned()
+    let comp = d.attr_view(host, "data-composition-id").to_owned()
+    let path = run_rel(src)
+    let text = std.sys.Fs.read_text("${dir}/${path}") catch { _ => {
+        unsupported(mut d, "a composition file that cannot be read", src)
+        return
+    } }
+    let sub = parse_html(text)
+    // the template, else the body
+    let tpl = NONE
+    let at = sub.next_in(sub.root, sub.root)
+    while at != NONE && tpl == NONE {
+        if sub.nodes[at.to_u64()].kind == .Element && sub.nodes[at.to_u64()].tag == "template" { tpl = at }
+        at = sub.next_in(at, sub.root)
+    }
+    if tpl == NONE {
+        notes.push("a composition file without <template>")
+        tpl = sub.body()
+        if tpl == NONE { return }
+    }
+    // the inner root: the element with data-composition-id, else the first element that is not a style or script
+    let inner = NONE
+    let first = NONE
+    at = sub.next_in(tpl, tpl)
+    while at != NONE {
+        let n = sub.nodes[at.to_u64()]
+        if n.kind == .Element {
+            if inner == NONE && sub.has_attr(at, "data-composition-id") { inner = at }
+            if first == NONE && n.tag != "style" && n.tag != "script" { first = at }
+        }
+        at = sub.next_in(at, tpl)
+    }
+    if inner == NONE { inner = first }
+    if inner == NONE { return }
+    let root_id = sub.attr_view(inner, "id").trim()
+    let dur = run_num(sub.attr_view(inner, "data-duration"), -1.0)
+    if dur >= 0.0 && !comp.is_empty() { durations.insert(comp.clone(), dur) }
+    // styles of the template go to the head, scoped to the host
+    let head = d.head()
+    at = sub.next_in(tpl, tpl)
+    while at != NONE {
+        let n = sub.nodes[at.to_u64()]
+        if n.kind == .Element && n.tag == "style" && head != NONE {
+            let css = scope_css(sub.text_content(at), comp, root_id)
+            let st = d.create_element("style")
+            d.set_attr(st, "data-hf-composition", comp)
+            d.append(head, st)
+            let tn = d.create_text(css)
+            d.append(st, tn)
+        }
+        at = sub.next_in(at, tpl)
+    }
+    // the inner root without its styles; scripts are taken out and run later, scoped
+    let copy = run_copy(mut d, sub, inner)
+    d.append(host, copy)
+    let sts: Vec<u32> = []
+    at = d.next_in(copy, copy)
+    while at != NONE {
+        if d.nodes[at.to_u64()].kind == .Element && d.nodes[at.to_u64()].tag == "style" { sts.push(at) }
+        at = d.next_in(at, copy)
+    }
+    for s in sts { d.remove(s) }
+    // scripts outside the inner root but inside the template run too
+    let outer: Vec<str> = []
+    at = sub.next_in(tpl, tpl)
+    while at != NONE {
+        if at == inner {
+            at = sub.skip_in(at, tpl)
+            continue
+        }
+        if sub.nodes[at.to_u64()].kind == .Element && sub.nodes[at.to_u64()].tag == "script" { outer.push(sub.text_content(at)) }
+        at = sub.next_in(at, tpl)
+    }
+    run_collect_scripts(mut d, dir, copy, comp, root_id, mut scripts)
+    for t in outer { scripts.push(RunScript { text: t.clone(), file: "${comp}.html", comp: comp.clone(), root_id: root_id.clone(), node: NONE }) }
+    let removed: Vec<u32> = []
+    at = d.next_in(copy, copy)
+    while at != NONE {
+        if d.nodes[at.to_u64()].kind == .Element && d.nodes[at.to_u64()].tag == "script" { removed.push(at) }
+        at = d.next_in(at, copy)
+    }
+    for s in removed { d.remove(s) }
+    // as the runtime marks an inner root
+    for k in ["data-composition-id", "data-composition-file", "data-start", "data-duration", "data-end", "data-track-index", "data-track", "data-composition-src", "data-hf-authored-duration", "data-hf-authored-end"] {
+        d.remove_attr(copy, k)
+    }
+    if !root_id.is_empty() {
+        d.remove_attr(copy, "id")
+        d.set_attr(copy, "data-hf-authored-id", root_id)
+    }
+    d.set_attr(copy, "data-hf-inner-root", "true")
+    let iw = sub.attr_view(inner, "data-width").to_owned()
+    let ih = sub.attr_view(inner, "data-height").to_owned()
+    let hw = d.attr_view(host, "data-width").to_owned()
+    let hh = d.attr_view(host, "data-height").to_owned()
+    let w = if !iw.is_empty() { iw.clone() } else { hw.clone() }
+    let h = if !ih.is_empty() { ih.clone() } else { hh.clone() }
+    let style = d.attr_view(copy, "style").to_owned()
+    let extra = "width: ${run_px(w)}; height: ${run_px(h)};"
+    d.set_attr(copy, "style", if style.trim().is_empty() { extra } else { "${style}; ${extra}" })
+    if hw.is_empty() && !w.is_empty() { d.set_attr(host, "data-width", w) }
+    if hh.is_empty() && !h.is_empty() { d.set_attr(host, "data-height", h) }
+    if !w.is_empty() || !h.is_empty() {
+        let hs = d.attr_view(host, "style").to_owned()
+        let add = "width: ${run_px(w)}; height: ${run_px(h)};"
+        d.set_attr(host, "style", if hs.trim().is_empty() { add } else { "${hs}; ${add}" })
+    }
+}
+priv fn run_px(t: str) -> str { if t.trim().is_empty() { "100%" } else { "${t.trim()}px" } }
+
+/// Copies a node of another document, with all below it, into d. Returns the copy, not yet in the tree.
+priv fn run_copy(mut d: Doc, src: Doc, n: u32) -> u32 {
+    let s = src.nodes[n.to_u64()]
+    let c = d.nodes.len().to_u32()
+    d.nodes.push(Node { kind: s.kind, tag: s.tag.clone(), text: s.text.clone(), attrs: s.attrs.clone(), inline: s.inline.clone(), inline_important: s.inline_important.clone() })
+    let k = s.first
+    while k != NONE {
+        let kc = run_copy(mut d, src, k)
+        d.append(c, kc)
+        k = src.nodes[k.to_u64()].next
+    }
+    c
+}
+
+// ---------------------------------------------------------------- scoped CSS
+
+/// The CSS of a composition, scoped to its host as the HyperFrames runtime does: every selector is put below
+/// [data-composition-id="comp"], the authored root id becomes [data-hf-authored-id], html, body and :root become the
+/// host's inner root. @font-face and @keyframes stay as they are.
+pub fn scope_css(css: str, comp: str, root_id: str) -> str {
+    let host = "[data-composition-id=\"${comp}\"]"
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = css.len()
+    // the depth of blocks whose rules are scoped (inside @media, @supports and the like)
+    let start = i
+    while i < n {
+        let c = css.byte(i)
+        if c == '/' && i + 1 < n && css.byte(i + 1) == '*' {
+            let e = css.find_from("*/", i + 2) ?? n
+            i = std.num.min(e + 2, n)
+            continue
+        }
+        if c == '}' {
+            out.push_str(css[start..i + 1].clone())
+            i += 1
+            start = i
+            continue
+        }
+        if c == '{' {
+            let prelude = css[start..i].clone()
+            let p = prelude.trim()
+            if p.starts_with("@") {
+                let name = lower(p)
+                if name.starts_with("@media") || name.starts_with("@supports") || name.starts_with("@layer") || name.starts_with("@container") {
+                    // a group: its rules are scoped one by one
+                    out.push_str(prelude)
+                    out.push_str("{")
+                    i += 1
+                    start = i
+                    continue
+                }
+                // @font-face, @keyframes, @page...: kept whole
+                let e = sc_block_end(css, i)
+                out.push_str(css[start..e].clone())
+                i = e
+                start = i
+                continue
+            }
+            out.push_str(scope_selectors(p, host, root_id))
+            let e = sc_block_end(css, i)
+            out.push_str(css[i..e].clone())
+            i = e
+            start = i
+            continue
+        }
+        if c == '"' || c == '\'' {
+            i += 1
+            while i < n && css.byte(i) != c {
+                if css.byte(i) == '\\' { i += 1 }
+                i += 1
+            }
+            i += 1
+            continue
+        }
+        if c == ';' && css[start..i].trim().starts_with("@") {
+            // @import, @charset
+            out.push_str(css[start..i + 1].clone())
+            i += 1
+            start = i
+            continue
+        }
+        i += 1
+    }
+    if start < n { out.push_str(css[start..n].clone()) }
+    out.to_str() ?? css.clone()
+}
+
+/// The end (after the closing brace) of the block that opens at `i`.
+priv fn sc_block_end(css: str, i0: u64) -> u64 {
+    let depth: u64 = 0
+    let i = i0
+    let n = css.len()
+    while i < n {
+        let c = css.byte(i)
+        if c == '/' && i + 1 < n && css.byte(i + 1) == '*' {
+            let e = css.find_from("*/", i + 2) ?? n
+            i = std.num.min(e + 2, n)
+            continue
+        }
+        if c == '"' || c == '\'' {
+            i += 1
+            while i < n && css.byte(i) != c {
+                if css.byte(i) == '\\' { i += 1 }
+                i += 1
+            }
+            i += 1
+            continue
+        }
+        if c == '{' { depth += 1 }
+        if c == '}' {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+        i += 1
+    }
+    n
+}
+
+/// A selector list, scoped.
+pub fn scope_selectors(list: str, host: str, root_id: str) -> str {
+    let out = ""
+    let parts = split_top(list, ',')
+    for k in 0..parts.len() {
+        if k > 0 { out.push(", ") }
+        out.push(scope_one(parts[k].trim(), host, root_id))
+    }
+    out
+}
+
+priv fn scope_one(sel0: str, host: str, root_id: str) -> str {
+    if sel0 == "*" || sel0.is_empty() { return sel0.clone() }
+    let sel = sel0.clone()
+    if !root_id.is_empty() { sel = sc_replace_id(sel, root_id) }
+    // the host itself, as an attribute selector, is the scope
+    if sel.contains("[data-composition-id=") {
+        let at = sel.find("[data-composition-id=") ?? 0
+        let e = sel.find_from("]", at) ?? sel.len()
+        let rest = sel[e + 1..sel.len()].clone()
+        // [data-start] and [data-duration] that follow it belong to the host too
+        while rest.starts_with("[data-start]") || rest.starts_with("[data-duration]") {
+            let k = rest.find("]") ?? 0
+            rest = rest[k + 1..rest.len()].clone()
+        }
+        return "${sel[0..at].clone()}${host}${rest}"
+    }
+    // html, body and :root at the start stand for the inner root
+    let first_end: u64 = 0
+    while first_end < sel.len() && !is_space(sel.byte(first_end)) && sel.byte(first_end) != '>' && sel.byte(first_end) != '+' && sel.byte(first_end) != '~' { first_end += 1 }
+    let head = lower(sel[0..first_end].clone())
+    if head == "html" || head == "body" || head == ":root" {
+        let rest = sel[first_end..sel.len()].clone()
+        return "${host}:not(:has([data-hf-inner-root]))${rest}, ${host} > [data-hf-inner-root]${rest}"
+    }
+    "${host} ${sel}"
+}
+
+/// `#id` as a whole word replaced by the authored-id attribute.
+priv fn sc_replace_id(sel: str, id: str) -> str {
+    let want = "#${id}"
+    if !sel.contains(want) { return sel.clone() }
+    let out = ""
+    let i: u64 = 0
+    while i < sel.len() {
+        let at = sel.find_from(want, i) ?? sel.len()
+        out.push(sel[i..at].clone())
+        if at >= sel.len() { break }
+        let e = at + want.len()
+        let more = e < sel.len() && (std.text.is_ascii_alnum(sel.byte(e)) || sel.byte(e) == '-' || sel.byte(e) == '_')
+        if more { out.push(want) } else { out.push("[data-hf-authored-id=\"${id}\"]") }
+        i = e
+    }
+    out
+}
+
+// ---------------------------------------------------------------- files
+
+/// @font-face fonts of all sheets.
+priv fn run_load_fonts(mut p: Page) needs { std.sys.Fs } {
+    p.ensure_style()
+    for r in font_rules(p.doc) {
+        let loaded = false
+        for s in r.src {
+            if loaded { break }
+            let url = run_url(s)
+            if url.is_empty() { continue }
+            let path = p.local_path(url)
+            if path.is_empty() {
+                p.tables.note("a font that is not in the project: ${url}")
+                continue
+            }
+            // compositions often name the same font again
+            for q in p.fonts.faces {
+                if q.file == path && q.family == lower(r.family) && q.face.weight_min == r.weight_lo && q.face.weight_max == r.weight_hi && q.face.italic == r.italic { loaded = true }
+            }
+            if loaded { break }
+            let bytes = std.sys.Fs.read("${p.folder}/${path}") catch { _ => {
+                p.tables.note("a font file that cannot be read: ${path}")
+                continue
+            } }
+            let face = font.load(bytes) catch { font.Error { what } => {
+                p.tables.note("a font that cannot be read: ${path} (${what})")
+                continue
+            } }
+            face.weight_min = r.weight_lo
+            face.weight_max = r.weight_hi
+            face.italic = r.italic
+            p.fonts.add_file(r.family, face, path)
+            loaded = true
+        }
+    }
+}
+
+/// The URL of one src entry: url(...) or a bare string.
+priv fn run_url(s: str) -> str {
+    let t = s.trim()
+    let at = t.find("url(") catch { NotFound { .. } => { return if t.starts_with("local(") { "" } else { run_unquote(t) } } }
+    let e = t.find_from(")", at) ?? t.len()
+    run_unquote(t[at + 4..e].trim())
+}
+priv fn run_unquote(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && (t.starts_with("\"") || t.starts_with("'")) { return t[1..t.len() - 1].clone() }
+    t.clone()
+}
+
+/// The sizes of <img> pictures and canvases in the page as loaded.
+priv fn run_load_pictures(mut p: Page) needs { std.sys.Fs } {
+    for i in 0..p.doc.nodes.len() {
+        let n = i.to_u32()
+        let node = p.doc.nodes[i]
+        if node.kind != .Element || node.in_template { continue }
+        if node.tag == "img" {
+            let src = p.doc.attr(n, "src") ?? ""
+            if !src.is_empty() {
+                let path = p.local_path(src)
+                let size = run_picture(mut p, path)
+                p.picture_done(n, size)
+            }
+        } else if node.tag == "canvas" {
+            p.canvas_resized(n)
+        }
+    }
+}
+
+/// The size of a picture file, read once.
+priv fn run_picture(mut p: Page, path: str) -> Option<PicSize> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    if p.pic_sizes.lookup(path) is .Some(s) { return .Some(s) }
+    let bytes = std.sys.Fs.read("${p.folder}/${path}") catch { _ => { return .None } }
+    let s = picture_size(bytes)
+    if s is .Some(x) { p.pic_sizes.insert(path.clone(), x) }
+    s
+}
+
+/// Answers the requests that scripts made. True when there were any.
+priv fn World.serve(mut w: World) -> bool needs { std.sys.Fs } {
+    if w.vm.host.requests.is_empty() { return false }
+    let rs = std.mem.take(mut w.vm.host.requests)
+    for r in rs {
+        if r.kind == 1 {
+            let size = run_picture(mut w.vm.host, r.path)
+            if r.node != NONE {
+                w.vm.host.picture_done(r.node, size)
+                let ok = if size.is_some() { "true" } else { "false" }
+                w.call_loop("picture(${r.node}, ${ok})")
+            }
+        } else if r.kind == 0 {
+            let text: Option<str> = if r.path.is_empty() { .None } else { (try std.sys.Fs.read_text("${w.vm.host.folder}/${r.path}")).ok() }
+            w.answer(r.id, text)
+        } else {
+            // a FontFace
+            let ok = false
+            if !r.path.is_empty() {
+                let bytes = std.sys.Fs.read("${w.vm.host.folder}/${r.path}") catch { _ => { [] } }
+                if bytes.len() > 0 {
+                    if (try font.load(bytes)) is .Ok(face) {
+                        let wt = run_num(r.weight, 400.0)
+                        if r.weight.trim().contains(" ") {
+                            let ws = r.weight.trim().split(" ")
+                            face.weight_min = run_num(ws[0], 400.0)
+                            face.weight_max = run_num(ws[ws.len() - 1], 400.0)
+                        } else if r.weight == "bold" {
+                            face.weight_min = 700.0
+                            face.weight_max = 700.0
+                        } else if r.weight != "normal" && !r.weight.is_empty() {
+                            face.weight_min = wt
+                            face.weight_max = wt
+                        }
+                        face.italic = r.style == "italic" || r.style == "oblique"
+                        w.vm.host.fonts.add_file(r.family, face, r.path)
+                        w.vm.host.font_key = ""
+                        w.vm.host.doc.layout_dirty = true
+                        ok = true
+                    }
+                }
+            }
+            w.answer(r.id, if ok { .Some("") } else { .None })
+        }
+    }
+    true
+}
+
+priv fn World.answer(mut w: World, id: u64, text: Option<str>) {
+    let f = w.vm.global("__bfLoop")
+    let ans = w.vm.get(f, "answer") ?? js.Value.undefined()
+    let ok = text.is_some()
+    let t = w.vm.new_string(text ?? "")
+    let r = try w.vm.call(ans, f, [js.Value.num(id.to_f64()), js.Value.of_bool(ok), t])
+    if r is .Err(e) { w.errors.push(e.message) }
+}
+
+// ---------------------------------------------------------------- running
+
+/// Runs one script; an error is kept and the next script runs, as in a browser.
+priv fn run_script(mut w: World, s: RunScript) {
+    w.call_loop("setScript(${if s.node == NONE { -1 } else { s.node.to_i64() }})")
+    let src = if s.comp.is_empty() { s.text.clone() } else {
+        // the runtime's scope: document, gsap, window and __hyperframes of the composition
+        let id = run_js_string(s.comp)
+        let root = run_js_string(s.root_id)
+        "(function(document, gsap, window, __hyperframes){${s.text}\n}).apply(this, __bfLoop.scope(${id}, ${root}));"
+    }
+    let r = try w.vm.run(src, s.file)
+    if r is .Err(e) { w.errors.push(e.message) }
+    w.microtasks()
+    w.call_loop("setScript(-1)")
+}
+
+/// Text as a JS string literal.
+priv fn run_js_string(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' || c == '\\' {
+            out.push_byte('\\')
+            out.push_byte(c)
+        } else if c == '\n' { out.push_str("\\n") }
+        else if c == '\r' { out.push_str("\\r") }
+        else if c < 32 { out.push_str("\\u00${run_hex2(c)}") }
+        else { out.push_byte(c) }
+    }
+    out.push_byte('"')
+    out.to_str() ?? "\"\""
+}
+priv fn run_hex2(c: u8) -> str {
+    let h = "0123456789abcdef"
+    let o = std.bytes.Bytes.new()
+    o.push_byte(h.byte((c >> 4).to_u64()))
+    o.push_byte(h.byte((c & 15).to_u64()))
+    o.to_str() ?? "00"
+}
+
+/// Calls a method of __bfLoop by a line of JS.
+priv fn World.call_loop(mut w: World, call: str) {
+    let r = try w.vm.run("__bfLoop.${call}", "bloodyframes")
+    if r is .Err(e) { w.errors.push(e.message) }
+}
+
+priv fn World.microtasks(mut w: World) {
+    let r = try w.vm.run_microtasks()
+    if r is .Err(e) { w.errors.push(e.message) }
+}
+
+/// Runs timers, requests and promises until nothing is left to do, moving the clock forward at most `budget` ms.
+priv fn World.settle(mut w: World, budget: f64) needs { std.sys.Fs } {
+    let until = w.vm.host.clock + budget
+    let rounds: u64 = 0
+    while rounds < 100000 {
+        rounds += 1
+        w.microtasks()
+        if w.serve() { continue }
+        // the next timer, by moving the clock to it
+        let next = w.loop_number("next()")
+        if next < 0.0 || next > until { break }
+        if next > w.vm.host.clock { w.vm.host.clock = next }
+        w.vm.clock_ms = RUN_EPOCH + w.vm.host.clock
+        w.call_loop("step(${run_ms(w.vm.host.clock)})")
+    }
+}
+priv fn run_ms(t: f64) -> str {
+    let s = ""
+    cv_push_num(mut s, t)
+    s
+}
+
+priv fn World.loop_number(mut w: World, call: str) -> f64 {
+    match try w.vm.run("__bfLoop.${call}", "bloodyframes") {
+        .Ok(v) => if v.is_number() { v.as_num() } else { -1.0 },
+        .Err(e) => {
+            w.errors.push(e.message)
+            -1.0
+        },
+    }
+}
+
+// ---------------------------------------------------------------- timing
+
+/// The start of an element in seconds of the film: its data-start counted from the start of its composition.
+priv fn run_start(d: Doc, n: u32, depth: u64) -> f64 {
+    let comp = run_comp_of(d, n)
+    let base = if comp == NONE || depth > 32 { 0.0 } else { run_start(d, comp, depth + 1) - run_num(d.attr_view(comp, "data-playback-start"), 0.0) }
+    base + run_local(d, n, d.attr_view(n, "data-start").to_owned(), comp, depth)
+}
+
+/// The composition host an element belongs to: the nearest ancestor with data-composition-id.
+priv fn run_comp_of(d: Doc, n: u32) -> u32 {
+    let at = d.nodes[n.to_u64()].parent
+    while at != NONE {
+        if d.nodes[at.to_u64()].kind == .Element && d.has_attr(at, "data-composition-id") { return at }
+        at = d.nodes[at.to_u64()].parent
+    }
+    NONE
+}
+
+/// A data-start value in seconds of its composition: a number, or "id", "id + x", "id - x" after another clip's end.
+priv fn run_local(d: Doc, n: u32, t: str, comp: u32, depth: u64) -> f64 {
+    let s = t.trim()
+    if s.is_empty() { return 0.0 }
+    if (try std.num.parse_f64(s)) is .Ok(v) { return v }
+    let op: u8 = 0
+    let at: u64 = s.len()
+    for i in 0..s.len() {
+        if at == s.len() && (s.byte(i) == '+' || s.byte(i) == '-') && i > 0 && is_space(s.byte(i - 1)) {
+            at = i
+            op = s.byte(i)
+        }
+    }
+    let name = s[0..at].trim()
+    let off = if at < s.len() { std.num.parse_f64(s[at + 1..s.len()].trim()) ?? 0.0 } else { 0.0 }
+    let other = d.by_id(name)
+    if other == NONE || other == n || depth > 32 { return 0.0 }
+    // the other clip's end, local to the same composition
+    let ostart = run_local(d, other, d.attr_view(other, "data-start").to_owned(), comp, depth + 1)
+    let odur = run_num(d.attr_view(other, "data-duration"), 0.0)
+    ostart + odur + (if op == '-' { 0.0 - off } else { off })
+}
+
+/// Clips with data-start, for visibility, and the media list.
+priv fn run_clips(mut w: World, durations: Map<str, f64>) {
+    let p = w.vm.host
+    let nodes: Vec<u32> = []
+    let at = p.doc.next_in(p.doc.root, p.doc.root)
+    while at != NONE {
+        let n = p.doc.nodes[at.to_u64()]
+        if n.kind == .Element && n.in_template {
+            at = p.doc.skip_in(at, p.doc.root)
+            continue
+        }
+        if n.kind == .Element && p.doc.has_attr(at, "data-start") { nodes.push(at) }
+        at = p.doc.next_in(at, p.doc.root)
+    }
+    let index: Map<u32, u32> = Map.new()
+    let clips: Vec<RunClip> = []
+    let media: Vec<Media> = []
+    for n in nodes {
+        let d = w.vm.host.doc
+        let tag = d.nodes[n.to_u64()].tag.clone()
+        let start = run_start(d, n, 0)
+        let dur_attr = d.attr_view(n, "data-duration").to_owned()
+        let end_attr = d.attr_view(n, "data-end").to_owned()
+        let comp_id = d.attr_view(n, "data-composition-id").to_owned()
+        let dur: f64 = -1.0
+        if !dur_attr.trim().is_empty() { dur = run_num(dur_attr, -1.0) }
+        else if !end_attr.trim().is_empty() { dur = run_start_text(d, n, end_attr) - start }
+        else if tag == "img" { dur = 3.0 }
+        else if !comp_id.is_empty() { dur = durations.lookup(comp_id) ?? -1.0 }
+        if tag == "audio" || tag == "video" {
+            let src = d.attr(n, "src") ?? ""
+            media.push(Media {
+                node: n, id: d.attr(n, "id") ?? "", video: tag == "video", src: w.vm.host.local_path(src), start, duration: dur,
+                media_start: run_num(d.attr_view(n, "data-media-start"), 0.0), rate: run_num(d.attr_view(n, "data-playback-rate"), 1.0),
+                volume: run_num(d.attr_view(n, "data-volume"), 1.0), fade_in: run_num(d.attr_view(n, "data-fade-in"), 0.0),
+                fade_out: run_num(d.attr_view(n, "data-fade-out"), 0.0), muted: d.has_attr(n, "muted"),
+            })
+            if tag == "video" { w.vm.host.tables.note("<video> (its frames are not drawn)") }
+            continue
+        }
+        // the nearest timed ancestor
+        let parent = NONE
+        let up = d.nodes[n.to_u64()].parent
+        while up != NONE && parent == NONE {
+            if index.lookup(up) is .Some(k) { parent = k }
+            up = d.nodes[up.to_u64()].parent
+        }
+        let vis = w.vm.host.style_get(n, "visibility")
+        let imp = w.vm.host.style_priority(n, "visibility") == "important"
+        index.insert(n, clips.len().to_u32())
+        clips.push(RunClip { node: n, start, end: if dur < 0.0 { std.f64.INFINITY } else { start + dur }, parent, hidden: d.has_attr(n, "data-hidden"), vis, vis_important: imp, shown: 0 })
+    }
+    w.clips = clips
+    w.media = media
+}
+priv fn run_start_text(d: Doc, n: u32, t: str) -> f64 {
+    let comp = run_comp_of(d, n)
+    let base = if comp == NONE { 0.0 } else { run_start(d, comp, 1) - run_num(d.attr_view(comp, "data-playback-start"), 0.0) }
+    base + run_local(d, n, t, comp, 0)
+}
+
+/// Shows and hides clips for time t, as the runtime does with an important inline visibility.
+priv fn World.visibility(mut w: World, t: f64) {
+    let on: Vec<bool> = []
+    for k in 0..w.clips.len() {
+        let c = w.clips[k]
+        // start + offset is often a hair above the frame's time, 680.6 + 89.2 for 769.8
+        let eps = 1e-9
+        let mine = !c.hidden && t >= c.start - eps && t < c.end - eps
+        let up = c.parent == NONE || on[c.parent.to_u64()]
+        on.push(mine && up)
+    }
+    for k in 0..w.clips.len() {
+        let want: u8 = if on[k] { 1 } else { 2 }
+        if w.clips[k].shown == want { continue }
+        w.clips[k].shown = want
+        let n = w.clips[k].node
+        if want == 2 {
+            w.vm.host.style_set(n, "visibility", "hidden", true)
+            w.vm.host.doc.set_attr(n, "data-hf-clip-hidden", "")
+        } else {
+            let v = w.clips[k].vis.clone()
+            let imp = w.clips[k].vis_important
+            w.vm.host.style_set(n, "visibility", if v.is_empty() { "visible" } else { v }, imp)
+            w.vm.host.doc.remove_attr(n, "data-hf-clip-hidden")
+        }
+    }
+}
+
+/// Adds every composition's timeline to the root one at its host's start, as the runtime does, and makes __bfSeek.
+priv fn run_join(mut w: World, durations: Map<str, f64>) {
+    let d = w.vm.host.doc
+    let main = run_main_root(d)
+    let main_id = d.attr_view(main, "data-composition-id").to_owned()
+    let list = ""
+    let at = d.next_in(main, main)
+    while at != NONE {
+        if d.nodes[at.to_u64()].kind == .Element && d.has_attr(at, "data-composition-id") {
+            let id = d.attr_view(at, "data-composition-id").to_owned()
+            if !list.is_empty() { list.push(",") }
+            list.push("[${run_js_string(id)},${run_ms(run_start(d, at, 0))}]")
+        }
+        at = d.next_in(at, main)
+    }
+    let src = """
+(function (mainId, kids, length) {
+  const T = window.__timelines || (window.__timelines = {});
+  const g = window.gsap;
+  if (g && g.config) g.config({ force3D: false });
+  for (const el of document.querySelectorAll("*")) { const s = el._gsap; if (s && s.force3D === "auto") s.force3D = false; }
+  let root = T[mainId];
+  if (!root || typeof root.add !== "function") {
+    const all = Object.keys(T).filter((k) => T[k] && typeof T[k].add === "function");
+    if (all.length === 1 && !kids.some(([id]) => id === all[0])) root = T[all[0]];
+    else if (g) { root = g.timeline({ paused: true }); console.warn("bloodyframes: no timeline under " + mainId); }
+  }
+  if (!root) { window.__bfSeek = () => {}; return; }
+  const inside = new Set(root.getChildren ? root.getChildren(true, true, true) : []);
+  for (const [id, at] of kids) {
+    const c = T[id];
+    if (!c || c === root || typeof c.paused !== "function") continue;
+    if (!inside.has(c)) root.add(c, at);
+    c.paused(false);
+  }
+  const lazy = (tl, seen) => {
+    if (seen.has(tl)) return; seen.add(tl);
+    for (const ch of (tl.getChildren ? tl.getChildren(true, true, false) : [])) { if (ch && ch.vars && ch.vars.lazy === undefined) ch.vars.lazy = false; if (ch && ch.timeline) lazy(ch.timeline, seen); }
+  };
+  lazy(root, new Set());
+  window.__bfSeek = (t) => {
+    const end = root.totalDuration();
+    root.totalTime(Math.max(0, Math.min(t, end > 0 ? end : t)), false);
+  };
+})
+"""
+    let call = "${src}(${run_js_string(main_id)}, [${list}], ${run_ms(w.length)});"
+    let r = try w.vm.run(call, "bloodyframes-join")
+    if r is .Err(e) { w.errors.push(e.message) }
+}
+
+// ---------------------------------------------------------------- seeking
+
+/// Puts the page at time t (seconds): clips, every timeline, then requestAnimationFrame callbacks and due timers.
+pub fn World.seek(mut w: World, t: f64) needs { std.sys.Fs } {
+    w.vm.host.tables.frame += 1
+    w.vm.host.clock = w.base_clock + t * 1000.0
+    w.vm.clock_ms = RUN_EPOCH + w.vm.host.clock
+    w.visibility(t)
+    let r = try w.vm.run("__bfSeek(${run_ms(t)}); __bfLoop.frame(${run_ms(w.vm.host.clock)});", "bloodyframes-seek")
+    if r is .Err(e) { w.errors.push(e.message) }
+    w.microtasks()
+    // timers that fell due by now
+    loop {
+        let next = w.loop_number("next()")
+        if next < 0.0 || next > w.vm.host.clock { break }
+        w.call_loop("step(${run_ms(w.vm.host.clock)})")
+        w.microtasks()
+    }
+    // pictures asked for during this frame load now and are drawn from the next frame on
+    if w.serve() { w.microtasks() }
+    reclaim_paths(mut w.vm)
+}
+
+/// What the page used that the engine does not support, by name, without repeats.
+pub fn World.unsupported(w: World) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in w.vm.host.tables.unsupported { out.push(s.clone()) }
+    for a in w.vm.host.doc.unsupported {
+        let s = if a.value.is_empty() { a.name.clone() } else { "${a.name}: ${a.value}" }
+        if !out.contains(s) { out.push(s) }
+    }
+    out
+}
+
+/// The drawing commands of a canvas element so far, for the painter.
+pub fn World.canvas(w: World, node: u32) -> Option<view Vec<f32>> { w.vm.host.canvas_commands(node) }

@@ -1,0 +1,875 @@
+namespace page
+
+// Inline layout: the items of a block's inline content, white space collapsing, break opportunities
+// (UAX 14 as far as Latin and Cyrillic text needs it), greedy line breaking as Chrome does it,
+// text-wrap: balance, line boxes with baseline alignment, and text-overflow: ellipsis.
+
+priv const IT_TEXT: u8 = 0
+priv const IT_OPEN: u8 = 1
+priv const IT_CLOSE: u8 = 2
+priv const IT_ATOM: u8 = 3
+priv const IT_BR: u8 = 4
+priv const IT_OOF: u8 = 5
+
+/// One inline item. Text items cover bytes s..e of the paragraph text; open and close tags are marks at s.
+@derive(Copy)
+priv struct It {
+    kind: u8
+    node: u32
+    s: u64
+    e: u64
+    sn: u32 // element whose style applies
+    face: u32
+    w: i64 // open: margin, border and padding at the start; close: at the end; atom: margin box width
+    par: i64 // index of the open item of the enclosing inline box, -1 for the root
+    wrap: bool // soft wrap allowed
+    col: bool // spaces collapse
+}
+
+/// The inline content of one block, ready to break.
+priv struct Para {
+    t: str = ""
+    items: Vec<It> = []
+    brk: Vec<u64> = [] // soft wrap opportunities: a line may end before this byte
+    memo: Map<u64, i64> = Map.new() // width of the text of a line by its first and end byte
+}
+
+/// A line: items j0..j1, text bytes p0..p1.
+@derive(Copy)
+priv struct LineR { j0: u64, j1: u64, p0: u64, p1: u64 }
+
+// ---------------------------------------------------------------- items
+
+/// Collects the inline items of kids k0..k0+nk of a block (l.kids indices), collapsing white space.
+priv fn build_para(l: Lay, mut d: Doc, f: Fonts, sn: u32, k0: u32, nk: u32) -> Para {
+    let b = std.bytes.Bytes.with_capacity(64)
+    let items: Vec<It> = []
+    let st = CollapseState { last_space: true }
+    for i in 0..nk {
+        let k = l.kids[(k0 + i).to_u64()]
+        add_items(l, mut d, f, mut b, mut items, k, -1, mut st)
+    }
+    let p = Para { t: b.to_str() ?? "", items }
+    find_breaks(mut p)
+    p
+}
+
+/// The paragraph of kids k0..k0+nk, built once per layout and lent out: give it back with put_para.
+/// Ranges with kids start at distinct k0; empty ranges are not kept.
+priv fn get_para(mut l: Lay, mut d: Doc, f: Fonts, sn: u32, k0: u32, nk: u32) -> Para {
+    if nk == 0 { return Para {} }
+    let at = l.para_at[k0.to_u64()]
+    if at != NONE {
+        return std.mem.replace(mut l.paras[at.to_u64()], Para {})
+    }
+    build_para(l, mut d, f, sn, k0, nk)
+}
+
+priv fn put_para(mut l: Lay, k0: u32, move p: Para) {
+    if p.items.len() == 0 { return }
+    let at = l.para_at[k0.to_u64()]
+    if at != NONE {
+        l.paras[at.to_u64()] = p
+        return
+    }
+    l.para_at[k0.to_u64()] = l.paras.len().to_u32()
+    l.paras.push(p)
+}
+
+@derive(Copy)
+priv struct CollapseState { last_space: bool }
+
+priv fn wraps(sp: Space) -> bool { sp == .Normal || sp == .PreWrap || sp == .PreLine }
+priv fn collapses(sp: Space) -> bool { sp == .Normal || sp == .Nowrap || sp == .PreLine }
+
+priv fn add_items(l: Lay, mut d: Doc, f: Fonts, mut b: std.bytes.Bytes, mut items: Vec<It>, n: u32, par: i64, mut st: CollapseState) {
+    let ni = n.to_u64()
+    let kind = d.nodes[ni].kind
+    if kind == .Text {
+        let sn = style_node(d, n)
+        let sp = d.style[sn.to_u64()].space
+        let wrap = wraps(sp)
+        let col = collapses(sp)
+        let face = l.face[sn.to_u64()]
+        let start = b.len()
+        let text: view str = d.nodes[ni].text
+        let i: u64 = 0
+        while i < text.len() {
+            let c = text.byte(i)
+            let ws = c == ' ' || c == '\n' || c == '\t' || c == 12 || c == '\r'
+            if c == '\n' && sp != .Normal && sp != .Nowrap {
+                // a forced break; collapsible spaces before it go
+                let e = b.len()
+                if col { while e > start && b.view_of()[e - 1] == ' ' { e -= 1 } }
+                b.truncate(e)
+                if e > start { items.push(It { kind: IT_TEXT, node: n, s: start, e, sn, face, w: 0, par, wrap, col }) }
+                items.push(It { kind: IT_BR, node: n, s: b.len(), e: b.len(), sn, face, w: 0, par, wrap, col })
+                st.last_space = col
+                start = b.len()
+                i += 1
+                continue
+            }
+            if c == '\r' && col {
+                i += 1
+                continue
+            }
+            if ws && col {
+                if !st.last_space {
+                    b.push_byte(' ')
+                    st.last_space = true
+                }
+                i += 1
+                continue
+            }
+            if ws {
+                b.push_byte(' ')
+                st.last_space = false
+                i += 1
+                continue
+            }
+            // a run of ordinary bytes goes in at once
+            let j = i + 1
+            while j < text.len() {
+                let cj = text.byte(j)
+                if cj == ' ' || cj == '\n' || cj == '\t' || cj == 12 || cj == '\r' { break }
+                j += 1
+            }
+            b.push_str(text[i..j])
+            st.last_space = false
+            i = j
+        }
+        if b.len() > start { items.push(It { kind: IT_TEXT, node: n, s: start, e: b.len(), sn, face, w: 0, par, wrap, col }) }
+        return
+    }
+    if kind != .Element { return }
+    let s = d.style[ni]
+    let at = b.len()
+    if s.position == .Absolute || s.position == .Fixed {
+        items.push(It { kind: IT_OOF, node: n, s: at, e: at, sn: n, face: l.face[ni], w: 0, par, wrap: true, col: true })
+        return
+    }
+    if d.nodes[ni].tag == "br" {
+        items.push(It { kind: IT_BR, node: n, s: at, e: at, sn: n, face: l.face[ni], w: 0, par, wrap: wraps(s.space), col: true })
+        st.last_space = true
+        return
+    }
+    let ds = l.dsp[ni]
+    if ds == .Inline && !is_replaced(d, n) {
+        let me = items.len().to_i64()
+        let wrap = wraps(s.space)
+        items.push(It { kind: IT_OPEN, node: n, s: at, e: at, sn: n, face: l.face[ni], w: 0, par, wrap, col: true })
+        let nk = l.nkid[ni]
+        for i in 0..nk {
+            let k = kid(l, n, i)
+            if !is_inline_level(l, d, k) && !is_oof(d, k) {
+                unsupported(mut d, "block inside inline", d.nodes[k.to_u64()].tag)
+                continue
+            }
+            add_items(l, mut d, f, mut b, mut items, k, me, mut st)
+        }
+        let at2 = b.len()
+        items.push(It { kind: IT_CLOSE, node: n, s: at2, e: at2, sn: n, face: l.face[ni], w: 0, par, wrap, col: true })
+        return
+    }
+    // an atomic inline: inline-block, inline-flex, or a replaced element; it stands as U+FFFC in the text
+    b.push_str("\u{FFFC}")
+    let pn = d.nodes[ni].parent
+    let ps = if pn == NONE { Space.Normal } else { d.style[pn.to_u64()].space }
+    items.push(It { kind: IT_ATOM, node: n, s: at, e: b.len(), sn: n, face: l.face[ni], w: 0, par, wrap: wraps(ps), col: true })
+    st.last_space = false
+}
+
+// ---------------------------------------------------------------- break opportunities
+
+priv const LB_AL: u8 = 0
+priv const LB_SP: u8 = 1
+priv const LB_GL: u8 = 2
+priv const LB_BA: u8 = 3
+priv const LB_HY: u8 = 4
+priv const LB_B2: u8 = 5
+priv const LB_SY: u8 = 6
+priv const LB_CL: u8 = 7 // CL and CP
+priv const LB_IS: u8 = 8
+priv const LB_EX: u8 = 9
+priv const LB_QU: u8 = 10
+priv const LB_OP: u8 = 11
+priv const LB_NU: u8 = 12
+priv const LB_CB: u8 = 13
+priv const LB_ID: u8 = 14
+priv const LB_NS: u8 = 15 // NS and IN
+priv const LB_PR: u8 = 16 // PR and PO
+priv const LB_ZW: u8 = 17
+
+/// UAX 14 line break class of a character, the classes Latin, Greek and Cyrillic text meets.
+priv fn lb_class(c: u32) -> u8 {
+    if c == ' ' { return LB_SP }
+    if c >= '0' && c <= '9' { return LB_NU }
+    if c < 0x80 {
+        if c == '-' { return LB_HY }
+        if c == '/' { return LB_SY }
+        if c == ')' || c == ']' || c == '}' { return LB_CL }
+        if c == ',' || c == '.' || c == ':' || c == ';' { return LB_IS }
+        if c == '!' || c == '?' { return LB_EX }
+        if c == '"' || c == '\'' { return LB_QU }
+        if c == '(' || c == '[' || c == '{' { return LB_OP }
+        if c == '$' || c == '+' || c == '\\' || c == '#' { return LB_PR }
+        if c == '%' { return LB_PR }
+        if c == '\t' { return LB_BA }
+        return LB_AL
+    }
+    if c == 0xA0 || c == 0x202F || c == 0x2007 || c == 0x2060 || c == 0xFEFF || c == 0x2011 || c == 0x180E || c == 0x034F { return LB_GL }
+    if c == 0x200B { return LB_ZW }
+    if c == 0x2010 || c == 0x2013 || c == 0xAD || c == 0x2012 || c == 0x058A || c == 0x1680 || (c >= 0x2000 && c <= 0x200A && c != 0x2007) { return LB_BA }
+    if c == 0x2014 { return LB_B2 }
+    if c == 0xFFFC { return LB_CB }
+    if c == 0x2018 || c == 0x2019 || c == 0x201C || c == 0x201D || c == 0xAB || c == 0xBB || c == 0x201B || c == 0x201F || c == 0x2039 || c == 0x203A { return LB_QU }
+    if c == 0x201A || c == 0x201E || c == 0xA1 || c == 0xBF { return LB_OP }
+    if c == 0x2026 || c == 0x2025 || c == 0x22EF { return LB_NS }
+    if c == 0xA2 || c == 0xB0 || c == 0x2030 || c == 0x2032 || c == 0x2033 || c == 0x2103 { return LB_PR }
+    if c == 0xA3 || c == 0xA5 || c == 0x20AC || c == 0xB1 || c == 0x2116 { return LB_PR }
+    if (c >= 0x2E80 && c <= 0x9FFF) || (c >= 0xAC00 && c <= 0xD7A3) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0x1F000 && c <= 0x1FAFF) { return LB_ID }
+    LB_AL
+}
+
+/// A soft wrap opportunity between a (before) and b (after); `sp_before` is the class before the spaces when a is SP.
+priv fn can_break(a: u8, b: u8, before_sp: u8) -> bool {
+    if b == LB_SP { return false }
+    if a == LB_ZW { return true }
+    if b == LB_ZW { return false }
+    if a == LB_SP {
+        if b == LB_CL || b == LB_EX || b == LB_IS || b == LB_SY { return false }
+        if before_sp == LB_OP { return false }
+        if before_sp == LB_QU && b == LB_OP { return false }
+        if before_sp == LB_B2 && b == LB_B2 { return false }
+        return true
+    }
+    if a == LB_GL || b == LB_GL { return false }
+    if b == LB_CL || b == LB_EX || b == LB_IS || b == LB_SY { return false }
+    if a == LB_OP { return false }
+    if a == LB_QU || b == LB_QU { return false }
+    if a == LB_CB || b == LB_CB { return true }
+    if b == LB_BA || b == LB_HY || b == LB_NS { return false }
+    if a == LB_B2 || b == LB_B2 { return !(a == LB_B2 && b == LB_B2) }
+    if (a == LB_HY || a == LB_SY || a == LB_IS) && b == LB_NU { return false }
+    if a == LB_BA || a == LB_HY { return true }
+    if a == LB_SY { return true }
+    if a == LB_ID || b == LB_ID { return true }
+    false
+}
+
+
+/// Fills p.brk with the soft wrap opportunities.
+priv fn find_breaks(mut p: Para) {
+    if p.t.len() == 0 { return }
+    let brk: Vec<u64> = []
+    let prev_cls: u8 = LB_SP
+    let before_sp: u8 = LB_SP
+    let prev_wrap = true
+    let prev_byte: u8 = ' '
+    for it in p.items {
+        if it.kind != IT_TEXT && it.kind != IT_ATOM { continue }
+        let i = it.s
+        while i < it.e {
+            let c0 = p.t.byte(i)
+            let cls = LB_AL
+            let len: u64 = 1
+            if c0 >= 0x80 {
+                let dc = decode_at(p.t, i)
+                cls = lb_class(dc.0)
+                len = dc.1
+            } else if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) {
+                cls = lb_class(c0.to_u32())
+            }
+            // the wrapping of the character before decides, unless it is a space (white-space ends at it)
+            if i > 0 && (prev_cls != LB_AL || cls != LB_AL) && prev_wrap && (prev_byte == ' ' || it.wrap) && can_break(prev_cls, cls, before_sp) { brk.push(i) }
+            if cls != LB_SP { before_sp = cls }
+            prev_cls = cls
+            prev_wrap = it.wrap
+            prev_byte = c0
+            i += len
+        }
+    }
+    p.brk = brk
+}
+
+
+/// The character at byte i and its length.
+priv fn decode_at(t: [u8], i: u64) -> (u32, u64) {
+    let b0 = t[i].to_u32()
+    if b0 < 0x80 { return (b0, 1) }
+    if b0 < 0xE0 && i + 1 < t.len() { return (((b0 & 0x1F) << 6) | (t[i + 1].to_u32() & 0x3F), 2) }
+    if b0 < 0xF0 && i + 2 < t.len() { return (((b0 & 0x0F) << 12) | ((t[i + 1].to_u32() & 0x3F) << 6) | (t[i + 2].to_u32() & 0x3F), 3) }
+    if i + 3 < t.len() { return (((b0 & 0x07) << 18) | ((t[i + 1].to_u32() & 0x3F) << 12) | ((t[i + 2].to_u32() & 0x3F) << 6) | (t[i + 3].to_u32() & 0x3F), 4) }
+    (0xFFFD, 1)
+}
+
+// ---------------------------------------------------------------- widths
+
+priv const NO_ITEM: u64 = 0xffffffffffffffff
+
+/// Width of text bytes a..b of a text item, in lu.
+priv fn tw(mut f: Fonts, d: Doc, p: Para, it: It, a: u64, b: u64) -> i64 {
+    if b <= a { return 0 }
+    let s = d.style[it.sn.to_u64()]
+    let text: view str = p.t[a..b]
+    lu_round(f.width(it.face, text, s.size, s.weight, s.spacing, s.tabular))
+}
+
+/// Width of the piece a..b of text item j on a line whose content ends at item `last`. Text in the same font
+/// shapes as one run across inline box edges, so a piece ending at its item's end kerns with the next text
+/// of the line when that text has the same font.
+priv fn tw_at(mut f: Fonts, d: Doc, p: Para, j: u64, a: u64, b: u64, last: u64) -> i64 {
+    let it = p.items[j]
+    if b <= a { return 0 }
+    if b == it.e && last != NO_ITEM && j < last {
+        let s = d.style[it.sn.to_u64()]
+        let k = j + 1
+        while k <= last && (p.items[k].kind == IT_OPEN || p.items[k].kind == IT_CLOSE) { k += 1 }
+        if k <= last && p.items[k].kind == IT_TEXT && p.items[k].e > p.items[k].s && p.items[k].face == it.face {
+            let s2 = d.style[p.items[k].sn.to_u64()]
+            if s2.size == s.size && s2.weight == s.weight && s2.spacing == s.spacing && s2.tabular == s.tabular && s2.italic == s.italic {
+                let c = decode_at(p.t, p.items[k].s)
+                let text: view str = p.t[a..b]
+                let next: view str = p.t[p.items[k].s..p.items[k].s + c.1]
+                return lu_round(f.width_before(it.face, text, next, s.size, s.weight, s.spacing, s.tabular))
+            }
+        }
+    }
+    tw(mut f, d, p, it, a, b)
+}
+
+/// The last item of a line with content and where its text ends once trailing collapsible spaces hang.
+/// (NO_ITEM, 0) when the line has no text or atom.
+priv fn trailing(p: Para, j0: u64, j1: u64, p0: u64, p1: u64) -> (u64, u64) {
+    let j = j1
+    while j > j0 {
+        j -= 1
+        let it = p.items[j]
+        if it.kind == IT_ATOM { return (j, it.e) }
+        if it.kind != IT_TEXT { continue }
+        let a = std.num.max(it.s, p0)
+        let b = std.num.min(it.e, p1)
+        if b <= a { continue }
+        if !it.col { return (j, b) }
+        let e = b
+        while e > a && p.t.byte(e - 1) == ' ' { e -= 1 }
+        if e > a { return (j, e) }
+    }
+    (NO_ITEM, 0)
+}
+
+/// Bytes a..b of text item j on a line, after the hung spaces are taken off.
+priv fn piece(it: It, j: u64, last: u64, lend: u64, p0: u64, p1: u64) -> (u64, u64) {
+    if last == NO_ITEM || j > last { return (0, 0) }
+    let a = std.num.max(it.s, p0)
+    let b = if j == last { lend } else { std.num.min(it.e, p1) }
+    if b <= a { (0, 0) } else { (a, b) }
+}
+
+/// Width of a line: items j0..j1, bytes p0..p1, trailing collapsible spaces hung.
+priv fn line_w(mut f: Fonts, d: Doc, mut p: Para, j0: u64, j1: u64, p0: u64, p1: u64) -> i64 {
+    let w: i64 = 0
+    for j in j0..j1 {
+        let it = p.items[j]
+        if it.kind != IT_TEXT { w += it.w }
+    }
+    let key = p0 * (p.t.len() + 1) + p1
+    if p.memo.get_view(key) is .Some(m) { return w + m }
+    let (last, lend) = trailing(p, j0, j1, p0, p1)
+    let tsum: i64 = 0
+    for j in j0..j1 {
+        let it = p.items[j]
+        if it.kind == IT_TEXT {
+            let (a, b) = piece(it, j, last, lend, p0, p1)
+            if b > a { tsum += tw_at(mut f, d, p, j, a, b, last) }
+        }
+    }
+    p.memo.insert(key, tsum)
+    w + tsum
+}
+
+// ---------------------------------------------------------------- breaking
+
+/// End (exclusive) of the items of a line that ends before byte c: close tags at c stay on it.
+priv fn line_end_at(p: Para, from: u64, c: u64) -> u64 {
+    let j = from
+    while j < p.items.len() {
+        let it = p.items[j]
+        if it.kind == IT_CLOSE { if it.s > c { return j } } else if it.s >= c { return j }
+        j += 1
+    }
+    j
+}
+
+/// First item of the line that starts at byte c: an item that goes on past c, or a mark at c that is not a close.
+priv fn line_start_at(p: Para, from: u64, c: u64) -> u64 {
+    let j = from
+    while j < p.items.len() {
+        let it = p.items[j]
+        if it.kind == IT_TEXT || it.kind == IT_ATOM {
+            if it.e > c { return j }
+        } else if it.kind == IT_CLOSE {
+            if it.s > c { return j }
+        } else if it.s >= c { return j }
+        j += 1
+    }
+    j
+}
+
+/// Breaks the paragraph greedily into lines no wider than `avail` where it can. With `max_lines` > 0 it stops
+/// once the lines are more than that.
+priv fn break_lines(mut f: Fonts, d: Doc, mut p: Para, j_start: u64, p_start: u64, j_stop: u64, avail: i64, max_lines: u64) -> Vec<LineR> {
+    let out: Vec<LineR> = []
+    let n = j_stop
+    let j0 = j_start
+    let p0 = p_start
+    let bi: u64 = 0
+    while j0 < n {
+        // collapsible spaces at the start of a line go
+        let jj = j0
+        while jj < n && p.items[jj].kind != IT_ATOM && p.items[jj].kind != IT_BR {
+            let it = p.items[jj]
+            if it.kind == IT_TEXT {
+                if !it.col { break }
+                let q = std.num.max(it.s, p0)
+                while q < it.e && p.t.byte(q) == ' ' { q += 1 }
+                if q < it.e {
+                    p0 = q
+                    break
+                }
+                p0 = std.num.max(p0, it.e)
+            }
+            jj += 1
+        }
+        // the forced end of this line: the next br, or the end of the paragraph
+        let fe = j0
+        while fe < n && p.items[fe].kind != IT_BR { fe += 1 }
+        let fpos = if fe < n { p.items[fe].s } else { p.t.len() }
+        while bi < p.brk.len() && p.brk[bi] <= p0 { bi += 1 }
+        let last_fit = NO_ITEM
+        let k = bi
+        let end = NO_ITEM
+        loop {
+            let c = if k < p.brk.len() && p.brk[k] < fpos { p.brk[k] } else { fpos }
+            let j1 = if c == fpos { (if fe < n { fe + 1 } else { n }) } else { line_end_at(p, j0, c) }
+            let w = line_w(mut f, d, mut p, j0, j1, p0, c)
+            if w <= avail {
+                last_fit = c
+                if c == fpos {
+                    end = c
+                    break
+                }
+                k += 1
+                continue
+            }
+            end = if last_fit != NO_ITEM { last_fit } else { c }
+            break
+        }
+        let forced = end == fpos
+        let j1 = if forced { (if fe < n { fe + 1 } else { n }) } else { line_end_at(p, j0, end) }
+        out.push(LineR { j0, j1, p0, p1: end })
+        if max_lines > 0 && out.len() > max_lines { return out }
+        j0 = if forced { j1 } else { line_start_at(p, j0, end) }
+        p0 = end
+    }
+    out
+}
+
+/// The lines of a block: greedy, or balanced (text-wrap: balance) per paragraph between forced breaks.
+priv fn make_lines(mut f: Fonts, d: Doc, mut p: Para, avail: i64, balance: bool) -> Vec<LineR> {
+    let n = p.items.len()
+    let lines = break_lines(mut f, d, mut p, 0, 0, n, avail, 0)
+    if !balance || lines.len() < 2 { return lines }
+    let out: Vec<LineR> = []
+    let a: u64 = 0
+    while a < lines.len() {
+        let b = a
+        while b + 1 < lines.len() && !ends_forced(p, lines[b]) { b += 1 }
+        let cnt = b - a + 1
+        if cnt < 2 || cnt > BALANCE_MAX {
+            for q in a..=b { out.push(lines[q]) }
+        } else {
+            let la = lines[a]
+            let lb = lines[b]
+            let w = balanced_width(mut f, d, mut p, la.j0, la.p0, lb.j1, avail, cnt)
+            let bl = break_lines(mut f, d, mut p, la.j0, la.p0, lb.j1, w, 0)
+            if bl.len() == cnt {
+                for q in bl { out.push(q) }
+            } else {
+                for q in a..=b { out.push(lines[q]) }
+            }
+        }
+        a = b + 1
+    }
+    out
+}
+
+/// Chrome balances paragraphs of at most this many lines.
+priv const BALANCE_MAX: u64 = 6
+
+priv fn ends_forced(p: Para, ln: LineR) -> bool { ln.j1 > 0 && ln.j1 <= p.items.len() && p.items[ln.j1 - 1].kind == IT_BR }
+
+/// The narrowest width, in lu, at which lines from item j0 (byte p0) up to item j1 still break into `cnt` lines
+/// that fit.
+priv fn balanced_width(mut f: Fonts, d: Doc, mut p: Para, j0: u64, p0: u64, j1: u64, avail: i64, cnt: u64) -> i64 {
+    let lo: i64 = 0
+    let hi = avail
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        let ls = break_lines(mut f, d, mut p, j0, p0, j1, mid, cnt)
+        if ls.len() <= cnt && !overflows(mut f, d, mut p, ls, mid) { hi = mid } else { lo = mid }
+    }
+    hi
+}
+
+priv fn overflows(mut f: Fonts, d: Doc, mut p: Para, ls: Vec<LineR>, w: i64) -> bool {
+    for q in ls {
+        if line_w(mut f, d, mut p, q.j0, q.j1, q.p0, q.p1) > w { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------- line boxes
+
+/// Font metrics of an element in lu: ascent, descent and line height.
+@derive(Copy)
+priv struct Met { a: i64, d: i64, lh: i64 }
+
+priv fn metrics_of(l: Lay, d: Doc, mut f: Fonts, sn: u32) -> Met {
+    let s = d.style[sn.to_u64()]
+    let face = l.face[sn.to_u64()]
+    let m = f.metrics(face, s.size, s.weight)
+    let a = lu(m.0)
+    let dd = lu(m.1)
+    let lh = match s.line {
+        .Normal => a + dd + lu(std.f64.round(f.line_gap(face, s.size))),
+        .Px { v } => lu(v),
+        .Times { v } => lu((s.size.to_f32() * v.to_f32()).to_f64()),
+    }
+    Met { a, d: dd, lh }
+}
+
+/// Ascent and descent of an inline box with its half-leading; the top half is floored to whole pixels.
+priv fn with_leading(m: Met) -> (i64, i64) {
+    let lead = m.lh - (m.a + m.d)
+    let top = floor_px(half_lu(lead))
+    (m.a + top, m.d + (lead - top))
+}
+/// LayoutUnit / 2 as Chrome divides: toward zero.
+priv fn half_lu(v: i64) -> i64 { v / 2 }
+
+/// Lays out the inline content kids k0..k0+nk of `owner`, the root inline box styled by `sn`, with lines at
+/// (x0, y0) relative to the owner's border box and width cw. Returns the height of the lines.
+priv fn lay_inline(mut l: Lay, mut d: Doc, mut f: Fonts, owner: u32, sn: u32, k0: u32, nk: u32, x0: i64, y0: i64, cw: i64, ch: i64) -> i64 {
+    let oi = owner.to_u64()
+    let p = get_para(mut l, mut d, f, sn, k0, nk)
+    if p.items.len() == 0 {
+        put_para(mut l, k0, p)
+        return 0
+    }
+    let s = d.style[sn.to_u64()]
+    for j in 0..p.items.len() {
+        let it = p.items[j]
+        if it.kind == IT_OPEN || it.kind == IT_CLOSE {
+            let es = d.style[it.node.to_u64()]
+            let e = edges(es, cw)
+            p.items[j].w = if it.kind == IT_OPEN { len_or0(es.ml, cw) + e.bl + e.pl } else { len_or0(es.mr, cw) + e.br + e.pr }
+            if it.kind == IT_OPEN {
+                let ni = it.node.to_u64()
+                l.thru[ni] = false
+                l.rf[ni] = owner
+                l.x[ni] = x0
+                l.y[ni] = y0
+                l.w[ni] = 0
+                l.h[ni] = 0
+            }
+        } else if it.kind == IT_ATOM {
+            let c = Cons { cbw: cw, cbh: ch, shrink: true, bfc: true }
+            lay_box(mut l, mut d, mut f, it.node, c)
+            let ai = it.node.to_u64()
+            p.items[j].w = l.w[ai] + l.ml[ai] + l.mr[ai]
+        }
+    }
+    let lines = make_lines(mut f, d, mut p, cw, s.wrap == .Balance)
+    let (ra, rd) = with_leading(metrics_of(l, d, mut f, sn))
+    // metrics of the inline boxes: ascent and descent with leading, font ascent and descent
+    let bm: Vec<(i64, i64, i64, i64)> = Vec.filled(p.items.len(), (0, 0, 0, 0))
+    let off: Vec<i64> = Vec.filled(p.items.len(), 0) // baseline of the box below the root baseline
+    for j in 0..p.items.len() {
+        let it = p.items[j]
+        if it.kind != IT_OPEN && it.kind != IT_ATOM { continue }
+        if it.kind == IT_OPEN {
+            let m = metrics_of(l, d, mut f, it.node)
+            let (a, dd) = with_leading(m)
+            bm[j] = (a, dd, m.a, m.d)
+        }
+        let po = if it.par < 0 { 0 } else { off[it.par.to_u64()] }
+        let psn = if it.par < 0 { sn } else { p.items[it.par.to_u64()].node }
+        let ps = d.style[psn.to_u64()]
+        let va = d.style[it.node.to_u64()].valign
+        let sh = match va {
+            .Baseline => 0,
+            .Sub => lu(ps.size) / 5 + LU,
+            .Super => -(lu(ps.size) / 3 + LU),
+            .Px { v } => -lu(v),
+            .Middle => if it.kind == IT_OPEN { (bm[j].0 - bm[j].1) / 2 - lu(ps.size * 0.5) / 2 } else { 0 },
+            .Top => 0,
+            .Bottom => 0,
+        }
+        if va == .Top || va == .Bottom { unsupported(mut d, "vertical-align", if va == .Top { "top" } else { "bottom" }) }
+        if va == .Middle { unsupported(mut d, "vertical-align", "middle (x-height taken as 0.5em)") }
+        off[j] = po + sh
+    }
+    let y = y0
+    let rgen = l.rgen[oi]
+    for li in 0..lines.len() {
+        let ln = lines[li]
+        let (last, lend) = trailing(p, ln.j0, ln.j1, ln.p0, ln.p1)
+        // boxes that are open where the line starts
+        let open0: Vec<u64> = []
+        if ln.j0 < p.items.len() {
+            let q = p.items[ln.j0].par
+            while q >= 0 {
+                open0.push(q.to_u64())
+                q = p.items[q.to_u64()].par
+            }
+        }
+        let content = last != NO_ITEM
+        for j in ln.j0..ln.j1 {
+            let it = p.items[j]
+            if it.kind == IT_BR || ((it.kind == IT_OPEN || it.kind == IT_CLOSE) && it.w != 0) { content = true }
+        }
+        if !content {
+            for j in ln.j0..ln.j1 {
+                let it = p.items[j]
+                if it.kind == IT_OOF {
+                    let ki = it.node.to_u64()
+                    l.sx[ki] = x0
+                    l.sy[ki] = y
+                    l.sref[ki] = owner
+                    add_oof(mut l, it.node)
+                }
+            }
+            continue
+        }
+        let ma = ra
+        let md = rd
+        for q in open0 {
+            ma = std.num.max(ma, bm[q].0 - off[q])
+            md = std.num.max(md, bm[q].1 + off[q])
+        }
+        for j in ln.j0..ln.j1 {
+            let it = p.items[j]
+            if it.kind == IT_OPEN {
+                ma = std.num.max(ma, bm[j].0 - off[j])
+                md = std.num.max(md, bm[j].1 + off[j])
+            } else if it.kind == IT_ATOM {
+                let ai = it.node.to_u64()
+                let mh = l.h[ai] + l.mt[ai] + l.mb[ai]
+                let asc = atom_ascent(l, d, it.node)
+                ma = std.num.max(ma, asc - off[j])
+                md = std.num.max(md, mh - asc + off[j])
+            }
+        }
+        let base = y + ma
+        let w = line_w(mut f, d, mut p, ln.j0, ln.j1, ln.p0, ln.p1)
+        let space = cw - w
+        let al = s.align
+        let x = x0 + (if al == .Right { std.num.max(space, 0) } else if al == .Center { std.num.max(half_lu(space), 0) } else { 0 })
+        for q in open0 { frag_start(mut l, d, p.items[q].node, x, base + off[q], bm[q], cw) }
+        for j in ln.j0..ln.j1 {
+            let it = p.items[j]
+            if it.kind == IT_TEXT {
+                let (a, b) = piece(it, j, last, lend, ln.p0, ln.p1)
+                if b <= a { continue }
+                let ww = tw_at(mut f, d, p, j, a, b, last)
+                let m = text_met(l, d, mut f, it.sn)
+                let tb = base + (if it.par < 0 { 0 } else { off[it.par.to_u64()] })
+                let (rx, ry) = rel_of(d, p, j, cw, ch)
+                let txt: view str = p.t[a..b]
+                l.runs.push(RunL { node: it.node, owner, gen: rgen, text: txt.to_owned(), x: x + rx, base: tb + ry, w: ww, top: tb + ry - m.0, h: m.0 + m.1 })
+                x += ww
+            } else if it.kind == IT_OPEN {
+                let es = d.style[it.node.to_u64()]
+                x += len_or0(es.ml, cw)
+                frag_start(mut l, d, it.node, x, base + off[j], bm[j], cw)
+                x += it.w - len_or0(es.ml, cw)
+            } else if it.kind == IT_CLOSE {
+                let es = d.style[it.node.to_u64()]
+                x += it.w - len_or0(es.mr, cw)
+                frag_end(mut l, it.node, x)
+                x += len_or0(es.mr, cw)
+            } else if it.kind == IT_ATOM {
+                let ai = it.node.to_u64()
+                let asc = atom_ascent(l, d, it.node)
+                let (rx, ry) = rel_of(d, p, j, cw, ch)
+                l.x[ai] = x + l.ml[ai] + rx
+                l.y[ai] = base + off[j] - asc + l.mt[ai] + ry
+                l.rf[ai] = owner
+                rel_offset(mut l, d, it.node, cw, ch)
+                x += it.w
+            } else if it.kind == IT_BR {
+                let bi = it.node.to_u64()
+                if d.nodes[bi].kind == .Element {
+                    let pn = d.nodes[bi].parent
+                    let m = text_met(l, d, mut f, if pn == NONE { sn } else { pn })
+                    l.x[bi] = x
+                    l.y[bi] = base - m.0
+                    l.w[bi] = 0
+                    l.h[bi] = m.0 + m.1
+                    l.rf[bi] = owner
+                }
+            } else if it.kind == IT_OOF {
+                let ki = it.node.to_u64()
+                l.sx[ki] = x
+                l.sy[ki] = y
+                l.sref[ki] = owner
+                add_oof(mut l, it.node)
+            }
+        }
+        // boxes still open at the end of the line end their fragment here
+        let q: i64 = if ln.j1 > ln.j0 { (if p.items[ln.j1 - 1].kind == IT_OPEN { (ln.j1 - 1).to_i64() } else { p.items[ln.j1 - 1].par }) } else { -1 }
+        while q >= 0 {
+            let qi = q.to_u64()
+            if !closed_before(p, qi, ln.j1) { frag_end(mut l, p.items[qi].node, x) }
+            q = p.items[qi].par
+        }
+        if s.ellipsis && s.clips_x && x > x0 + cw {
+            ellipsis(mut l, d, mut f, owner, sn, rgen, x0 + cw)
+        }
+        if l.base[oi] == UNSET { l.base[oi] = base }
+        l.lbase[oi] = base
+        y += ma + md
+    }
+    put_para(mut l, k0, p)
+    y - y0
+}
+
+/// Ascent of an atomic inline: from its margin box top to its baseline.
+priv fn atom_ascent(l: Lay, d: Doc, n: u32) -> i64 {
+    let ni = n.to_u64()
+    let mh = l.h[ni] + l.mt[ni] + l.mb[ni]
+    if is_replaced(d, n) { return mh }
+    let ds = l.dsp[ni]
+    let b = if ds == .InlineFlex || ds == .Flex { l.base[ni] } else if scrolls(d.style[ni]) { UNSET } else { l.lbase[ni] }
+    if b == UNSET { mh } else { l.mt[ni] + b }
+}
+
+/// Font ascent and descent of an element's text, in lu.
+priv fn text_met(l: Lay, d: Doc, mut f: Fonts, sn: u32) -> (i64, i64) {
+    let s = d.style[sn.to_u64()]
+    let m = f.metrics(l.face[sn.to_u64()], s.size, s.weight)
+    (lu(m.0), lu(m.1))
+}
+
+/// Shift of the relatively positioned inline boxes around item j.
+priv fn rel_of(d: Doc, p: Para, j: u64, cw: i64, ch: i64) -> (i64, i64) {
+    let q = p.items[j].par
+    let rx: i64 = 0
+    let ry: i64 = 0
+    while q >= 0 {
+        let it = p.items[q.to_u64()]
+        let s = d.style[it.node.to_u64()]
+        if s.position == .Relative {
+            let (a, b) = rel_shift(s, cw, ch)
+            rx += a
+            ry += b
+        }
+        q = it.par
+    }
+    (rx, ry)
+}
+
+/// The close item of open item q comes before j1.
+priv fn closed_before(p: Para, q: u64, j1: u64) -> bool {
+    let depth: i64 = 0
+    let j = q + 1
+    while j < j1 {
+        let k = p.items[j].kind
+        if k == IT_OPEN { depth += 1 }
+        if k == IT_CLOSE {
+            if depth == 0 { return true }
+            depth -= 1
+        }
+        j += 1
+    }
+    false
+}
+
+/// Starts a fragment of an inline box: x is where its border box starts on the line, base its baseline.
+/// The area of the box is the union of its fragments; `thru` marks that a fragment exists, `base` keeps the start.
+priv fn frag_start(mut l: Lay, d: Doc, n: u32, x: i64, base: i64, m: (i64, i64, i64, i64), cw: i64) {
+    let ni = n.to_u64()
+    let e = edges(d.style[ni], cw)
+    let top = base - m.2 - e.pt - e.bt
+    let hh = m.2 + m.3 + e.pt + e.pb + e.bt + e.bb
+    if !l.thru[ni] {
+        l.x[ni] = x
+        l.y[ni] = top
+        l.w[ni] = 0
+        l.h[ni] = hh
+        l.thru[ni] = true
+        l.base[ni] = x
+        return
+    }
+    let bottom = std.num.max(l.y[ni] + l.h[ni], top + hh)
+    let left = std.num.min(l.x[ni], x)
+    let right = std.num.max(l.x[ni] + l.w[ni], x)
+    l.y[ni] = std.num.min(l.y[ni], top)
+    l.h[ni] = bottom - l.y[ni]
+    l.x[ni] = left
+    l.w[ni] = right - left
+    l.base[ni] = x
+}
+
+priv fn frag_end(mut l: Lay, n: u32, x: i64) {
+    let ni = n.to_u64()
+    let left = std.num.min(l.x[ni], l.base[ni])
+    let right = std.num.max(l.x[ni] + l.w[ni], x)
+    l.x[ni] = left
+    l.w[ni] = right - left
+}
+
+/// Cuts the last line of `owner` so that it ends before `limit`, and puts an ellipsis after what is kept.
+priv fn ellipsis(mut l: Lay, d: Doc, mut f: Fonts, owner: u32, sn: u32, rgen: u64, limit: i64) {
+    let s = d.style[sn.to_u64()]
+    let ew0 = lu_round(f.width(l.face[sn.to_u64()], "\u{2026}", s.size, s.weight, s.spacing, s.tabular))
+    let lim = limit - ew0
+    let n = l.runs.len()
+    if n == 0 { return }
+    let lb = l.runs[n - 1].base
+    let first = n
+    while first > 0 && l.runs[first - 1].owner == owner && l.runs[first - 1].gen == rgen && l.runs[first - 1].base == lb { first -= 1 }
+    let cut = false
+    for i in first..n {
+        if cut {
+            l.runs[i].text = ""
+            l.runs[i].w = 0
+            continue
+        }
+        let rx = l.runs[i].x
+        if rx + l.runs[i].w <= lim { continue }
+        let sn2 = style_node(d, l.runs[i].node)
+        let rs = d.style[sn2.to_u64()]
+        let face = l.face[sn2.to_u64()]
+        let t = l.runs[i].text.clone()
+        let keep: u64 = 0
+        let kw: i64 = 0
+        let q: u64 = 0
+        while q < t.len() {
+            let nq = q + decode_at(t, q).1
+            let part: view str = t[0..nq]
+            let ww = lu_round(f.width(face, part, rs.size, rs.weight, rs.spacing, rs.tabular))
+            if rx + ww > lim { break }
+            keep = nq
+            kw = ww
+            q = nq
+        }
+        let kept: view str = t[0..keep]
+        let nt = kept.to_owned()
+        nt.push("\u{2026}")
+        l.runs[i].text = nt
+        l.runs[i].w = kw + ew0
+        cut = true
+    }
+}

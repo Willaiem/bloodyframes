@@ -1,0 +1,148 @@
+namespace page
+
+// The HTML parser and the tree operations. Expected trees follow the HTML standard's tree construction rules.
+
+priv fn ht_tags(d: Doc, top: u32) -> str {
+    let out = ""
+    let n = d.next_in(top, top)
+    while n != NONE {
+        if d.nodes[n.to_u64()].kind == .Element {
+            if !out.is_empty() { out.push(" ") }
+            out.push(d.nodes[n.to_u64()].tag)
+        }
+        n = d.next_in(n, top)
+    }
+    out
+}
+
+test "html: html, head and body are made when missing" {
+    let d = parse_html("<p>hi")
+    assert d.html() != NONE
+    assert d.head() != NONE
+    assert d.body() != NONE
+    assert ht_tags(d, d.root) == "html head body p"
+    assert d.text_content(d.body()) == "hi"
+}
+
+test "html: doctype, comments and head elements" {
+    let d = parse_html("<!DOCTYPE html><!-- a --><html><head><title>T &amp; x</title><meta charset=utf-8><style>p>b{}</style></head><body><!--b--><div></div></body></html>")
+    assert ht_tags(d, d.root) == "html head title meta style body div"
+    let t = d.select_first(d.root, "title") ?? NONE
+    assert d.text_content(t) == "T & x"
+    let st = d.select_first(d.root, "style") ?? NONE
+    assert d.text_content(st) == "p>b{}"
+}
+
+test "html: raw text in script is not parsed" {
+    let d = parse_html("<body><script>if (a<b && c>d) { x = '</div>' }</script><p>x</p>")
+    let s = d.select_first(d.root, "script") ?? NONE
+    assert d.text_content(s) == "if (a<b && c>d) { x = '</div>' }"
+    assert ht_tags(d, d.body()) == "script p"
+}
+
+test "html: void elements and self-closing tags" {
+    let d = parse_html("<div><img src=a.png><br/>x<input></div>")
+    assert ht_tags(d, d.body()) == "div img br input"
+    let div = d.first_element(d.body())
+    assert d.nodes[d.nodes[div.to_u64()].last.to_u64()].tag == "input"
+}
+
+test "html: implied end tags for p, li, td" {
+    let d = parse_html("<p>a<p>b<div>c</div><ul><li>1<li>2</ul><table><tr><td>x<td>y</table>")
+    assert ht_tags(d, d.body()) == "p p div ul li li table tbody tr td td"
+    let ps = d.select(d.body(), "body > p") ?? []
+    assert ps.len() == 2
+    let tds = d.select(d.body(), "tr > td") ?? []
+    assert tds.len() == 2
+}
+
+test "html: headings close headings, end tag </p> without start makes an empty p" {
+    let d = parse_html("<h1>a<h2>b</h2></p>")
+    assert ht_tags(d, d.body()) == "h1 h2 p"
+}
+
+test "html: attributes with every quoting" {
+    let d = parse_html("<div id=a class='x y' data-v=\"1 &amp; 2\" hidden title=a&b></div>")
+    let n = d.by_id("a")
+    assert n != NONE
+    assert d.has_class(n, "y")
+    assert d.attr(n, "data-v") == .Some("1 & 2")
+    assert d.has_attr(n, "hidden")
+    assert d.attr(n, "title") == .Some("a&b")
+}
+
+test "html: character references" {
+    let d = parse_html("<p>&lt;&gt;&amp;&nbsp;&#65;&#x42;&eacute;&mdash;&copy &bogus;</p>")
+    let p = d.first_element(d.body())
+    assert d.text_content(p) == "<>&\u{a0}AB\u{e9}\u{2014}\u{a9} &bogus;"
+}
+
+test "html: template content is kept as children flagged by the tag" {
+    let d = parse_html("<template id=t><div class=c>x</div></template><div class=c>y</div>")
+    let t = d.by_id("t")
+    let inner = d.first_element(t)
+    assert d.nodes[inner.to_u64()].in_template
+    let found = d.select(d.root, ".c") ?? []
+    assert found.len() == 2
+}
+
+test "html: svg keeps camelCase names" {
+    let d = parse_html("<svg viewbox='0 0 10 10'><lineargradient id=g></lineargradient><foreignObject></foreignObject></svg>")
+    let s = d.first_element(d.body())
+    assert d.attr(s, "viewBox") == .Some("0 0 10 10")
+    assert d.by_id("g") != NONE
+    assert d.nodes[d.by_id("g").to_u64()].tag == "linearGradient"
+}
+
+test "html: append_html and set_inner_html" {
+    let d = parse_html("<div id=a><b>1</b></div>")
+    let a = d.by_id("a")
+    append_html(mut d, a, "<i>2</i>tail")
+    assert inner_html(d, a) == "<b>1</b><i>2</i>tail"
+    set_inner_html(mut d, a, "<p>x<p>y")
+    assert ht_tags(d, a) == "p p"
+    assert outer_html(d, a) == "<div id=\"a\"><p>x</p><p>y</p></div>"
+}
+
+test "tree: insert, remove, clone and walk" {
+    let d = Doc.new()
+    let a = d.create_element("div")
+    d.append(d.root, a)
+    let b = d.create_element("span")
+    let c = d.create_element("em")
+    d.append(a, b)
+    d.insert_before(a, c, b)
+    assert ht_tags(d, a) == "em span"
+    let copy = d.clone_node(a, true)
+    d.append(d.root, copy)
+    assert ht_tags(d, copy) == "em span"
+    d.remove(c)
+    assert ht_tags(d, a) == "span"
+    assert ht_tags(d, copy) == "em span"
+    assert d.parent_element(b) == a
+}
+
+test "tree: attributes and classes" {
+    let d = Doc.new()
+    let a = d.create_element("div")
+    d.append(d.root, a)
+    d.set_attr(a, "class", "x")
+    d.add_class(a, "y")
+    d.add_class(a, "x")
+    assert d.attr(a, "class") == .Some("x y")
+    d.remove_class(a, "x")
+    assert d.attr(a, "class") == .Some("y")
+    d.toggle_class(a, "z")
+    assert d.has_class(a, "z")
+    d.remove_attr(a, "class")
+    assert !d.has_attr(a, "class")
+}
+
+test "tree: text content" {
+    let d = parse_html("<div id=a>one <b>two</b></div>")
+    let a = d.by_id("a")
+    assert d.text_content(a) == "one two"
+    d.set_text_content(a, "x")
+    assert d.text_content(a) == "x"
+    assert d.first_element(a) == NONE
+}

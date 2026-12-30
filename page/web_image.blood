@@ -1,0 +1,151 @@
+namespace page
+
+// Picture sizes from the first bytes of a file: PNG, JPEG, WebP, GIF, BMP, ICO and SVG. Nothing is decoded.
+
+/// The size of a picture in pixels.
+@derive(Copy, Eq, std.Show) pub struct PicSize { pub w: f64, pub h: f64 }
+
+/// How many bytes of a file to read for its size. A JPEG may need more (see `picture_size`).
+pub const PIC_HEAD: u64 = 4096
+
+priv fn be16(b: [u8], i: u64) -> u64 { b[i].to_u64() * 256 + b[i + 1].to_u64() }
+priv fn le16(b: [u8], i: u64) -> u64 { b[i].to_u64() + b[i + 1].to_u64() * 256 }
+priv fn le24(b: [u8], i: u64) -> u64 { le16(b, i) + b[i + 2].to_u64() * 65536 }
+priv fn be32(b: [u8], i: u64) -> u64 { be16(b, i) * 65536 + be16(b, i + 2) }
+priv fn le32(b: [u8], i: u64) -> u64 { le16(b, i) + le16(b, i + 2) * 65536 }
+priv fn has(b: [u8], i: u64, s: str) -> bool {
+    if i + s.len() > b.len() { return false }
+    for k in 0..s.len() {
+        if b[i + k] != s.byte(k) { return false }
+    }
+    true
+}
+priv fn pic(w: u64, h: u64) -> Option<PicSize> { .Some(PicSize { w: w.to_f64(), h: h.to_f64() }) }
+
+/// The size of a picture from its bytes (the whole file, or at least its head). `.None` when the format is not known
+/// or the head is too short; for a JPEG, read more and ask again.
+pub fn picture_size(b: [u8]) -> Option<PicSize> {
+    let n = b.len()
+    if n >= 24 && b[0] == 0x89 && has(b, 1, "PNG") { return pic(be32(b, 16), be32(b, 20)) }
+    if n >= 10 && (has(b, 0, "GIF87a") || has(b, 0, "GIF89a")) { return pic(le16(b, 6), le16(b, 8)) }
+    if n >= 30 && has(b, 0, "RIFF") && has(b, 8, "WEBP") {
+        if has(b, 12, "VP8 ") && n >= 30 { return pic(le16(b, 26) & 0x3fff, le16(b, 28) & 0x3fff) }
+        if has(b, 12, "VP8L") && n >= 25 {
+            let v = le32(b, 21)
+            return pic((v & 0x3fff) + 1, ((v >> 14) & 0x3fff) + 1)
+        }
+        if has(b, 12, "VP8X") && n >= 30 { return pic(le24(b, 24) + 1, le24(b, 27) + 1) }
+        return .None
+    }
+    if n >= 26 && has(b, 0, "BM") {
+        let h = le32(b, 22)
+        // a negative height means top to bottom
+        let hh = if h >= 0x8000_0000 { 0x1_0000_0000 - h } else { h }
+        return pic(le32(b, 18), hh)
+    }
+    if n >= 4 && b[0] == 0xff && b[1] == 0xd8 { return jpeg_size(b) }
+    if n >= 22 && b[0] == 0 && b[1] == 0 && b[2] == 1 && b[3] == 0 {
+        let w = b[6].to_u64()
+        let h = b[7].to_u64()
+        return pic(if w == 0 { 256 } else { w }, if h == 0 { 256 } else { h })
+    }
+    svg_size(b)
+}
+
+priv fn jpeg_size(b: [u8]) -> Option<PicSize> {
+    let i: u64 = 2
+    while i + 9 < b.len() {
+        if b[i] != 0xff {
+            i += 1
+            continue
+        }
+        let m = b[i + 1]
+        if m == 0xff || m == 0x01 || (m >= 0xd0 && m <= 0xd7) {
+            i += if m == 0xff { 1 } else { 2 }
+            continue
+        }
+        // start of frame: c0 to cf without c4 (DHT), c8 (JPG) and cc (DAC)
+        if m >= 0xc0 && m <= 0xcf && m != 0xc4 && m != 0xc8 && m != 0xcc {
+            return pic(be16(b, i + 7), be16(b, i + 5))
+        }
+        i += 2 + be16(b, i + 2)
+    }
+    .None
+}
+
+/// The place in a JPEG where the next marker starts past `PIC_HEAD`, so a caller knows how much more to read.
+pub fn jpeg_needs(b: [u8]) -> u64 {
+    let i: u64 = 2
+    while i + 3 < b.len() {
+        if b[i] != 0xff { i += 1 } else {
+            let m = b[i + 1]
+            if m == 0xff || m == 0x01 || (m >= 0xd0 && m <= 0xd7) { i += if m == 0xff { 1 } else { 2 } } else { i += 2 + be16(b, i + 2) }
+        }
+    }
+    i + 16
+}
+
+// SVG: width and height of the root element, else its viewBox, else 300 by 150. Percentages count as missing.
+priv fn svg_size(b: [u8]) -> Option<PicSize> {
+    let text = std.text.from_utf8_slice(b) catch { std.Malformed { .. } => { return .None } }
+    let at = text.find("<svg") catch { NotFound { .. } => { return .None } }
+    let end = text.find_from(">", at) catch { NotFound { .. } => { return .None } }
+    let tag = text[at..end].clone()
+    let w = svg_len(svg_attr(tag, "width"))
+    let h = svg_len(svg_attr(tag, "height"))
+    let vb = svg_attr(tag, "viewBox")
+    let vw: f64 = 0.0
+    let vh: f64 = 0.0
+    if !vb.is_empty() {
+        let parts: Vec<f64> = []
+        for p in vb.replace(",", " ").split(" ") {
+            let q = p.trim()
+            if !q.is_empty() { parts.push(std.num.parse_f64(q) ?? 0.0) }
+        }
+        if parts.len() == 4 {
+            vw = parts[2]
+            vh = parts[3]
+        }
+    }
+    if w > 0.0 && h > 0.0 { return .Some(PicSize { w, h }) }
+    if w > 0.0 && vw > 0.0 && vh > 0.0 { return .Some(PicSize { w, h: w * vh / vw }) }
+    if h > 0.0 && vw > 0.0 && vh > 0.0 { return .Some(PicSize { w: h * vw / vh, h }) }
+    if vw > 0.0 && vh > 0.0 { return .Some(PicSize { w: vw, h: vh }) }
+    .Some(PicSize { w: if w > 0.0 { w } else { 300.0 }, h: if h > 0.0 { h } else { 150.0 } })
+}
+
+priv fn svg_attr(tag: str, name: str) -> str {
+    let i: u64 = 0
+    while i < tag.len() {
+        let at = tag.find_from(name, i) catch { NotFound { .. } => { return "" } }
+        let before = if at == 0 { ' ' } else { tag.byte(at - 1) }
+        let j = at + name.len()
+        while j < tag.len() && is_space(tag.byte(j)) { j += 1 }
+        if is_space(before) && j < tag.len() && tag.byte(j) == '=' {
+            j += 1
+            while j < tag.len() && is_space(tag.byte(j)) { j += 1 }
+            if j >= tag.len() { return "" }
+            let q = tag.byte(j)
+            if q == '"' || q == '\'' {
+                let k = j + 1
+                while k < tag.len() && tag.byte(k) != q { k += 1 }
+                return tag[j + 1..k].clone()
+            }
+            let k = j
+            while k < tag.len() && !is_space(tag.byte(k)) { k += 1 }
+            return tag[j..k].clone()
+        }
+        i = at + 1
+    }
+    ""
+}
+
+priv fn svg_len(t: str) -> f64 {
+    let s = t.trim()
+    if s.is_empty() || s.ends_with("%") { return 0.0 }
+    let k: u64 = 0
+    while k < s.len() && (s.byte(k) == '.' || s.byte(k) == '-' || s.byte(k) == '+' || (s.byte(k) >= '0' && s.byte(k) <= '9') || s.byte(k) == 'e') { k += 1 }
+    let v = std.num.parse_f64(s[0..k].clone()) ?? 0.0
+    let unit = s[k..s.len()].clone()
+    if unit == "" || unit == "px" { v } else if unit == "pt" { v * 4.0 / 3.0 } else if unit == "in" { v * 96.0 } else if unit == "cm" { v * 96.0 / 2.54 } else if unit == "mm" { v * 96.0 / 25.4 } else if unit == "pc" { v * 16.0 } else if unit == "em" { v * 16.0 } else { 0.0 }
+}

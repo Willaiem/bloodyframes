@@ -1,0 +1,131 @@
+namespace page
+
+// Intrinsic sizes: min-content and max-content widths of boxes, as border boxes, for shrink to fit,
+// inline blocks and flex items.
+
+/// min-content and max-content width of the border box of `n` with an auto width.
+priv fn intrinsic(mut l: Lay, mut d: Doc, mut f: Fonts, n: u32) -> (i64, i64) {
+    let ni = n.to_u64()
+    if l.iok[ni] { return (l.imin[ni], l.imax[ni]) }
+    let s = d.style[ni]
+    let e = edges(s, 0)
+    let r: (i64, i64) = (0, 0)
+    if d.nodes[ni].kind != .Element {
+        r = (0, 0)
+    } else if is_replaced(d, n) {
+        let sz = replaced_size(d, n, s, UNSET, UNSET, e, UNSET, UNSET)
+        r = (sz.0, sz.0)
+    } else {
+        let ds = l.dsp[ni]
+        let inner = if ds == .Flex || ds == .InlineFlex { flex_intrinsic(mut l, mut d, mut f, n) } else { flow_intrinsic(mut l, mut d, mut f, n) }
+        r = (inner.0 + ew(e), inner.1 + ew(e))
+    }
+    l.imin[ni] = r.0
+    l.imax[ni] = r.1
+    l.iok[ni] = true
+    r
+}
+
+/// Outer (margin box) min-content and max-content contributions of a child box.
+priv fn contrib(mut l: Lay, mut d: Doc, mut f: Fonts, n: u32) -> (i64, i64) {
+    let ni = n.to_u64()
+    let s = d.style[ni]
+    let e = edges(s, 0)
+    let m = len_or0(s.ml, 0) + len_or0(s.mr, 0)
+    let sw = width_prop(s, s.w, UNSET, e)
+    let (lo, hi) = wlimits(s, UNSET, e)
+    if is_replaced(d, n) || sw == UNSET {
+        let r = intrinsic(mut l, mut d, mut f, n)
+        return (clamp_lu(r.0, lo, hi) + m, clamp_lu(r.1, lo, hi) + m)
+    }
+    let w = clamp_lu(sw, lo, hi)
+    (w + m, w + m)
+}
+
+/// Content min and max of a block container.
+priv fn flow_intrinsic(mut l: Lay, mut d: Doc, mut f: Fonts, n: u32) -> (i64, i64) {
+    let ni = n.to_u64()
+    let nk = l.nkid[ni]
+    let mn: i64 = 0
+    let mx: i64 = 0
+    let i: u32 = 0
+    while i < nk {
+        let k = kid(l, n, i)
+        if is_oof(d, k) {
+            i += 1
+            continue
+        }
+        if is_inline_level(l, d, k) {
+            let j = i
+            while j < nk && (is_inline_level(l, d, kid(l, n, j)) || is_oof(d, kid(l, n, j))) { j += 1 }
+            let r = inline_intrinsic(mut l, mut d, mut f, n, l.kid0[ni] + i, j - i)
+            mn = std.num.max(mn, r.0)
+            mx = std.num.max(mx, r.1)
+            i = j
+            continue
+        }
+        let r = contrib(mut l, mut d, mut f, k)
+        mn = std.num.max(mn, r.0)
+        mx = std.num.max(mx, r.1)
+        i += 1
+    }
+    (mn, mx)
+}
+
+/// min-content and max-content width of inline content: the widest piece between wrap opportunities, and
+/// the widest line between forced breaks.
+priv fn inline_intrinsic(mut l: Lay, mut d: Doc, mut f: Fonts, sn: u32, k0: u32, nk: u32) -> (i64, i64) {
+    let p = get_para(mut l, mut d, f, sn, k0, nk)
+    if p.items.len() == 0 {
+        put_para(mut l, k0, p)
+        return (0, 0)
+    }
+    let mins: Vec<i64> = Vec.filled(p.items.len(), 0)
+    for j in 0..p.items.len() {
+        let it = p.items[j]
+        if it.kind == IT_OPEN || it.kind == IT_CLOSE {
+            let es = d.style[it.node.to_u64()]
+            let e = edges(es, 0)
+            p.items[j].w = if it.kind == IT_OPEN { len_or0(es.ml, 0) + e.bl + e.pl } else { len_or0(es.mr, 0) + e.br + e.pr }
+            mins[j] = p.items[j].w
+        } else if it.kind == IT_ATOM {
+            let r = contrib(mut l, mut d, mut f, it.node)
+            p.items[j].w = r.1
+            mins[j] = r.0
+        }
+    }
+    let mx: i64 = 0
+    let n = p.items.len()
+    for q in break_lines(mut f, d, mut p, 0, 0, n, INF, 0) { mx = std.num.max(mx, line_w(mut f, d, mut p, q.j0, q.j1, q.p0, q.p1)) }
+    for j in 0..n { p.items[j].w = mins[j] }
+    let mn: i64 = 0
+    for q in break_lines(mut f, d, mut p, 0, 0, n, 0, 0) { mn = std.num.max(mn, line_w(mut f, d, mut p, q.j0, q.j1, q.p0, q.p1)) }
+    put_para(mut l, k0, p)
+    (mn, mx)
+}
+
+/// Content min and max of a flex container.
+priv fn flex_intrinsic(mut l: Lay, mut d: Doc, mut f: Fonts, n: u32) -> (i64, i64) {
+    let s = d.style[n.to_u64()]
+    let items = flex_items(l, d, n)
+    let gap = if s.row { lu(s.gap_col) } else { lu(s.gap_row) }
+    let mn: i64 = 0
+    let mx: i64 = 0
+    let cnt: i64 = 0
+    for it in items {
+        let r = if it.anon { inline_intrinsic(mut l, mut d, mut f, n, it.k0, it.nk) } else { contrib(mut l, mut d, mut f, it.node) }
+        if s.row {
+            if s.flex_wrap { mn = std.num.max(mn, r.0) } else { mn += r.0 }
+            mx += r.1
+        } else {
+            mn = std.num.max(mn, r.0)
+            mx = std.num.max(mx, r.1)
+        }
+        cnt += 1
+    }
+    if s.row && cnt > 1 {
+        mx += gap * (cnt - 1)
+        if !s.flex_wrap { mn += gap * (cnt - 1) }
+    }
+    (mn, mx)
+}

@@ -1,0 +1,990 @@
+namespace page
+
+// Layout: places boxes and lines. Chrome's LayoutNG is the reference. Lengths are computed in
+// layout units of 1/64 px (i64 here, "lu"), as Chrome does, and turned into px at the end.
+// Each laid out box keeps its border box relative to the box that placed it (`rf`); the last pass
+// turns that into page coordinates. Runs of text are kept relative to their block container.
+
+priv const UNSET: i64 = -4611686018427387904
+priv const UNLAID: u32 = 0xfffffffe
+priv const INF: i64 = 1099511627776 // 2^40 lu: no limit
+priv const LU: i64 = 64
+
+/// Constraints for laying out one box.
+@derive(Copy)
+priv struct Cons {
+    cbw: i64 = 0 // containing block width, for percentages and auto width
+    cbh: i64 = UNSET // containing block height, UNSET when indefinite
+    fixed_w: i64 = UNSET // border box width chosen by the caller (flex, stretch, abs)
+    fixed_h: i64 = UNSET
+    shrink: bool = false // auto width is fit-content, not the containing block
+    bfc: bool = false // a new block formatting context (margins do not collapse through)
+    stretch_h: bool = false // fixed_h counts as definite for percentages of children
+}
+
+/// A margin strut: the largest positive and the most negative margin met so far.
+@derive(Copy)
+priv struct Strut { p: i64 = 0, n: i64 = 0 }
+
+priv fn strut_add(s: Strut, m: i64) -> Strut {
+    if m > 0 { Strut { p: std.num.max(s.p, m), n: s.n } } else { Strut { p: s.p, n: std.num.min(s.n, m) } }
+}
+priv fn strut_join(a: Strut, b: Strut) -> Strut { Strut { p: std.num.max(a.p, b.p), n: std.num.min(a.n, b.n) } }
+priv fn strut_v(s: Strut) -> i64 { s.p + s.n }
+
+/// A line of text in layout units, relative to its owner's border box.
+priv struct RunL {
+    node: u32
+    owner: u32
+    gen: u64
+    text: str
+    x: i64
+    base: i64
+    w: i64
+    top: i64
+    h: i64
+}
+
+/// Scratch of one layout, by node.
+priv struct Lay {
+    n: u64
+    dsp: Vec<Display> = []
+    kid0: Vec<u32> = []
+    nkid: Vec<u32> = []
+    kids: Vec<u32> = []
+    pbox: Vec<u32> = [] // the parent that has a box
+    x: Vec<i64> = []
+    y: Vec<i64> = []
+    w: Vec<i64> = []
+    h: Vec<i64> = []
+    rf: Vec<u32> = []
+    base: Vec<i64> = [] // first baseline from the border box top, UNSET when none
+    lbase: Vec<i64> = [] // last baseline
+    mt: Vec<i64> = []
+    mr: Vec<i64> = []
+    mb: Vec<i64> = []
+    ml: Vec<i64> = []
+    ct: Vec<Strut> = [] // top margin strut that leaves the box
+    cb: Vec<Strut> = [] // bottom margin strut that leaves the box
+    thru: Vec<bool> = [] // margins collapse through the box
+    imin: Vec<i64> = []
+    imax: Vec<i64> = []
+    iok: Vec<bool> = []
+    face: Vec<u32> = []
+    acb: Vec<u32> = [] // containing block that absolutely positioned children of the node get
+    fcb: Vec<u32> = [] // and fixed children
+    pend: Vec<bool> = []
+    oof: Vec<u32> = []
+    sx: Vec<i64> = [] // static position of an out of flow box, relative to sref
+    sy: Vec<i64> = []
+    sref: Vec<u32> = []
+    runs: Vec<RunL> = []
+    rgen: Vec<u64> = []
+    gen: u64 = 0
+    vw: i64 = 0
+    vh: i64 = 0
+    /// order of nodes in the document, for sorting runs
+    order: Vec<u32> = []
+    /// paragraphs built in this layout, by the index of their first kid in `kids`
+    paras: Vec<Para> = []
+    para_at: Vec<u32> = []
+}
+
+// ---------------------------------------------------------------- units
+
+priv fn lu(px: f64) -> i64 {
+    let k: f32 = 64.0
+    (px.to_f32() * k).to_i64()
+}
+priv fn lu_round(px: f64) -> i64 { std.f64.round(px * 64.0).to_i64() }
+priv fn lu_ceil(px: f64) -> i64 {
+    let k: f32 = 64.0
+    let v = px.to_f32() * k
+    let t = v.to_i64()
+    if t.to_f32() < v { t + 1 } else { t }
+}
+priv fn px(v: i64) -> f64 { v.to_f64() / 64.0 }
+priv fn floor_px(v: i64) -> i64 {
+    // whole pixels, toward minus infinity, in lu
+    if v >= 0 { v / LU * LU } else { -((-v + LU - 1) / LU * LU) }
+}
+
+/// A length against a base in lu. UNSET for auto, and for a percentage of an indefinite base.
+priv fn len_of(len: Len, base: i64) -> i64 {
+    match len {
+        .Auto => UNSET,
+        .Px { v } => lu(v),
+        .Pct { v } => if base == UNSET { UNSET } else { pct_of(base, v) },
+        .Calc { px, pct } => if base == UNSET { if pct == 0.0 { lu(px) } else { UNSET } } else { lu(px) + pct_of(base, pct) },
+    }
+}
+priv fn pct_of(base: i64, pct: f64) -> i64 {
+    let b: f32 = base.to_f32() / 64.0
+    let p: f32 = pct.to_f32()
+    let h: f32 = 100.0
+    let k: f32 = 64.0
+    (b * p / h * k).to_i64()
+}
+/// Like len_of, 0 for auto or unknown (margins, paddings).
+priv fn len_or0(v: Len, base: i64) -> i64 {
+    let r = len_of(v, if base == UNSET { 0 } else { base })
+    if r == UNSET { 0 } else { r }
+}
+priv fn is_auto(v: Len) -> bool { v is .Auto }
+
+priv fn clamp_lu(v: i64, lo: i64, hi: i64) -> i64 {
+    let a = if hi != UNSET && v > hi { hi } else { v }
+    if lo != UNSET && a < lo { lo } else { a }
+}
+
+// ---------------------------------------------------------------- the entry
+
+/// Places every box and line of the document: fills d.area (border boxes on the page, before transforms) and
+/// d.runs. `w` and `h` are the viewport.
+pub fn layout(mut d: Doc, mut fonts: Fonts, w: f64, h: f64) {
+    let l = new_lay(d, w, h)
+    prepare(mut l, mut d, fonts)
+    let html = d.first_element(d.root)
+    if html != NONE && l.dsp[html.to_u64()] != .None {
+        let c = Cons { cbw: l.vw, cbh: l.vh, bfc: true }
+        lay_box(mut l, mut d, mut fonts, html, c)
+        let hi = html.to_u64()
+        l.x[hi] = l.ml[hi]
+        l.y[hi] = l.mt[hi]
+        l.rf[hi] = NONE
+        rel_offset(mut l, d, html, l.vw, l.vh)
+    }
+    place_oofs(mut l, mut d, mut fonts, NONE)
+    finish(mut l, mut d)
+    d.layout_dirty = false
+}
+
+/// Lays out again only the inside of `node`, an absolutely or fixed positioned element whose size and place
+/// do not depend on what changed (explicit width and height, or the change keeps its size). Its own box stays.
+pub fn layout_part(mut d: Doc, mut fonts: Fonts, node: u32) {
+    if d.area.len() != d.nodes.len() || node.to_u64() >= d.nodes.len() {
+        layout(mut d, mut fonts, d.view_w, d.view_h)
+        return
+    }
+    let st = d.style[node.to_u64()].position
+    if st != .Absolute && st != .Fixed {
+        layout(mut d, mut fonts, d.view_w, d.view_h)
+        return
+    }
+    let l = new_lay(d, d.view_w, d.view_h)
+    prepare(mut l, mut d, fonts)
+    let a = d.area[node.to_u64()]
+    let ni = node.to_u64()
+    let c = Cons { cbw: lu_round(a.w), cbh: UNSET, fixed_w: lu_round(a.w), fixed_h: lu_round(a.h), bfc: true, stretch_h: true }
+    lay_box(mut l, mut d, mut fonts, node, c)
+    l.x[ni] = 0
+    l.y[ni] = 0
+    l.rf[ni] = NONE
+    // keep everything outside the element
+    let keep_runs: Vec<Run> = []
+    for r in d.runs {
+        if !inside(d, r.node, node) { keep_runs.push(Run { node: r.node, text: r.text.clone(), x: r.x, baseline: r.baseline, w: r.w, top: r.top, h: r.h }) }
+    }
+    finish_part(mut l, mut d, node, a.x, a.y)
+    let mine = std.mem.take(mut d.runs)
+    d.runs = keep_runs
+    for r in move mine { d.runs.push(r) }
+    d.layout_dirty = false
+}
+
+priv fn inside(d: Doc, n: u32, top: u32) -> bool {
+    let k = n
+    while k != NONE {
+        if k == top { return true }
+        k = d.nodes[k.to_u64()].parent
+    }
+    false
+}
+
+priv fn new_lay(d: Doc, w: f64, h: f64) -> Lay {
+    let n = d.nodes.len()
+    let z: i64 = 0
+    Lay {
+        n,
+        dsp: Vec.filled(n, Display.None),
+        kid0: Vec.filled(n, 0),
+        nkid: Vec.filled(n, 0),
+        kids: Vec.with_capacity(n),
+        pbox: Vec.filled(n, NONE),
+        x: Vec.filled(n, z), y: Vec.filled(n, z), w: Vec.filled(n, z), h: Vec.filled(n, z),
+        rf: Vec.filled(n, UNLAID),
+        base: Vec.filled(n, UNSET), lbase: Vec.filled(n, UNSET),
+        mt: Vec.filled(n, z), mr: Vec.filled(n, z), mb: Vec.filled(n, z), ml: Vec.filled(n, z),
+        ct: Vec.filled(n, Strut {}), cb: Vec.filled(n, Strut {}), thru: Vec.filled(n, false),
+        imin: Vec.filled(n, z), imax: Vec.filled(n, z), iok: Vec.filled(n, false),
+        face: Vec.filled(n, NONE),
+        acb: Vec.filled(n, NONE), fcb: Vec.filled(n, NONE),
+        pend: Vec.filled(n, false),
+        sx: Vec.filled(n, z), sy: Vec.filled(n, z), sref: Vec.filled(n, NONE),
+        rgen: Vec.filled(n, 0),
+        order: Vec.filled(n, 0),
+        vw: lu(w), vh: lu(h),
+    }
+}
+
+// ---------------------------------------------------------------- the tree of boxes
+
+/// Finds the display of every node after blockification, the children that have boxes (display: contents
+/// opened), the containing blocks for positioned children, and the face of every element.
+priv fn prepare(mut l: Lay, mut d: Doc, fonts: Fonts) {
+    let stack: Vec<u32> = []
+    let root = d.root
+    let ord: u32 = 0
+    // depth first: parent before children
+    let first = d.nodes[root.to_u64()].first
+    let k = first
+    while k != NONE {
+        stack.push(k)
+        k = d.nodes[k.to_u64()].next
+    }
+    stack.reverse()
+    // dsp of the Document node: Block, so that html is blockified as root
+    while stack.len() > 0 {
+        let n = stack.pop() ?? NONE
+        let ni = n.to_u64()
+        l.order[ni] = ord
+        ord += 1
+        let node = d.nodes[ni]
+        let par = node.parent
+        let pdsp = if par == root || par == NONE { Display.Block } else { l.dsp[par.to_u64()] }
+        if pdsp == .None { continue } // not rendered
+        if node.in_template { continue }
+        if node.kind == .Text {
+            l.dsp[ni] = .Inline
+        } else if node.kind == .Element {
+            let s = d.style[ni]
+            let dd = s.display
+            if dd == .None { continue }
+            if is_hidden_tag(node.tag) { continue }
+            if s.display_text.len() > 0 { unsupported(mut d, "display", s.display_text) }
+            let outof = s.position == .Absolute || s.position == .Fixed
+            let pflex = pdsp == .Flex || pdsp == .InlineFlex
+            let root_el = par == root
+            l.dsp[ni] = if (outof || (pflex && !outof) || root_el) && dd != .Contents { blockify(dd) } else { dd }
+            if pflex && outof { l.dsp[ni] = blockify(dd) }
+            if node.tag == "img" || node.tag == "canvas" || node.tag == "video" || node.tag == "svg" || node.tag == "iframe" {
+                if l.dsp[ni] == .Flex { l.dsp[ni] = .Block }
+                if l.dsp[ni] == .InlineFlex { l.dsp[ni] = .InlineBlock }
+            }
+            // containing blocks for positioned descendants
+            let pa = if par == root || par == NONE { NONE } else { l.acb[par.to_u64()] }
+            let pf = if par == root || par == NONE { NONE } else { l.fcb[par.to_u64()] }
+            let makes = s.position != .Static || s.transform != "none"
+            l.acb[ni] = if makes && dd != .Contents { n } else { pa }
+            l.fcb[ni] = if s.transform != "none" && dd != .Contents { n } else { pf }
+            l.face[ni] = face_of(fonts, s)
+            if s.wrap == .Pretty { unsupported(mut d, "text-wrap", "pretty") }
+        } else {
+            continue
+        }
+        let c = node.last
+        while c != NONE {
+            stack.push(c)
+            c = d.nodes[c.to_u64()].prev
+        }
+    }
+    // children with boxes, display: contents opened
+    let tmp: Vec<u32> = []
+    for i in 0..l.n {
+        if l.dsp[i] == .None || l.dsp[i] == .Contents { continue }
+        if d.nodes[i].kind != .Element { continue }
+        tmp.clear()
+        gather(l, d, i.to_u32(), mut tmp)
+        l.kid0[i] = l.kids.len().to_u32()
+        l.nkid[i] = tmp.len().to_u32()
+        for c in tmp {
+            l.kids.push(c)
+            l.pbox[c.to_u64()] = i.to_u32()
+        }
+    }
+    l.para_at = Vec.filled(l.kids.len() + 1, NONE)
+}
+
+priv fn gather(l: Lay, d: Doc, n: u32, mut out: Vec<u32>) {
+    let c = d.nodes[n.to_u64()].first
+    while c != NONE {
+        let ci = c.to_u64()
+        if l.dsp[ci] == .Contents {
+            gather(l, d, c, mut out)
+        } else if l.dsp[ci] != .None {
+            out.push(c)
+        }
+        c = d.nodes[ci].next
+    }
+}
+
+priv fn is_hidden_tag(t: str) -> bool {
+    t == "head" || t == "script" || t == "style" || t == "template" || t == "title" || t == "meta" || t == "link" || t == "noscript"
+}
+
+priv fn blockify(d: Display) -> Display {
+    match d {
+        .Inline => .Block,
+        .InlineBlock => .Block,
+        .InlineFlex => .Flex,
+        _ => d,
+    }
+}
+
+priv fn face_of(fonts: Fonts, s: Computed) -> u32 {
+    let f = fonts.find(s.family, s.weight, s.italic)
+    if f == NONE && fonts.faces.len() > 0 { 0 } else { f }
+}
+
+priv fn is_replaced(d: Doc, n: u32) -> bool {
+    let t = d.nodes[n.to_u64()].tag
+    t == "img" || t == "canvas" || t == "video" || t == "svg" || t == "iframe"
+}
+
+priv fn kid(l: Lay, n: u32, i: u32) -> u32 { l.kids[(l.kid0[n.to_u64()] + i).to_u64()] }
+
+priv fn is_oof(d: Doc, n: u32) -> bool {
+    if d.nodes[n.to_u64()].kind != .Element { return false }
+    let p = d.style[n.to_u64()].position
+    p == .Absolute || p == .Fixed
+}
+
+/// The node is laid out in a line, not as a block.
+priv fn is_inline_level(l: Lay, d: Doc, n: u32) -> bool {
+    let k = d.nodes[n.to_u64()].kind
+    if k == .Text { return true }
+    let ds = l.dsp[n.to_u64()]
+    ds == .Inline || ds == .InlineBlock || ds == .InlineFlex
+}
+
+/// A text node holds only white space that collapses away.
+priv fn is_blank_text(l: Lay, d: Doc, n: u32) -> bool {
+    let nd = d.nodes[n.to_u64()]
+    if nd.kind != .Text { return false }
+    let p = l.pbox[n.to_u64()]
+    let sp = if p == NONE { Space.Normal } else { d.style[style_node(d, n).to_u64()].space }
+    if sp == .Pre || sp == .PreWrap { return nd.text.len() == 0 }
+    for i in 0..nd.text.len() {
+        let c = nd.text.byte(i)
+        if !(c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 12) { return false }
+        if sp == .PreLine && c == '\n' { return false }
+    }
+    true
+}
+
+/// The element whose style a node uses: itself, or the parent element of a text node.
+priv fn style_node(d: Doc, n: u32) -> u32 {
+    if d.nodes[n.to_u64()].kind == .Text { d.nodes[n.to_u64()].parent } else { n }
+}
+
+// ---------------------------------------------------------------- boxes
+
+/// Border, padding and margins of a box, in lu.
+@derive(Copy)
+priv struct Edges { bt: i64, br: i64, bb: i64, bl: i64, pt: i64, pr: i64, pb: i64, pl: i64 }
+
+priv fn edges(s: Computed, cbw: i64) -> Edges {
+    Edges {
+        bt: border_lu(s.border.t), br: border_lu(s.border.r), bb: border_lu(s.border.b), bl: border_lu(s.border.l),
+        pt: std.num.max(len_or0(s.pt, cbw), 0), pr: std.num.max(len_or0(s.pr, cbw), 0),
+        pb: std.num.max(len_or0(s.pb, cbw), 0), pl: std.num.max(len_or0(s.pl, cbw), 0),
+    }
+}
+priv fn border_lu(v: f64) -> i64 {
+    if v <= 0.0 { 0 } else if v < 1.0 { LU } else { lu(std.f64.floor(v)) }
+}
+priv fn ew(e: Edges) -> i64 { e.bl + e.br + e.pl + e.pr }
+priv fn eh(e: Edges) -> i64 { e.bt + e.bb + e.pt + e.pb }
+
+/// A width property as a border box size, UNSET for auto.
+priv fn width_prop(s: Computed, v: Len, cbw: i64, e: Edges) -> i64 {
+    let r = len_of(v, cbw)
+    if r == UNSET { return UNSET }
+    if s.border_box { std.num.max(r, ew(e)) } else { std.num.max(r, 0) + ew(e) }
+}
+priv fn height_prop(s: Computed, v: Len, cbh: i64, e: Edges) -> i64 {
+    let r = len_of(v, cbh)
+    if r == UNSET { return UNSET }
+    if s.border_box { std.num.max(r, eh(e)) } else { std.num.max(r, 0) + eh(e) }
+}
+/// min and max of width as border box sizes: (min, max), max UNSET for none.
+priv fn wlimits(s: Computed, cbw: i64, e: Edges) -> (i64, i64) {
+    let lo = width_prop(s, s.min_w, cbw, e)
+    let hi = width_prop(s, s.max_w, cbw, e)
+    (if lo == UNSET { ew(e) } else { lo }, hi)
+}
+priv fn hlimits(s: Computed, cbh: i64, e: Edges) -> (i64, i64) {
+    let lo = height_prop(s, s.min_h, cbh, e)
+    let hi = height_prop(s, s.max_h, cbh, e)
+    (if lo == UNSET { eh(e) } else { lo }, hi)
+}
+
+/// The box starts a new block formatting context by itself.
+priv fn own_bfc(l: Lay, s: Computed, n: u32) -> bool {
+    let ds = l.dsp[n.to_u64()]
+    if ds == .InlineBlock || ds == .Flex || ds == .InlineFlex { return true }
+    if s.position == .Absolute || s.position == .Fixed { return true }
+    scrolls(s)
+}
+priv fn scrolls(s: Computed) -> bool {
+    let ox = s.overflow_x
+    let oy = s.overflow_y
+    ox == .Hidden || ox == .Scroll || ox == .Auto || oy == .Hidden || oy == .Scroll || oy == .Auto
+}
+
+/// Natural size of a replaced element in lu, (w, h); 0 when unknown (canvas 300 x 150).
+priv fn natural(d: Doc, n: u32) -> (i64, i64) {
+    let nd = d.nodes[n.to_u64()]
+    if nd.pic_w > 0.0 && nd.pic_h > 0.0 { return (lu(nd.pic_w), lu(nd.pic_h)) }
+    if nd.tag == "canvas" {
+        let cw = attr_num(d, n, "width", 300.0)
+        let ch = attr_num(d, n, "height", 150.0)
+        return (lu(cw), lu(ch))
+    }
+    if nd.tag == "svg" || nd.tag == "iframe" || nd.tag == "video" { return (lu(300.0), lu(150.0)) }
+    let aw = attr_num(d, n, "width", 0.0)
+    let ah = attr_num(d, n, "height", 0.0)
+    (lu(aw), lu(ah))
+}
+priv fn attr_num(d: Doc, n: u32, name: str, dflt: f64) -> f64 {
+    if d.attr(n, name) is .Some(v) {
+        std.num.parse_f64(v.trim()) ?? dflt
+    } else { dflt }
+}
+
+/// Size of a replaced element's border box from its style, natural size and ratio. cbh UNSET when indefinite.
+priv fn replaced_size(d: Doc, n: u32, s: Computed, cbw: i64, cbh: i64, e: Edges, fw: i64, fh: i64) -> (i64, i64) {
+    let nat = natural(d, n)
+    let (nw, nh) = nat
+    let w = if fw != UNSET { fw } else { width_prop(s, s.w, cbw, e) }
+    let h = if fh != UNSET { fh } else { height_prop(s, s.h, cbh, e) }
+    let (wlo, whi) = wlimits(s, cbw, e)
+    let (hlo, hhi) = hlimits(s, cbh, e)
+    if w != UNSET && h != UNSET { return (clamp_lu(w, wlo, whi), clamp_lu(h, hlo, hhi)) }
+    if w != UNSET {
+        let cw = clamp_lu(w, wlo, whi) - ew(e)
+        let ch = if nw > 0 { (cw.to_f64() * nh.to_f64() / nw.to_f64()).to_i64() } else { nh }
+        return (cw + ew(e), clamp_lu(ch + eh(e), hlo, hhi))
+    }
+    if h != UNSET {
+        let ch = clamp_lu(h, hlo, hhi) - eh(e)
+        let cw = if nh > 0 { (ch.to_f64() * nw.to_f64() / nh.to_f64()).to_i64() } else { nw }
+        return (clamp_lu(cw + ew(e), wlo, whi), ch + eh(e))
+    }
+    (clamp_lu(nw + ew(e), wlo, whi), clamp_lu(nh + eh(e), hlo, hhi))
+}
+
+/// Lays out box `n`: its size, its margins, and everything inside, relative to its border box.
+priv fn lay_box(mut l: Lay, mut d: Doc, mut f: Fonts, n: u32, c: Cons) {
+    let ni = n.to_u64()
+    l.rgen[ni] += 1
+    let s = d.style[ni]
+    let e = edges(s, c.cbw)
+    let cbw0 = if c.cbw == UNSET { 0 } else { c.cbw }
+    let mt = len_of(s.mt, cbw0)
+    let mr = len_of(s.mr, cbw0)
+    let mb = len_of(s.mb, cbw0)
+    let ml = len_of(s.ml, cbw0)
+    l.mt[ni] = if mt == UNSET { 0 } else { mt }
+    l.mb[ni] = if mb == UNSET { 0 } else { mb }
+    l.ml[ni] = if ml == UNSET { 0 } else { ml }
+    l.mr[ni] = if mr == UNSET { 0 } else { mr }
+    l.base[ni] = UNSET
+    l.lbase[ni] = UNSET
+    l.thru[ni] = false
+    if is_replaced(d, n) {
+        let sz = replaced_size(d, n, s, c.cbw, c.cbh, e, c.fixed_w, c.fixed_h)
+        l.w[ni] = sz.0
+        l.h[ni] = sz.1
+        l.ct[ni] = strut_add(Strut {}, l.mt[ni])
+        l.cb[ni] = strut_add(Strut {}, l.mb[ni])
+        return
+    }
+    // width
+    let (wlo, whi) = wlimits(s, c.cbw, e)
+    let w = if c.fixed_w != UNSET { c.fixed_w } else {
+        let sw = width_prop(s, s.w, c.cbw, e)
+        let raw = if sw != UNSET { sw } else if c.shrink {
+            let (imn, imx) = intrinsic(mut l, mut d, mut f, n)
+            let avail = cbw0 - l.ml[ni] - l.mr[ni]
+            std.num.min(std.num.max(imn, avail), imx)
+        } else { cbw0 - l.ml[ni] - l.mr[ni] }
+        clamp_lu(raw, wlo, whi)
+    }
+    let w = std.num.max(w, ew(e))
+    l.w[ni] = w
+    let cw = std.num.max(w - ew(e), 0)
+    // height, when known before the content
+    let (hlo, hhi) = hlimits(s, c.cbh, e)
+    let hset = if c.fixed_h != UNSET { c.fixed_h } else {
+        let sh = height_prop(s, s.h, c.cbh, e)
+        if sh == UNSET { UNSET } else { clamp_lu(sh, hlo, hhi) }
+    }
+    let ch = if hset == UNSET { UNSET } else { std.num.max(hset - eh(e), 0) }
+    let bfc = c.bfc || own_bfc(l, s, n)
+    let ds = l.dsp[ni]
+    let content_h: i64 = 0
+    if ds == .Flex || ds == .InlineFlex {
+        let lo = std.num.max(hlo - eh(e), 0)
+        let hi = if hhi == UNSET { UNSET } else { std.num.max(hhi - eh(e), 0) }
+        content_h = lay_flex(mut l, mut d, mut f, n, e, cw, ch, lo, hi)
+        l.ct[ni] = strut_add(Strut {}, l.mt[ni])
+        l.cb[ni] = strut_add(Strut {}, l.mb[ni])
+    } else {
+        content_h = lay_flow(mut l, mut d, mut f, n, e, cw, ch, bfc, hset == UNSET && (hlo <= eh(e)))
+    }
+    let h = if hset != UNSET { hset } else { clamp_lu(content_h + eh(e), hlo, hhi) }
+    l.h[ni] = std.num.max(h, eh(e))
+    if l.thru[ni] && l.h[ni] != 0 { l.thru[ni] = false }
+    if scrolls(s) && (ds == .InlineBlock) { l.lbase[ni] = UNSET }
+    place_oofs(mut l, mut d, mut f, n)
+}
+
+/// Lays out the children of a block container: blocks with margin collapsing, or lines. Returns the content height.
+priv fn lay_flow(mut l: Lay, mut d: Doc, mut f: Fonts, n: u32, e: Edges, cw: i64, ch: i64, bfc: bool, auto_h: bool) -> i64 {
+    let ni = n.to_u64()
+    let nk = l.nkid[ni]
+    let any_block = false
+    for i in 0..nk {
+        let k = kid(l, n, i)
+        if !is_oof(d, k) && !is_inline_level(l, d, k) { any_block = true }
+    }
+    let x0 = e.bl + e.pl
+    let y0 = e.bt + e.pt
+    let top_adj = !bfc && e.bt == 0 && e.pt == 0
+    let bot_adj = !bfc && e.bb == 0 && e.pb == 0 && auto_h
+    let own_top = strut_add(Strut {}, l.mt[ni])
+    l.ct[ni] = own_top
+    if !any_block {
+        let hh = lay_inline(mut l, mut d, mut f, n, n, l.kid0[ni], nk, x0, y0, cw, ch)
+        if hh == 0 && top_adj && bot_adj && no_lines(l, d, n) {
+            // empty: the margins collapse through
+            l.thru[ni] = true
+            l.ct[ni] = own_top
+            l.cb[ni] = strut_add(Strut {}, l.mb[ni])
+        } else {
+            l.ct[ni] = own_top
+            l.cb[ni] = strut_add(Strut {}, l.mb[ni])
+        }
+        return hh
+    }
+    let y = y0
+    let st = Strut {}
+    let placed = false
+    let first_base: i64 = UNSET
+    let last_base: i64 = UNSET
+    let i: u32 = 0
+    while i < nk {
+        let k = kid(l, n, i)
+        let ki = k.to_u64()
+        if is_oof(d, k) {
+            l.sx[ki] = x0
+            l.sy[ki] = y + (if top_adj && !placed { 0 } else { strut_v(st) })
+            l.sref[ki] = n
+            add_oof(mut l, k)
+            i += 1
+            continue
+        }
+        if is_inline_level(l, d, k) {
+            // an anonymous block of the inline children in a row
+            let j = i
+            while j < nk && (is_inline_level(l, d, kid(l, n, j)) || is_oof(d, kid(l, n, j))) { j += 1 }
+            let blank = true
+            for q in i..j {
+                let kq = kid(l, n, q)
+                if !is_blank_text(l, d, kq) && !is_oof(d, kq) { blank = false }
+            }
+            if blank {
+                for q in i..j {
+                    let kq = kid(l, n, q)
+                    if is_oof(d, kq) {
+                        let qi = kq.to_u64()
+                        l.sx[qi] = x0
+                        l.sy[qi] = y + (if top_adj && !placed { 0 } else { strut_v(st) })
+                        l.sref[qi] = n
+                        add_oof(mut l, kq)
+                    }
+                }
+                i = j
+                continue
+            }
+            let yk = if top_adj && !placed { y } else { y + strut_v(st) }
+            if top_adj && !placed { l.ct[ni] = strut_join(own_top, st) }
+            let fb0 = l.base[ni]
+            let hh = lay_inline(mut l, mut d, mut f, n, n, l.kid0[ni] + i, j - i, x0, yk, cw, ch)
+            if first_base == UNSET && l.base[ni] != UNSET && l.base[ni] != fb0 { first_base = l.base[ni] }
+            if l.lbase[ni] != UNSET { last_base = l.lbase[ni] }
+            y = yk + hh
+            st = Strut {}
+            placed = true
+            i = j
+            continue
+        }
+        let ks = d.style[ki]
+        let cc = Cons { cbw: cw, cbh: ch }
+        lay_box(mut l, mut d, mut f, k, cc)
+        // horizontal place, auto margins
+        let free = cw - l.w[ki] - l.ml[ki] - l.mr[ki]
+        let mla = is_auto(ks.ml)
+        let mra = is_auto(ks.mr)
+        let xk = if mla && mra { x0 + std.num.max(free / 2, 0) } else if mla { x0 + std.num.max(free, 0) + l.mr[ki] * 0 } else { x0 + l.ml[ki] }
+        let kt = l.ct[ki]
+        let kb = l.cb[ki]
+        if l.thru[ki] {
+            st = strut_join(st, kt)
+            st = strut_join(st, kb)
+            l.x[ki] = xk
+            l.y[ki] = if top_adj && !placed { y } else { y + strut_v(strut_join(st, kt)) }
+            l.rf[ki] = n
+            rel_offset(mut l, d, k, cw, ch)
+            i += 1
+            continue
+        }
+        st = strut_join(st, kt)
+        let yk = if top_adj && !placed {
+            l.ct[ni] = strut_join(own_top, st)
+            y
+        } else { y + strut_v(st) }
+        l.x[ki] = xk
+        l.y[ki] = yk
+        l.rf[ki] = n
+        if l.base[ki] != UNSET && first_base == UNSET { first_base = yk + l.base[ki] }
+        if l.lbase[ki] != UNSET { last_base = yk + l.lbase[ki] }
+        rel_offset(mut l, d, k, cw, ch)
+        y = yk + l.h[ki]
+        st = kb
+        placed = true
+        i += 1
+    }
+    if !placed { l.ct[ni] = own_top }
+    l.base[ni] = first_base
+    l.lbase[ni] = last_base
+    if !placed && top_adj && bot_adj {
+        l.thru[ni] = true
+        l.ct[ni] = strut_join(own_top, st)
+        l.cb[ni] = strut_add(Strut {}, l.mb[ni])
+        return 0
+    }
+    if bot_adj {
+        l.cb[ni] = strut_join(strut_add(Strut {}, l.mb[ni]), st)
+        y - y0
+    } else {
+        l.cb[ni] = strut_add(Strut {}, l.mb[ni])
+        y + strut_v(st) - y0
+    }
+}
+
+/// The block has no line with content (its last inline layout gave none).
+priv fn no_lines(l: Lay, d: Doc, n: u32) -> bool { l.base[n.to_u64()] == UNSET }
+
+priv fn add_oof(mut l: Lay, k: u32) {
+    if !l.pend[k.to_u64()] {
+        l.pend[k.to_u64()] = true
+        l.oof.push(k)
+    }
+}
+
+/// Moves a relatively positioned box by its insets. cbw, cbh: its containing block.
+priv fn rel_offset(mut l: Lay, d: Doc, n: u32, cbw: i64, cbh: i64) {
+    let ni = n.to_u64()
+    let s = d.style[ni]
+    if s.position != .Relative { return }
+    let (dx, dy) = rel_shift(s, cbw, cbh)
+    l.x[ni] = l.x[ni] + dx
+    l.y[ni] = l.y[ni] + dy
+}
+priv fn rel_shift(s: Computed, cbw: i64, cbh: i64) -> (i64, i64) {
+    let le = len_of(s.left, cbw)
+    let ri = len_of(s.right, cbw)
+    let to = len_of(s.top, cbh)
+    let bo = len_of(s.bottom, cbh)
+    let dx = if le != UNSET { le } else if ri != UNSET { -ri } else { 0 }
+    let dy = if to != UNSET { to } else if bo != UNSET { -bo } else { 0 }
+    (dx, dy)
+}
+
+// ---------------------------------------------------------------- out of flow
+
+/// Lays out the absolutely positioned boxes whose containing block is `cb` (NONE: the viewport), now that its size is known.
+priv fn place_oofs(mut l: Lay, mut d: Doc, mut f: Fonts, cb: u32) {
+    if l.oof.len() == 0 { return }
+    let i: u64 = 0
+    while i < l.oof.len() {
+        let k = l.oof[i]
+        let ki = k.to_u64()
+        let fixed = d.style[ki].position == .Fixed
+        let pb = l.pbox[ki]
+        let my_cb = if pb == NONE { NONE } else if fixed { l.fcb[pb.to_u64()] } else { l.acb[pb.to_u64()] }
+        if my_cb != cb {
+            i += 1
+            continue
+        }
+        l.oof.swap_remove(i) ?? 0
+        l.pend[ki] = false
+        lay_oof(mut l, mut d, mut f, k, cb)
+    }
+}
+
+/// Places one absolutely positioned box in its containing block (CSS 2 10.3.7 and 10.6.4).
+priv fn lay_oof(mut l: Lay, mut d: Doc, mut f: Fonts, n: u32, cb: u32) {
+    let ni = n.to_u64()
+    // the padding box of the containing block, relative to its border box
+    let cbx: i64 = 0
+    let cby: i64 = 0
+    let cbw = l.vw
+    let cbh = l.vh
+    if cb != NONE {
+        let ci = cb.to_u64()
+        let ce = edges(d.style[ci], 0)
+        cbx = ce.bl
+        cby = ce.bt
+        cbw = l.w[ci] - ce.bl - ce.br
+        cbh = l.h[ci] - ce.bt - ce.bb
+        if d.nodes[ci].kind == .Element && l.dsp[ci] == .Inline {
+            unsupported(mut d, "containing block", "inline element")
+        }
+    }
+    // static position relative to the containing block's border box
+    let (stx, sty) = static_pos(l, n, cb)
+    let s = d.style[ni]
+    let e = edges(s, cbw)
+    let left = len_of(s.left, cbw)
+    let right = len_of(s.right, cbw)
+    let top = len_of(s.top, cbh)
+    let bottom = len_of(s.bottom, cbh)
+    let mla = is_auto(s.ml)
+    let mra = is_auto(s.mr)
+    let mta = is_auto(s.mt)
+    let mba = is_auto(s.mb)
+    let ml = len_or0(s.ml, cbw)
+    let mr = len_or0(s.mr, cbw)
+    let mt = len_or0(s.mt, cbw)
+    let mb = len_or0(s.mb, cbw)
+    let repl = is_replaced(d, n)
+    // width
+    let (wlo, whi) = wlimits(s, cbw, e)
+    let sw = width_prop(s, s.w, cbw, e)
+    let w: i64 = 0
+    if repl {
+        let rs = replaced_size(d, n, s, cbw, cbh, e, UNSET, UNSET)
+        w = rs.0
+    } else if sw != UNSET {
+        w = clamp_lu(sw, wlo, whi)
+    } else if left != UNSET && right != UNSET {
+        w = clamp_lu(cbw - left - right - ml - mr, wlo, whi)
+    } else {
+        let (imn, imx) = intrinsic(mut l, mut d, mut f, n)
+        let avail = cbw - (if left == UNSET { 0 } else { left }) - (if right == UNSET { 0 } else { right }) - ml - mr
+        w = clamp_lu(std.num.min(std.num.max(imn, avail), imx), wlo, whi)
+    }
+    w = std.num.max(w, ew(e))
+    // horizontal place
+    if left == UNSET && right == UNSET { left = stx - cbx - ml }
+    if left == UNSET {
+        left = cbw - right - ml - mr - w
+    } else if right != UNSET && (mla || mra) {
+        let free = cbw - left - right - w - ml - mr
+        if mla && mra {
+            if free >= 0 { ml = free / 2 } else { mr = mr + free }
+        } else if mla { ml = free } else {}
+    }
+    // height
+    let (hlo, hhi) = hlimits(s, cbh, e)
+    let sh = height_prop(s, s.h, cbh, e)
+    let h: i64 = UNSET
+    if repl {
+        let rs = replaced_size(d, n, s, cbw, cbh, e, w, UNSET)
+        h = rs.1
+    } else if sh != UNSET {
+        h = clamp_lu(sh, hlo, hhi)
+    } else if top != UNSET && bottom != UNSET {
+        h = clamp_lu(cbh - top - bottom - mt - mb, hlo, hhi)
+    }
+    let c = Cons { cbw, cbh, fixed_w: w, fixed_h: h, bfc: true, stretch_h: true }
+    lay_box(mut l, mut d, mut f, n, c)
+    let hh = l.h[ni]
+    if top == UNSET && bottom == UNSET { top = sty - cby - mt }
+    if top == UNSET {
+        top = cbh - bottom - mt - mb - hh
+    } else if bottom != UNSET && h != UNSET && (mta || mba) {
+        let free = cbh - top - bottom - hh - mt - mb
+        if mta && mba { mt = free / 2 } else if mta { mt = free } else {}
+    }
+    l.ml[ni] = ml
+    l.mr[ni] = mr
+    l.mt[ni] = mt
+    l.mb[ni] = mb
+    l.x[ni] = cbx + left + ml
+    l.y[ni] = cby + top + mt
+    l.rf[ni] = cb
+}
+
+/// The static position of an out of flow box, relative to the border box of `cb`.
+priv fn static_pos(l: Lay, n: u32, cb: u32) -> (i64, i64) {
+    let ni = n.to_u64()
+    let x = l.sx[ni]
+    let y = l.sy[ni]
+    let r = l.sref[ni]
+    while r != cb && r != NONE && r != UNLAID {
+        let ri = r.to_u64()
+        x += l.x[ri]
+        y += l.y[ri]
+        r = l.rf[ri]
+    }
+    (x, y)
+}
+
+// ---------------------------------------------------------------- the end
+
+/// Turns the relative places into page coordinates and fills d.area and d.runs.
+priv fn finish(mut l: Lay, mut d: Doc) {
+    let n = l.n
+    let ax: Vec<i64> = Vec.filled(n, 0)
+    let ay: Vec<i64> = Vec.filled(n, 0)
+    d.area = Vec.filled(n, Area {})
+    // nodes by document order so that every ref comes before
+    let byord: Vec<u32> = Vec.filled(n, NONE)
+    for i in 0..n { byord[l.order[i].to_u64()] = i.to_u32() }
+    for o in 0..n {
+        let i = byord[o]
+        if i == NONE { continue }
+        let ii = i.to_u64()
+        let r = l.rf[ii]
+        if r == UNLAID || l.dsp[ii] == .None { continue }
+        let px0 = if r == NONE { 0 } else { ax[r.to_u64()] }
+        let py0 = if r == NONE { 0 } else { ay[r.to_u64()] }
+        ax[ii] = px0 + l.x[ii]
+        ay[ii] = py0 + l.y[ii]
+        d.area[ii] = Area { x: px(ax[ii]), y: px(ay[ii]), w: px(l.w[ii]), h: px(l.h[ii]), there: true }
+    }
+    emit_runs(mut l, mut d, ax, ay)
+}
+
+priv fn emit_runs(mut l: Lay, mut d: Doc, ax: Vec<i64>, ay: Vec<i64>) {
+    let live: Vec<u64> = []
+    for i in 0..l.runs.len() {
+        let r = l.runs[i]
+        if r.gen == l.rgen[r.owner.to_u64()] && l.rf[r.owner.to_u64()] != UNLAID { live.push(i) }
+    }
+    live.sort_by { a, b =>
+        let ra = l.order[l.runs[a].node.to_u64()]
+        let rb = l.order[l.runs[b].node.to_u64()]
+        if ra != rb { ra.cmp(rb) } else { a.cmp(b) }
+    }
+    d.runs = Vec.with_capacity(live.len())
+    for i in live {
+        let r = l.runs[i]
+        let oi = r.owner.to_u64()
+        let ox = ax[oi]
+        let oy = ay[oi]
+        d.runs.push(Run { node: r.node, text: r.text.clone(), x: px(ox + r.x), baseline: px(oy + r.base), w: px(r.w), top: px(oy + r.top), h: px(r.h) })
+    }
+}
+
+/// finish for layout_part: the element's own box keeps its place (x0, y0).
+priv fn finish_part(mut l: Lay, mut d: Doc, top: u32, x0: f64, y0: f64) {
+    let n = l.n
+    let ax: Vec<i64> = Vec.filled(n, 0)
+    let ay: Vec<i64> = Vec.filled(n, 0)
+    let byord: Vec<u32> = Vec.filled(n, NONE)
+    for i in 0..n { byord[l.order[i].to_u64()] = i.to_u32() }
+    let ti = top.to_u64()
+    ax[ti] = lu_round(x0)
+    ay[ti] = lu_round(y0)
+    for o in 0..n {
+        let i = byord[o]
+        if i == NONE || i == top { continue }
+        let ii = i.to_u64()
+        let r = l.rf[ii]
+        if r == UNLAID || r == NONE || l.dsp[ii] == .None { continue }
+        ax[ii] = ax[r.to_u64()] + l.x[ii]
+        ay[ii] = ay[r.to_u64()] + l.y[ii]
+        d.area[ii] = Area { x: px(ax[ii]), y: px(ay[ii]), w: px(l.w[ii]), h: px(l.h[ii]), there: true }
+    }
+    emit_runs(mut l, mut d, ax, ay)
+}
+
+// ---------------------------------------------------------------- what scripts ask
+
+/// Element.offsetHeight: the border box height rounded to whole pixels (this matches all 3,298 gold boxes;
+/// snapping at the element's offset does not).
+pub fn offset_height(d: Doc, n: u32) -> f64 {
+    if n.to_u64() >= d.area.len() || !d.area[n.to_u64()].there || is_br(d, n) { return 0.0 }
+    px(round_px(lu_round(d.area[n.to_u64()].h)))
+}
+
+/// Element.offsetWidth.
+pub fn offset_width(d: Doc, n: u32) -> f64 {
+    if n.to_u64() >= d.area.len() || !d.area[n.to_u64()].there || is_br(d, n) { return 0.0 }
+    px(round_px(lu_round(d.area[n.to_u64()].w)))
+}
+
+/// lu rounded to whole pixels, halves up.
+priv fn round_px(v: i64) -> i64 {
+    let t = v + LU / 2
+    (if t >= 0 { t / LU } else { -((-t + LU - 1) / LU) }) * LU
+}
+
+priv fn is_br(d: Doc, n: u32) -> bool { d.nodes[n.to_u64()].kind == .Element && d.nodes[n.to_u64()].tag == "br" }
+
+/// Element.clientWidth: the padding box width without a scroll bar, snapped to whole pixels.
+pub fn client_width(d: Doc, n: u32) -> f64 {
+    if n.to_u64() >= d.area.len() || !d.area[n.to_u64()].there { return 0.0 }
+    let s = d.style[n.to_u64()]
+    if d.nodes[n.to_u64()].kind != .Element { return 0.0 }
+    let ds = s.display
+    if ds == .Inline && !is_replaced(d, n) { return 0.0 }
+    let a = d.area[n.to_u64()]
+    let inner = lu_round(a.w) - border_lu(s.border.l) - border_lu(s.border.r)
+    std.f64.round(px(inner))
+}
+
+/// Element.clientHeight.
+pub fn client_height(d: Doc, n: u32) -> f64 {
+    if n.to_u64() >= d.area.len() || !d.area[n.to_u64()].there { return 0.0 }
+    let s = d.style[n.to_u64()]
+    if d.nodes[n.to_u64()].kind != .Element { return 0.0 }
+    if s.display == .Inline && !is_replaced(d, n) { return 0.0 }
+    let a = d.area[n.to_u64()]
+    let inner = lu_round(a.h) - border_lu(s.border.t) - border_lu(s.border.b)
+    std.f64.round(px(inner))
+}
+
+/// Element.scrollWidth: the width of the padding box or of what overflows it to the right, whichever is larger.
+pub fn scroll_width(d: Doc, n: u32) -> f64 {
+    if n.to_u64() >= d.area.len() || !d.area[n.to_u64()].there { return 0.0 }
+    let s = d.style[n.to_u64()]
+    if d.nodes[n.to_u64()].kind != .Element || (s.display == .Inline && !is_replaced(d, n)) { return 0.0 }
+    let a = d.area[n.to_u64()]
+    let left = a.x + border_px(s.border.l)
+    let right = std.f64.max(a.x + a.w - border_px(s.border.r), left)
+    let pad_r = px(len_or0(s.pr, lu(a.w)))
+    let far = right
+    // descendants that this box contains (not those of an inner scroll container)
+    let k = d.nodes[n.to_u64()].first
+    let stack: Vec<u32> = []
+    while k != NONE {
+        stack.push(k)
+        k = d.nodes[k.to_u64()].next
+    }
+    while stack.len() > 0 {
+        let c = stack.pop() ?? NONE
+        let ci = c.to_u64()
+        if ci < d.area.len() && d.area[ci].there {
+            let ca = d.area[ci]
+            let extra = if d.nodes[ci].kind == .Element && d.style[ci].display != .Inline { px(len_or0(d.style[ci].mr, 0)) } else { 0.0 }
+            far = std.f64.max(far, ca.x + ca.w + extra + (if d.nodes[ci].kind == .Element && d.style[ci].display != .Inline { pad_r } else { 0.0 }) * 0.0)
+            if d.nodes[ci].kind == .Element && d.style[ci].clips_x { continue }
+        }
+        let g = d.nodes[ci].first
+        while g != NONE {
+            stack.push(g)
+            g = d.nodes[g.to_u64()].next
+        }
+    }
+    for r in d.runs {
+        if inside(d, r.node, n) && r.node != n { far = std.f64.max(far, r.x + r.w) }
+    }
+    std.f64.round(far - left)
+}
+priv fn border_px(v: f64) -> f64 { px(border_lu(v)) }

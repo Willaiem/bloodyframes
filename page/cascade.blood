@@ -1,0 +1,1073 @@
+namespace page
+
+// The cascade: browser defaults, rules indexed by id, class and tag, specificity and order, !important, inline declarations,
+// inheritance, var(), computed values, and restyle of one element after a script changed its inline style.
+
+/// One selector of a rule, ready to match. `order` is its place among all entries; its declarations are ldecls[d0..d1].
+pub struct KEntry { pub sel: SelComplex, pub spec: u32, pub d0: u32, pub d1: u32, pub ua: bool, pub pseudo: u8 }
+
+/// The rules of all sheets, indexed, and what the cascade keeps per node.
+pub struct Styles {
+    pub ready: bool = false
+    /// texts of the sheets the index was built from, to see when they change
+    pub built_from: Vec<str> = []
+    pub built_w: f64 = 0.0, pub built_h: f64 = 0.0
+    pub entries: Vec<KEntry> = []
+    pub ldecls: Vec<LDecl> = []
+    pub by_id: Map<str, Vec<u32>> = Map.new()
+    pub by_class: Map<str, Vec<u32>> = Map.new()
+    pub by_tag: Map<str, Vec<u32>> = Map.new()
+    pub any: Vec<u32> = []
+    /// @font-face and @keyframes of all sheets, in order
+    pub fonts: Vec<FontRule> = []
+    pub keyframes: Vec<Keyframes> = []
+    /// per node: the matched entries, in cascade order, are matched[m_start[n] .. m_start[n] + m_len[n]]
+    pub m_start: Vec<u32> = [], pub m_len: Vec<u32> = []
+    pub matched: Vec<u32> = []
+    /// per node: its custom properties, an index into var_sets or NONE
+    pub vars: Vec<u32> = []
+    pub var_sets: Vec<Vec<Attr>> = []
+    /// per node: hashes of the inline declarations seen last (name, value), for restyle
+    pub inl_prev: Vec<Vec<u64>> = []
+    pub root_size: f64 = 16.0
+    pub sc: KScratch = KScratch {}
+}
+
+/// Buffers that the cascade reuses.
+pub struct KScratch {
+    pub toks: Vec<Tok> = []
+    pub toks2: Vec<Tok> = []
+    pub cand: Vec<u32> = []
+    pub keys: Vec<u64> = []
+    pub exp: Vec<LDecl> = []
+    pub cur: Vec<u64> = []
+    pub props: Vec<u16> = []
+}
+
+/// The styles a browser gives elements before any sheet.
+pub const UA_CSS: str = """
+html, address, blockquote, body, center, dialog, div, figure, figcaption, footer, form, header, hr, legend, listing, main, p, plaintext, pre, search, xmp,
+article, aside, h1, h2, h3, h4, h5, h6, hgroup, nav, section, dir, dd, dl, dt, menu, ol, ul, fieldset, details, summary, optgroup { display: block }
+head, link, meta, script, style, title, base, basefont, datalist, noembed, noframes, param, rp, template, area, [hidden], dialog:not([open]) { display: none }
+li { display: list-item }
+table { display: table; box-sizing: border-box; border-spacing: 2px; border-color: gray; text-indent: initial }
+thead { display: table-header-group; vertical-align: middle }
+tbody { display: table-row-group; vertical-align: middle }
+tfoot { display: table-footer-group; vertical-align: middle }
+tr { display: table-row; vertical-align: inherit }
+td, th { display: table-cell; vertical-align: inherit; padding: 1px }
+th { font-weight: bold; text-align: -webkit-center }
+caption { display: table-caption; text-align: -webkit-center }
+col { display: table-column }
+colgroup { display: table-column-group }
+body { margin: 8px }
+h1 { font-size: 2em; margin-top: 0.67em; margin-bottom: 0.67em; font-weight: bold }
+h2 { font-size: 1.5em; margin-top: 0.83em; margin-bottom: 0.83em; font-weight: bold }
+h3 { font-size: 1.17em; margin-top: 1em; margin-bottom: 1em; font-weight: bold }
+h4 { margin-top: 1.33em; margin-bottom: 1.33em; font-weight: bold }
+h5 { font-size: 0.83em; margin-top: 1.67em; margin-bottom: 1.67em; font-weight: bold }
+h6 { font-size: 0.67em; margin-top: 2.33em; margin-bottom: 2.33em; font-weight: bold }
+p, dl, menu, dir { margin-top: 1em; margin-bottom: 1em }
+blockquote, figure { margin: 1em 40px }
+dd { margin-left: 40px }
+ul, ol, menu, dir { margin-top: 1em; margin-bottom: 1em; padding-left: 40px }
+ul ul, ol ul, ul ol, ol ol { margin-top: 0; margin-bottom: 0 }
+hr { color: gray; border-style: inset; border-width: 1px; margin: 0.5em auto; overflow: hidden }
+pre, xmp, listing, plaintext { font-family: monospace; white-space: pre; margin: 1em 0 }
+code, kbd, samp, tt { font-family: monospace }
+b, strong { font-weight: bolder }
+i, em, cite, var, dfn, address { font-style: italic }
+small { font-size: smaller }
+big { font-size: larger }
+sub { vertical-align: sub; font-size: smaller }
+sup { vertical-align: super; font-size: smaller }
+center { text-align: -webkit-center }
+mark { background-color: yellow; color: black }
+u, ins { text-decoration: underline }
+s, strike, del { text-decoration: line-through }
+a:any-link { color: #0000ee; text-decoration: underline; cursor: pointer }
+nobr { white-space: nowrap }
+wbr { white-space: normal }
+canvas, embed, iframe, img, input, object, video { overflow: clip }
+svg:not(:root) { overflow: hidden }
+iframe { border: 2px inset }
+button, input, select, textarea { display: inline-block; font-size: 13.3333px; font-family: system-ui; letter-spacing: normal; text-align: start; margin: 0 }
+textarea { white-space: pre-wrap }
+ruby { display: ruby }
+rt { display: ruby-text; font-size: 50% }
+"""
+
+/// Computes d.style for every node from the sheets and inline declarations.
+pub fn cascade(mut d: Doc) {
+    k_prepare(mut d)
+    let n = d.nodes.len()
+    let styles = std.mem.take(mut d.style)
+    styles.clear()
+    // text and other nodes keep the default
+    for _ in 0..n { styles.push(Computed {}) }
+    d.css.m_start = Vec.filled(n, 0)
+    d.css.m_len = Vec.filled(n, 0)
+    d.css.matched.clear()
+    d.css.vars = Vec.filled(n, NONE)
+    d.css.var_sets.clear()
+    if d.css.inl_prev.len() < n {
+        while d.css.inl_prev.len() < n { d.css.inl_prev.push([]) }
+    }
+    d.css.root_size = 16.0
+    let un = std.mem.take(mut d.unsupported)
+    let sc = std.mem.replace(mut d.css.sc, KScratch {})
+    let init = Computed {}
+    let x = d.root
+    let at = d.next_in(x, x)
+    while at != NONE {
+        let node = d.nodes[at.to_u64()]
+        if node.kind == .Element && node.in_template {
+            at = d.skip_in(at, x)
+            continue
+        }
+        if node.kind == .Element {
+            k_match(mut d, at, mut sc, mut un)
+            let p = node.parent
+            let fl = k_flex_parent(d, styles, at)
+            let c = if p != NONE && d.nodes[p.to_u64()].kind == .Element {
+                k_compute(mut d, at, styles[p.to_u64()], mut sc, mut un, fl)
+            } else {
+                k_compute(mut d, at, init, mut sc, mut un, fl)
+            }
+            if p == NONE || d.nodes[p.to_u64()].kind != .Element { d.css.root_size = c.size }
+            styles[at.to_u64()] = c
+            k_remember_inline(mut d, at, mut sc)
+        }
+        at = d.next_in(at, x)
+    }
+    d.style = styles
+    d.unsupported = un
+    d.css.sc = sc
+    d.style_dirty = false
+    d.layout_dirty = true
+}
+
+/// Brings one element up to date after its inline declarations changed (style.x = ..., setAttribute("style")).
+/// Sets layout_dirty only when something that layout reads changed; children are done only when an inherited value changed.
+pub fn restyle(mut d: Doc, n: u32) {
+    if d.style_dirty || n.to_u64() >= d.style.len() || n.to_u64() >= d.css.m_start.len() { return }
+    if d.nodes[n.to_u64()].kind != .Element || d.nodes[n.to_u64()].in_template { return }
+    let sc = std.mem.replace(mut d.css.sc, KScratch {})
+    // what changed since the last time: hashes of (name, value) pairs
+    k_inline_hashes(d, n, mut sc.cur)
+    let prev = std.mem.take(mut d.css.inl_prev[n.to_u64()])
+    if prev == sc.cur {
+        d.css.inl_prev[n.to_u64()] = prev
+        d.css.sc = sc
+        return
+    }
+    // the properties whose declarations differ
+    sc.props.clear()
+    let fast = k_changed_props(d, n, prev, sc.cur, mut sc.props)
+    d.css.inl_prev[n.to_u64()] = sc.cur.clone()
+    let un = std.mem.take(mut d.unsupported)
+    if fast {
+        let c = std.mem.replace(mut d.style[n.to_u64()], Computed {})
+        let p = k_parent_style(d, n)
+        for i in 0..sc.props.len() {
+            let prop = sc.props[i]
+            k_reset_prop(mut c, prop)
+            k_apply_filtered(d, n, mut c, p, prop, mut sc, mut un)
+        }
+        d.style[n.to_u64()] = c
+    } else {
+        k_restyle_slow(mut d, n, mut sc, mut un)
+    }
+    d.unsupported = un
+    d.css.sc = sc
+}
+
+/// The text that getComputedStyle gives in Chrome for the property (camelCase or CSS name). Lengths that Chrome
+/// resolves with layout (width, height, insets and margins in %, transform with %) are given as computed, not used.
+pub fn computed_text(d: Doc, node: u32, property: str) -> str {
+    if node.to_u64() >= d.style.len() || d.nodes[node.to_u64()].kind != .Element { return "" }
+    let name = css_name(property)
+    if name.starts_with("--") { return k_var_lookup(d, node, name) ?? "" }
+    let p = prop_id(name)
+    let c = d.style[node.to_u64()]
+    let flex_item = k_in_flex(d, node)
+    if p < P_COUNT { return computed_value_text(c, p, flex_item) }
+    k_shorthand_text(c, p, name, flex_item)
+}
+
+/// A property name as CSS writes it: camelCase to dashes, small letters.
+pub fn css_name(p: str) -> str {
+    let has_upper = false
+    for i in 0..p.len() {
+        let c = p.byte(i)
+        if c >= 'A' && c <= 'Z' { has_upper = true }
+    }
+    if !has_upper {
+        if p == "cssFloat" || p == "cssfloat" { return "float" }
+        return p.clone()
+    }
+    if p.starts_with("--") { return p.clone() }
+    if p == "cssFloat" { return "float" }
+    let b = std.bytes.Bytes.with_capacity(p.len() + 4)
+    if p.starts_with("webkit") || p.starts_with("Webkit") || p.starts_with("moz") || p.starts_with("Moz") { b.push_byte('-') }
+    for i in 0..p.len() {
+        let c = p.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            if i > 0 { b.push_byte('-') }
+            b.push_byte(c + 32)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() ?? ""
+}
+
+/// Every @font-face of the page's sheets, after a cascade.
+pub fn font_rules(d: Doc) -> Vec<FontRule> { d.css.fonts.clone() }
+
+/// The value of a custom property on an element (inherited ones included).
+pub fn k_var_lookup(d: Doc, n: u32, name: str) -> Option<str> {
+    if n.to_u64() >= d.css.vars.len() { return .None }
+    let set = d.css.vars[n.to_u64()]
+    if set == NONE { return .None }
+    let vs = d.css.var_sets[set.to_u64()]
+    let k = vs.len()
+    while k > 0 {
+        k -= 1
+        if vs[k].name == name { return .Some(vs[k].value.clone()) }
+    }
+    .None
+}
+
+// The index
+
+/// Reads the <style> sheets and builds the index when they or the viewport changed.
+priv fn k_prepare(mut d: Doc) {
+    // the sheets of <style> elements, in order, outside templates
+    let texts: Vec<str> = []
+    let x = d.root
+    let at = d.next_in(x, x)
+    while at != NONE {
+        let node = d.nodes[at.to_u64()]
+        if node.kind == .Element && node.in_template {
+            at = d.skip_in(at, x)
+            continue
+        }
+        if node.kind == .Element && node.tag == "style" {
+            let media = d.attr_view(at, "media").to_owned()
+            if media.is_empty() || media_ok(media, d.view_w, d.view_h) { texts.push(d.text_content(at)) }
+        }
+        if node.kind == .Element && node.tag == "link" && lower(d.attr_view(at, "rel").to_owned()).contains("stylesheet") {
+            let href = d.attr_view(at, "href").to_owned()
+            unsupported(mut d, "<link rel=stylesheet>", href)
+        }
+        at = d.next_in(at, x)
+    }
+    if d.css.ready && texts == d.css.built_from && d.css.built_w == d.view_w && d.css.built_h == d.view_h { return }
+    // parse what changed
+    let sheets: Vec<Sheet> = []
+    for t in texts {
+        let found = false
+        for s in d.sheets {
+            if !found && s.text == t {
+                sheets.push(s.clone())
+                found = true
+            }
+        }
+        if !found { sheets.push(parse_sheet(t)) }
+    }
+    d.sheets = sheets
+    d.css.built_from = texts
+    d.css.built_w = d.view_w
+    d.css.built_h = d.view_h
+    d.css.entries.clear()
+    d.css.ldecls.clear()
+    d.css.by_id = Map.new()
+    d.css.by_class = Map.new()
+    d.css.by_tag = Map.new()
+    d.css.any.clear()
+    d.css.fonts.clear()
+    d.css.keyframes.clear()
+    let un = std.mem.take(mut d.unsupported)
+    let ua = parse_sheet(UA_CSS)
+    k_index_sheet(mut d.css, ua, true, d.view_w, d.view_h, mut un)
+    let all = d.sheets.clone()
+    for s in all {
+        k_index_sheet(mut d.css, s, false, d.view_w, d.view_h, mut un)
+        for f in s.fonts { d.css.fonts.push(f.clone()) }
+        for k in s.keyframes {
+            let ok = true
+            for m in k.media {
+                if !media_ok(m, d.view_w, d.view_h) { ok = false }
+            }
+            if ok { d.css.keyframes.push(k.clone()) }
+        }
+        for u in s.imports { note_unsupported(mut un, "@import", u) }
+    }
+    d.unsupported = un
+    d.css.ready = true
+}
+
+priv fn k_index_sheet(mut st: Styles, s: Sheet, ua: bool, w: f64, h: f64, mut un: Vec<Attr>) {
+    let toks: Vec<Tok> = []
+    let probe = Computed {}
+    let throwaway: Vec<Attr> = []
+    for r in s.rules {
+        if r.selector.is_empty() {
+            // an at-rule kept for the record
+            if r.decls.len() > 0 {
+                let at = r.decls[0].name.clone()
+                if at != "@page" && at != "@charset" && at != "@namespace" && at != "@font-feature-values" && at != "@font-palette-values" { note_unsupported(mut un, at, r.decls[0].value) }
+            }
+            continue
+        }
+        let ok = true
+        for m in r.media {
+            if !media_ok(m, w, h) { ok = false }
+        }
+        if !ok { continue }
+        let list = parse_selector_list(r.selector) catch { BadSelector { .. } => continue }
+        let d0 = st.ldecls.len().to_u32()
+        for x in r.decls {
+            let start = st.ldecls.len()
+            if !expand_decl(x.name, x.value, x.important, mut st.ldecls, mut toks) { continue }
+            // drop longhands whose value is not valid (no var() in them)
+            let k = start
+            while k < st.ldecls.len() {
+                let ld = st.ldecls[k]
+                if ld.prop < P_COUNT && !v_has_var(ld.value) && !v_wide_kw(ld.value) {
+                    let pc = Computed {}
+                    if !apply_value(mut pc, probe, ld.prop, ld.value, VCtx {}, mut toks, mut throwaway) {
+                        let _ = try st.ldecls.remove(k)
+                        continue
+                    }
+                }
+                k += 1
+            }
+        }
+        let d1 = st.ldecls.len().to_u32()
+        for sel in move list {
+            let idx = st.entries.len().to_u32()
+            let last = sel.comps[sel.comps.len() - 1]
+            let pseudo = last.pseudo
+            // the key: id, else a class, else the tag of the last compound
+            let key_kind: u8 = 0
+            let key = ""
+            for part in last.parts {
+                match part {
+                    .Id(v) => if key_kind < 3 {
+                        key_kind = 3
+                        key = v.clone()
+                    }
+                    .Class(v) => if key_kind < 2 {
+                        key_kind = 2
+                        key = v.clone()
+                    }
+                    .Tag(v) => if key_kind < 1 {
+                        key_kind = 1
+                        key = v.clone()
+                    }
+                    _ => {}
+                }
+            }
+            let spec = sel.spec
+            st.entries.push(KEntry { sel: sel.clone(), spec, d0, d1, ua, pseudo })
+            if key_kind == 3 { k_bucket(mut st.by_id, key, idx) } else if key_kind == 2 { k_bucket(mut st.by_class, key, idx) } else if key_kind == 1 { k_bucket(mut st.by_tag, key, idx) } else { st.any.push(idx) }
+        }
+    }
+}
+
+priv fn k_bucket(mut m: Map<str, Vec<u32>>, key: str, idx: u32) {
+    if m.contains(key) {
+        let v = m.get(key) ?? []
+        v.push(idx)
+        m.insert(key.clone(), v)
+    } else {
+        m.insert(key.clone(), [idx])
+    }
+}
+
+/// Finds the entries that match an element and keeps them in cascade order.
+priv fn k_match(mut d: Doc, n: u32, mut sc: KScratch, mut un: Vec<Attr>) {
+    sc.cand.clear()
+    let i = n.to_u64()
+    let id = d.attr_view(n, "id").to_owned()
+    if !id.is_empty() {
+        if d.css.by_id.get_view(id) is .Some(v) {
+            for e in v { sc.cand.push(e) }
+        }
+    }
+    let cls = d.attr_view(n, "class").to_owned()
+    if !cls.is_empty() {
+        let s: u64 = 0
+        let k: u64 = 0
+        while k <= cls.len() {
+            if k == cls.len() || is_space(cls.byte(k)) {
+                if k > s {
+                    let word = cls[s..k].clone()
+                    if d.css.by_class.get_view(word) is .Some(v) {
+                        for e in v { sc.cand.push(e) }
+                    }
+                }
+                s = k + 1
+            }
+            k += 1
+        }
+    }
+    if d.css.by_tag.get_view(d.nodes[i].tag) is .Some(v) {
+        for e in v { sc.cand.push(e) }
+    }
+    for e in d.css.any { sc.cand.push(e) }
+    sc.keys.clear()
+    let last: u32 = NONE
+    sc.cand.sort()
+    for e in sc.cand {
+        if e == last { continue }
+        last = e
+        let en = d.css.entries[e.to_u64()]
+        if !match_complex(d, en.sel, n) { continue }
+        if en.pseudo != 0 {
+            // ::before and ::after boxes are not made; report them when they would show
+            for k in en.d0..en.d1 {
+                let ld = d.css.ldecls[k.to_u64()]
+                if ld.prop == P_UNSUPPORTED && ld.name == "content" && !v_neutral("content", ld.value) {
+                    note_unsupported(mut un, if en.pseudo == 1 { "::before" } else if en.pseudo == 2 { "::after" } else { "pseudo-element" }, ld.value)
+                }
+            }
+            continue
+        }
+        let origin: u64 = if en.ua { 0 } else { 1 }
+        sc.keys.push((origin << 62) | (en.spec.to_u64() << 32) | e.to_u64())
+    }
+    sc.keys.sort()
+    d.css.m_start[i] = d.css.matched.len().to_u32()
+    d.css.m_len[i] = sc.keys.len().to_u32()
+    for k in sc.keys { d.css.matched.push((k & 0xffffffff).to_u32()) }
+}
+
+// Computing a style
+
+priv fn k_parent_style(d: Doc, n: u32) -> Computed {
+    let p = d.nodes[n.to_u64()].parent
+    if p != NONE && d.nodes[p.to_u64()].kind == .Element && p.to_u64() < d.style.len() { return d.style[p.to_u64()].clone() }
+    Computed {}
+}
+
+/// The style of an element from its matched entries and inline declarations, on top of its parent's.
+priv fn k_compute(mut d: Doc, n: u32, p: Computed, mut sc: KScratch, mut un: Vec<Attr>, in_flex: bool) -> Computed {
+    let c = Computed {
+        size: p.size, color: p.color, family: p.family.clone(), weight: p.weight, italic: p.italic, line: p.line, spacing: p.spacing
+        tabular: p.tabular, align: p.align, wrap: p.wrap, space: p.space, text_shadow: p.text_shadow.clone(), visible: p.visible
+    }
+    // initial colours follow currentcolor
+    c.border_color = [c.color, c.color, c.color, c.color]
+    c.outline_color = c.color
+    k_vars(mut d, n, mut sc)
+    // first font-size and color, then the rest: em and currentcolor need them
+    k_pass(d, n, mut c, p, 0, mut sc, mut un)
+    c.border_color = [c.color, c.color, c.color, c.color]
+    c.outline_color = c.color
+    k_hints(d, n, mut c)
+    k_pass(d, n, mut c, p, 1, mut sc, mut un)
+    k_fix(d, n, mut c, in_flex)
+    c
+}
+
+/// The width and height attributes of pictures count as styles weaker than any rule of the page.
+priv fn k_hints(d: Doc, n: u32, mut c: Computed) {
+    let tag = d.nodes[n.to_u64()].tag
+    if !(tag == "img" || tag == "video" || tag == "iframe" || tag == "embed" || tag == "object") { return }
+    c.w = k_hint(d.attr_view(n, "width"))
+    c.h = k_hint(d.attr_view(n, "height"))
+}
+priv fn k_hint(text: str) -> Len {
+    let t = text.trim()
+    let e: u64 = 0
+    while e < t.len() && ((t.byte(e) >= '0' && t.byte(e) <= '9') || t.byte(e) == '.') { e += 1 }
+    if e == 0 { return .Auto }
+    let v = std.num.parse_f64(t[0..e]) catch { _ => return .Auto }
+    if e < t.len() && t.byte(e) == '%' { .Pct { v } } else { .Px { v } }
+}
+
+/// Custom properties of the element: its own over its parent's.
+priv fn k_vars(mut d: Doc, n: u32, mut sc: KScratch) {
+    let i = n.to_u64()
+    let p = d.nodes[i].parent
+    let pset = if p != NONE && p.to_u64() < d.css.vars.len() { d.css.vars[p.to_u64()] } else { NONE }
+    // own custom declarations in cascade order
+    let own: Vec<Attr> = []
+    for imp in [false, true] {
+        let s = d.css.m_start[i].to_u64()
+        for k in s..(s + d.css.m_len[i].to_u64()) {
+            let en = d.css.entries[d.css.matched[k].to_u64()]
+            for j in en.d0..en.d1 {
+                let ld = d.css.ldecls[j.to_u64()]
+                if ld.prop == P_CUSTOM && ld.important == imp { own.push(Attr { name: ld.name.clone(), value: ld.value.clone() }) }
+            }
+        }
+        let node = d.nodes[i]
+        for j in 0..node.inline.len() {
+            let a = node.inline[j]
+            let im = j < node.inline_important.len() && node.inline_important[j]
+            if a.name.starts_with("--") && im == imp { own.push(Attr { name: a.name.clone(), value: a.value.clone() }) }
+        }
+    }
+    if own.is_empty() {
+        d.css.vars[i] = pset
+        return
+    }
+    let set: Vec<Attr> = if pset != NONE { d.css.var_sets[pset.to_u64()].clone() } else { [] }
+    for a in own {
+        // var() inside a custom property is read now, against what is known so far
+        let v = if v_has_var(a.value) { k_subst(a.value, set, 0) ?? "" } else { a.value.clone() }
+        let found = false
+        for e in mut set {
+            if e.name == a.name {
+                e.value = v.clone()
+                found = true
+            }
+        }
+        if !found { set.push(Attr { name: a.name.clone(), value: v }) }
+    }
+    d.css.vars[i] = d.css.var_sets.len().to_u32()
+    d.css.var_sets.push(set)
+}
+
+/// var() and env() replaced; .None when a var() has no value and no fallback.
+pub fn k_subst(v: str, set: Vec<Attr>, depth: u64) -> Option<str> {
+    if depth > 16 { return .None }
+    let out = ""
+    let i: u64 = 0
+    let n = v.len()
+    while i < n {
+        let at = k_find_fn(v, i)
+        if at == n {
+            out.push(v[i..])
+            break
+        }
+        out.push(v[i..at])
+        let is_env = v.byte(at) == 'e' || v.byte(at) == 'E'
+        let open = at + 4
+        // the matching close bracket
+        let depth2: u64 = 1
+        let j = open
+        let comma = n
+        while j < n && depth2 > 0 {
+            let c = v.byte(j)
+            if c == '(' { depth2 += 1 }
+            if c == ')' { depth2 -= 1 }
+            if c == ',' && depth2 == 1 && comma == n { comma = j }
+            if depth2 > 0 { j += 1 }
+        }
+        let name = v[open..std.num.min(comma, j)].trim()
+        let fallback: Option<str> = if comma < j { .Some(v[comma + 1..j].trim()) } else { .None }
+        let val: Option<str> = .None
+        if !is_env {
+            let k = set.len()
+            while k > 0 {
+                k -= 1
+                if set[k].name == name {
+                    val = .Some(set[k].value.clone())
+                    break
+                }
+            }
+        }
+        let got: Option<str> = match val {
+            .Some(x) => k_subst(x, set, depth + 1)
+            .None => match fallback {
+                .Some(f) => k_subst(f, set, depth + 1)
+                .None => .None
+            }
+        }
+        match got {
+            .Some(x) => out.push(x)
+            .None => return .None
+        }
+        i = std.num.min(j + 1, n)
+    }
+    .Some(out)
+}
+
+/// The place of the next `var(` or `env(` from i, or the end.
+priv fn k_find_fn(v: str, i: u64) -> u64 {
+    let j = i
+    while j + 4 <= v.len() {
+        let c = v.byte(j)
+        if (c == 'v' || c == 'V' || c == 'e' || c == 'E') && v.byte(j + 3) == '(' {
+            let w = lower(v[j..j + 3].clone())
+            if (w == "var" || w == "env") && (j == 0 || !k_name_char(v.byte(j - 1))) { return j }
+        }
+        j += 1
+    }
+    v.len()
+}
+
+priv fn k_name_char(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' }
+
+/// One pass over the declarations: pass 0 does font-size and color, pass 1 the rest.
+priv fn k_pass(d: Doc, n: u32, mut c: Computed, p: Computed, pass: u8, mut sc: KScratch, mut un: Vec<Attr>) {
+    let i = n.to_u64()
+    let s = d.css.m_start[i].to_u64()
+    let e = s + d.css.m_len[i].to_u64()
+    for imp in [false, true] {
+        for k in s..e {
+            let en = d.css.entries[d.css.matched[k].to_u64()]
+            for j in en.d0..en.d1 {
+                let ld = d.css.ldecls[j.to_u64()]
+                if ld.important != imp { continue }
+                k_apply_ld(d, n, mut c, p, ld.prop, ld.name, ld.value, pass, P_NONE, mut sc, mut un, en.ua)
+            }
+        }
+        let node = d.nodes[i]
+        for j in 0..node.inline.len() {
+            let im = j < node.inline_important.len() && node.inline_important[j]
+            if im != imp { continue }
+            let a = node.inline[j]
+            let prop = prop_id(a.name)
+            if prop == P_NONE || prop == P_CUSTOM { continue }
+            k_apply_ld(d, n, mut c, p, prop, a.name, a.value, pass, P_NONE, mut sc, mut un, false)
+        }
+    }
+}
+
+/// Only the declarations of one longhand, for restyle.
+priv fn k_apply_filtered(d: Doc, n: u32, mut c: Computed, p: Computed, only: u16, mut sc: KScratch, mut un: Vec<Attr>) {
+    let i = n.to_u64()
+    let s = d.css.m_start[i].to_u64()
+    let e = s + d.css.m_len[i].to_u64()
+    let pass: u8 = if only == P_FONT_SIZE || only == P_COLOR { 0 } else { 1 }
+    for imp in [false, true] {
+        for k in s..e {
+            let en = d.css.entries[d.css.matched[k].to_u64()]
+            for j in en.d0..en.d1 {
+                let ld = d.css.ldecls[j.to_u64()]
+                if ld.important != imp || (ld.prop != only && ld.prop < P_COUNT) || ld.prop >= P_CUSTOM { continue }
+                k_apply_ld(d, n, mut c, p, ld.prop, ld.name, ld.value, pass, only, mut sc, mut un, en.ua)
+            }
+        }
+        let node = d.nodes[i]
+        for j in 0..node.inline.len() {
+            let im = j < node.inline_important.len() && node.inline_important[j]
+            if im != imp { continue }
+            let a = node.inline[j]
+            let prop = prop_id(a.name)
+            if prop == P_NONE || prop >= P_CUSTOM || (prop < P_COUNT && prop != only) { continue }
+            k_apply_ld(d, n, mut c, p, prop, a.name, a.value, pass, only, mut sc, mut un, false)
+        }
+    }
+}
+
+/// Applies one declaration (a longhand, a shorthand to split, or an unsupported one) in a pass. `only`: P_NONE or the one longhand wanted.
+priv fn k_apply_ld(d: Doc, n: u32, mut c: Computed, p: Computed, prop: u16, name: str, value: str, pass: u8, only: u16, mut sc: KScratch, mut un: Vec<Attr>, ua: bool) {
+    if prop == P_CUSTOM || prop == P_SILENT { return }
+    if prop == P_UNSUPPORTED {
+        if pass == 1 && only == P_NONE && !v_neutral(name, value) { note_unsupported(mut un, name, value.trim()) }
+        return
+    }
+    if prop < P_COUNT {
+        let first = prop == P_FONT_SIZE || prop == P_COLOR
+        if (pass == 0) != first { return }
+        k_apply_longhand(d, n, mut c, p, prop, value, mut sc, mut un)
+        return
+    }
+    // a shorthand: split it now (inline ones, or values with var())
+    let v: Option<str> = if v_has_var(value) { k_subst(value, k_var_set(d, n), 0) } else { .Some(value.clone()) }
+    let ls: Vec<LDecl> = []
+    match v {
+        .Some(text) => {
+            if !expand_short(prop, text, false, mut ls, mut sc.toks2) { return }
+        }
+        .None => {
+            // not valid when computed: every longhand is unset
+            let props: Vec<u16> = []
+            v_short_longhands(prop, mut props)
+            for l in props { ls.push(LDecl { prop: l, value: "unset" }) }
+        }
+    }
+    for l in ls {
+        if only != P_NONE && l.prop != only { continue }
+        if l.prop == P_UNSUPPORTED {
+            if pass == 1 && only == P_NONE && !v_neutral(l.name, l.value) { note_unsupported(mut un, l.name, l.value) }
+            continue
+        }
+        if l.prop >= P_COUNT { continue }
+        let first = l.prop == P_FONT_SIZE || l.prop == P_COLOR
+        if (pass == 0) != first { continue }
+        k_apply_longhand(d, n, mut c, p, l.prop, l.value, mut sc, mut un)
+    }
+}
+
+priv fn k_var_set(d: Doc, n: u32) -> Vec<Attr> {
+    let i = n.to_u64()
+    if i >= d.css.vars.len() || d.css.vars[i] == NONE { return [] }
+    d.css.var_sets[d.css.vars[i].to_u64()].clone()
+}
+
+priv fn k_apply_longhand(d: Doc, n: u32, mut c: Computed, p: Computed, prop: u16, value: str, mut sc: KScratch, mut un: Vec<Attr>) {
+    let x = VCtx { pem: p.size, rem: d.css.root_size, vw: d.view_w, vh: d.view_h }
+    if v_has_var(value) {
+        let s = k_subst(value, k_var_set(d, n), 0)
+        match s {
+            .Some(text) => {
+                if v_wide_kw(text) {
+                    k_wide(mut c, p, prop, text)
+                    return
+                }
+                // not valid when computed: unset
+                if !apply_value(mut c, p, prop, text, x, mut sc.toks, mut un) { k_wide(mut c, p, prop, "unset") }
+            }
+            .None => k_wide(mut c, p, prop, "unset")
+        }
+        return
+    }
+    if v_wide_kw(value) {
+        k_wide(mut c, p, prop, value)
+        return
+    }
+    let _ = apply_value(mut c, p, prop, value, x, mut sc.toks, mut un)
+}
+
+/// inherit, initial, unset, revert for one longhand.
+priv fn k_wide(mut c: Computed, p: Computed, prop: u16, kw: str) {
+    let k = lower(kw.trim())
+    let inherit = k == "inherit" || ((k == "unset" || k == "revert" || k == "revert-layer") && prop_inherited(prop))
+    if inherit { k_copy_prop(mut c, p, prop) } else { k_reset_prop(mut c, prop) }
+}
+
+/// Sets a longhand to its initial value.
+pub fn k_reset_prop(mut c: Computed, prop: u16) {
+    let z = Computed {}
+    if prop == P_COLOR {
+        c.color = BLACK
+        return
+    }
+    if prop >= P_BORDER_TOP_COLOR && prop <= P_BORDER_TOP_COLOR + 3 {
+        c.border_color[(prop - P_BORDER_TOP_COLOR).to_u64()] = c.color
+        return
+    }
+    if prop == P_OUTLINE_COLOR {
+        c.outline_color = c.color
+        return
+    }
+    k_copy_prop(mut c, z, prop)
+}
+
+/// Copies one longhand from another style.
+pub fn k_copy_prop(mut c: Computed, p: Computed, prop: u16) {
+    if prop == P_FONT_SIZE { c.size = p.size }
+    else if prop == P_COLOR { c.color = p.color }
+    else if prop == P_FONT_FAMILY { c.family = p.family.clone() }
+    else if prop == P_FONT_WEIGHT { c.weight = p.weight }
+    else if prop == P_FONT_STYLE { c.italic = p.italic }
+    else if prop == P_LINE_HEIGHT { c.line = p.line }
+    else if prop == P_LETTER_SPACING { c.spacing = p.spacing }
+    else if prop == P_FONT_VARIANT_NUMERIC { c.tabular = p.tabular }
+    else if prop == P_TEXT_ALIGN { c.align = p.align }
+    else if prop == P_TEXT_WRAP_MODE || prop == P_WHITE_SPACE_COLLAPSE { c.space = p.space }
+    else if prop == P_TEXT_WRAP_STYLE { c.wrap = p.wrap }
+    else if prop == P_TEXT_SHADOW { c.text_shadow = p.text_shadow.clone() }
+    else if prop == P_VISIBILITY { c.visible = p.visible }
+    else if prop == P_DISPLAY {
+        c.display = p.display
+        c.display_text = p.display_text.clone()
+    }
+    else if prop == P_POSITION { c.position = p.position }
+    else if prop == P_OPACITY { c.opacity = p.opacity }
+    else if prop == P_Z_INDEX { c.z = p.z }
+    else if prop == P_BOX_SIZING { c.border_box = p.border_box }
+    else if prop == P_WIDTH { c.w = p.w }
+    else if prop == P_HEIGHT { c.h = p.h }
+    else if prop == P_MIN_WIDTH { c.min_w = p.min_w }
+    else if prop == P_MIN_HEIGHT { c.min_h = p.min_h }
+    else if prop == P_MAX_WIDTH { c.max_w = p.max_w }
+    else if prop == P_MAX_HEIGHT { c.max_h = p.max_h }
+    else if prop == P_TOP { c.top = p.top }
+    else if prop == P_RIGHT { c.right = p.right }
+    else if prop == P_BOTTOM { c.bottom = p.bottom }
+    else if prop == P_LEFT { c.left = p.left }
+    else if prop == P_MARGIN_TOP { c.mt = p.mt }
+    else if prop == P_MARGIN_TOP + 1 { c.mr = p.mr }
+    else if prop == P_MARGIN_TOP + 2 { c.mb = p.mb }
+    else if prop == P_MARGIN_TOP + 3 { c.ml = p.ml }
+    else if prop == P_PADDING_TOP { c.pt = p.pt }
+    else if prop == P_PADDING_TOP + 1 { c.pr = p.pr }
+    else if prop == P_PADDING_TOP + 2 { c.pb = p.pb }
+    else if prop == P_PADDING_TOP + 3 { c.pl = p.pl }
+    else if prop == P_BORDER_TOP_WIDTH { c.border.t = p.border.t }
+    else if prop == P_BORDER_TOP_WIDTH + 1 { c.border.r = p.border.r }
+    else if prop == P_BORDER_TOP_WIDTH + 2 { c.border.b = p.border.b }
+    else if prop == P_BORDER_TOP_WIDTH + 3 { c.border.l = p.border.l }
+    else if prop >= P_BORDER_TOP_STYLE && prop <= P_BORDER_TOP_STYLE + 3 { c.border_style[(prop - P_BORDER_TOP_STYLE).to_u64()] = p.border_style[(prop - P_BORDER_TOP_STYLE).to_u64()] }
+    else if prop >= P_BORDER_TOP_COLOR && prop <= P_BORDER_TOP_COLOR + 3 { c.border_color[(prop - P_BORDER_TOP_COLOR).to_u64()] = p.border_color[(prop - P_BORDER_TOP_COLOR).to_u64()] }
+    else if prop >= P_RADIUS_TL && prop <= P_RADIUS_TL + 3 { c.radius[(prop - P_RADIUS_TL).to_u64()] = p.radius[(prop - P_RADIUS_TL).to_u64()] }
+    else if prop == P_OUTLINE_STYLE {
+        c.outline_style = p.outline_style
+        c.outline = p.outline
+    }
+    else if prop == P_OUTLINE_WIDTH { c.outline_w = p.outline_w }
+    else if prop == P_OUTLINE_COLOR { c.outline_color = p.outline_color }
+    else if prop == P_OUTLINE_OFFSET { c.outline_offset = p.outline_offset }
+    else if prop == P_BACKGROUND_COLOR { c.back_color = p.back_color }
+    else if prop == P_BACKGROUND_IMAGE {
+        c.back = p.back.clone()
+        c.back_corner = p.back_corner
+    }
+    else if prop == P_BOX_SHADOW { c.box_shadow = p.box_shadow.clone() }
+    else if prop == P_OVERFLOW_X { c.overflow_x = p.overflow_x }
+    else if prop == P_OVERFLOW_Y { c.overflow_y = p.overflow_y }
+    else if prop == P_TEXT_OVERFLOW { c.ellipsis = p.ellipsis }
+    else if prop == P_VERTICAL_ALIGN { c.valign = p.valign }
+    else if prop == P_FLEX_DIRECTION {
+        c.row = p.row
+        c.reverse = p.reverse
+    }
+    else if prop == P_FLEX_WRAP { c.flex_wrap = p.flex_wrap }
+    else if prop == P_ALIGN_ITEMS { c.items = p.items }
+    else if prop == P_ALIGN_SELF { c.self_ = p.self_ }
+    else if prop == P_JUSTIFY_CONTENT { c.content = p.content }
+    else if prop == P_ALIGN_CONTENT { c.lines = p.lines }
+    else if prop == P_ROW_GAP {
+        c.gap_row = p.gap_row
+        c.gap_row_normal = p.gap_row_normal
+    }
+    else if prop == P_COLUMN_GAP {
+        c.gap_col = p.gap_col
+        c.gap_col_normal = p.gap_col_normal
+    }
+    else if prop == P_FLEX_GROW { c.grow = p.grow }
+    else if prop == P_FLEX_SHRINK { c.shrink = p.shrink }
+    else if prop == P_FLEX_BASIS { c.basis = p.basis }
+    else if prop == P_OBJECT_FIT { c.fit = p.fit }
+    else if prop == P_TRANSFORM { c.transform = p.transform.clone() }
+    else if prop == P_TRANSFORM_ORIGIN { c.origin = p.origin }
+    else if prop == P_CLIP_PATH { c.clip = p.clip }
+}
+
+/// Computed-value fixes after all declarations: border widths of absent borders, overflow pairs, blockification.
+priv fn k_fix(d: Doc, n: u32, mut c: Computed, in_flex: bool) {
+    if c.border_style[0] == .None || c.border_style[0] == .Hidden { c.border.t = 0.0 }
+    if c.border_style[1] == .None || c.border_style[1] == .Hidden { c.border.r = 0.0 }
+    if c.border_style[2] == .None || c.border_style[2] == .Hidden { c.border.b = 0.0 }
+    if c.border_style[3] == .None || c.border_style[3] == .Hidden { c.border.l = 0.0 }
+    // visible and clip turn into auto and hidden when the other axis scrolls
+    let vx = c.overflow_x == .Visible || c.overflow_x == .Clip
+    let vy = c.overflow_y == .Visible || c.overflow_y == .Clip
+    if vx != vy {
+        if c.overflow_x == .Visible { c.overflow_x = .Auto } else if c.overflow_x == .Clip { c.overflow_x = .Hidden }
+        if c.overflow_y == .Visible { c.overflow_y = .Auto } else if c.overflow_y == .Clip { c.overflow_y = .Hidden }
+    }
+    c.clips_x = c.overflow_x != .Visible
+    c.clips_y = c.overflow_y != .Visible
+    // blockify: absolute and fixed boxes, the root, and items of flex containers
+    let root = d.nodes[n.to_u64()].parent == NONE || d.nodes[d.nodes[n.to_u64()].parent.to_u64()].kind != .Element
+    if c.position == .Absolute || c.position == .Fixed || root || in_flex { k_blockify(mut c) }
+}
+
+priv fn k_blockify(mut c: Computed) {
+    if c.display == .Inline || c.display == .InlineBlock {
+        c.display = .Block
+    } else if c.display == .InlineFlex {
+        c.display = .Flex
+    }
+    if c.display_text == "inline-grid" { c.display_text = "grid" }
+    else if c.display_text == "inline-table" { c.display_text = "table" }
+    else if c.display_text == "table-cell" || c.display_text == "table-row" || c.display_text == "table-caption" || c.display_text == "table-row-group" || c.display_text == "table-header-group" || c.display_text == "table-footer-group" || c.display_text == "ruby" || c.display_text == "ruby-text" || c.display_text == "inline-flow-root" { c.display_text = "block" }
+    if c.display_text == "block" { c.display_text = "" }
+}
+
+/// Whether the element is an item of a flex container (display: contents parents are looked through).
+priv fn k_in_flex(d: Doc, n: u32) -> bool { k_flex_parent(d, d.style, n) }
+
+priv fn k_flex_parent(d: Doc, styles: Vec<Computed>, n: u32) -> bool {
+    let p = d.parent_element(n)
+    while p != NONE && p.to_u64() < styles.len() {
+        let ps = styles[p.to_u64()]
+        if ps.display == .Contents {
+            p = d.parent_element(p)
+            continue
+        }
+        return ps.display == .Flex || ps.display == .InlineFlex
+    }
+    false
+}
+
+// Restyle
+
+priv fn k_hash(h0: u64, s: str) -> u64 {
+    let h = h0
+    for i in 0..s.len() { h = std.u64.wrapping_mul(h ^ s.byte(i).to_u64(), 0x100000001b3) }
+    h
+}
+
+/// (name, value) hashes of the inline declarations in order.
+priv fn k_inline_hashes(d: Doc, n: u32, mut out: Vec<u64>) {
+    out.clear()
+    let node = d.nodes[n.to_u64()]
+    for j in 0..node.inline.len() {
+        let a = node.inline[j]
+        let im: u64 = if j < node.inline_important.len() && node.inline_important[j] { 1 } else { 0 }
+        out.push(k_hash(0xcbf29ce484222325, a.name))
+        out.push(k_hash(0xcbf29ce484222325 ^ im, a.value))
+    }
+}
+
+priv fn k_remember_inline(mut d: Doc, n: u32, mut sc: KScratch) {
+    k_inline_hashes(d, n, mut sc.cur)
+    d.css.inl_prev[n.to_u64()] = sc.cur.clone()
+}
+
+/// The longhands whose inline declarations changed, into `out`. True when all of them can be redone alone
+/// (they are not inherited and layout does not read them).
+priv fn k_changed_props(d: Doc, n: u32, prev: Vec<u64>, cur: Vec<u64>, mut out: Vec<u16>) -> bool {
+    let fast = true
+    let node = d.nodes[n.to_u64()]
+    // names in cur whose value differs from prev, or new
+    let k: u64 = 0
+    while k + 1 < cur.len() {
+        let same = false
+        let j: u64 = 0
+        while j + 1 < prev.len() {
+            if prev[j] == cur[k] && prev[j + 1] == cur[k + 1] { same = true }
+            j += 2
+        }
+        if !same {
+            let name = node.inline[k / 2].name
+            if !k_fast_name(name, mut out) { fast = false }
+        }
+        k += 2
+    }
+    // names in prev that are gone: find them by hash among known fast names
+    let j: u64 = 0
+    while j + 1 < prev.len() {
+        let there = false
+        let k2: u64 = 0
+        while k2 + 1 < cur.len() {
+            if cur[k2] == prev[j] { there = true }
+            k2 += 2
+        }
+        if !there {
+            let p = k_fast_by_hash(prev[j])
+            if p == P_NONE { fast = false } else if !out.contains(p) { out.push(p) }
+        }
+        j += 2
+    }
+    fast
+}
+
+/// Adds the longhand of a name that restyle can redo alone; false when it cannot.
+priv fn k_fast_name(name: str, mut out: Vec<u16>) -> bool {
+    let p = prop_id(name)
+    if p == P_SILENT || p == P_NONE { return true }
+    if p >= P_COUNT || !k_fast_prop(p) { return false }
+    if !out.contains(p) { out.push(p) }
+    true
+}
+
+priv fn k_fast_prop(p: u16) -> bool {
+    p == P_TRANSFORM || p == P_OPACITY || p == P_CLIP_PATH || p == P_BACKGROUND_COLOR || p == P_BOX_SHADOW || p == P_Z_INDEX || p == P_TRANSFORM_ORIGIN || p == P_BACKGROUND_IMAGE
+        || (p >= P_BORDER_TOP_COLOR && p <= P_BORDER_TOP_COLOR + 3) || (p >= P_RADIUS_TL && p <= P_RADIUS_TL + 3) || p == P_OUTLINE_COLOR || p == P_OUTLINE_OFFSET
+}
+
+priv fn k_fast_by_hash(h: u64) -> u16 {
+    let names = ["transform", "opacity", "clip-path", "background-color", "box-shadow", "z-index", "transform-origin", "background-image", "-webkit-transform", "-webkit-clip-path",
+        "border-top-color", "border-right-color", "border-bottom-color", "border-left-color", "border-top-left-radius", "border-top-right-radius",
+        "border-bottom-right-radius", "border-bottom-left-radius", "outline-color", "outline-offset", "cursor", "pointer-events", "will-change", "user-select"]
+    for x in names {
+        if k_hash(0xcbf29ce484222325, x) == h {
+            let p = prop_id(x)
+            return if p == P_SILENT { P_SILENT } else { p }
+        }
+    }
+    P_NONE
+}
+
+/// The whole style of the element again; children follow when an inherited value changed.
+priv fn k_restyle_slow(mut d: Doc, n: u32, mut sc: KScratch, mut un: Vec<Attr>) {
+    let old = d.style[n.to_u64()].clone()
+    let p = k_parent_style(d, n)
+    let oldvars = d.css.vars[n.to_u64()]
+    let c = k_compute(mut d, n, p, mut sc, mut un, k_in_flex(d, n))
+    if !k_layout_same(old, c) { d.layout_dirty = true }
+    let inherit_changed = !k_inherit_same(old, c) || d.css.vars[n.to_u64()] != oldvars || old.display != c.display
+    d.style[n.to_u64()] = c
+    if inherit_changed {
+        let k = d.first_element(n)
+        while k != NONE {
+            k_restyle_slow(mut d, k, mut sc, mut un)
+            k = d.next_element(k)
+        }
+    }
+}
+
+priv fn k_inherit_same(a: Computed, b: Computed) -> bool {
+    a.size == b.size && a.color == b.color && a.family == b.family && a.weight == b.weight && a.italic == b.italic && a.line == b.line && a.spacing == b.spacing
+        && a.tabular == b.tabular && a.align == b.align && a.wrap == b.wrap && a.space == b.space && a.text_shadow == b.text_shadow && a.visible == b.visible
+}
+
+/// Whether two styles give the same layout.
+priv fn k_layout_same(a: Computed, b: Computed) -> bool {
+    a.display == b.display && a.position == b.position && a.border_box == b.border_box && a.w == b.w && a.h == b.h && a.min_w == b.min_w && a.min_h == b.min_h
+        && a.max_w == b.max_w && a.max_h == b.max_h && a.top == b.top && a.right == b.right && a.bottom == b.bottom && a.left == b.left
+        && a.mt == b.mt && a.mr == b.mr && a.mb == b.mb && a.ml == b.ml && a.pt == b.pt && a.pr == b.pr && a.pb == b.pb && a.pl == b.pl && a.border == b.border
+        && a.clips_x == b.clips_x && a.clips_y == b.clips_y && a.overflow_x == b.overflow_x && a.overflow_y == b.overflow_y
+        && a.family == b.family && a.size == b.size && a.weight == b.weight && a.italic == b.italic && a.line == b.line && a.spacing == b.spacing && a.tabular == b.tabular
+        && a.align == b.align && a.wrap == b.wrap && a.space == b.space && a.ellipsis == b.ellipsis && a.valign == b.valign && a.row == b.row && a.reverse == b.reverse
+        && a.flex_wrap == b.flex_wrap && a.items == b.items && a.self_ == b.self_ && a.content == b.content && a.lines == b.lines && a.gap_row == b.gap_row && a.gap_col == b.gap_col
+        && a.grow == b.grow && a.shrink == b.shrink && a.basis == b.basis && a.display_text == b.display_text && (a.transform == "none") == (b.transform == "none")
+}
+
+// Shorthands for computed_text
+
+priv fn k_shorthand_text(c: Computed, p: u16, name: str, flex_item: bool) -> str {
+    let ls: Vec<u16> = []
+    v_short_longhands(p, mut ls)
+    if ls.is_empty() {
+        if name == "float" { return "none" }
+        return ""
+    }
+    let parts: Vec<str> = []
+    for l in ls { parts.push(computed_value_text(c, l, flex_item)) }
+    if p == P_MARGIN || p == P_PADDING || p == P_INSET || p == P_BORDER_WIDTH || p == P_BORDER_STYLE || p == P_BORDER_COLOR || p == P_BORDER_RADIUS {
+        // the shortest form
+        if parts[1] == parts[3] {
+            if parts[0] == parts[2] {
+                if parts[0] == parts[1] { return parts[0].clone() }
+                return "${parts[0]} ${parts[1]}"
+            }
+            return "${parts[0]} ${parts[1]} ${parts[2]}"
+        }
+        return "${parts[0]} ${parts[1]} ${parts[2]} ${parts[3]}"
+    }
+    if p == P_GAP || p == P_OVERFLOW {
+        if parts[0] == parts[1] { return parts[0].clone() }
+        return "${parts[0]} ${parts[1]}"
+    }
+    if p == P_FLEX || p == P_FLEX_FLOW { return std.text.join(parts, " ") }
+    if p == P_WHITE_SPACE {
+        let col = parts[0].clone()
+        let mode = parts[1].clone()
+        if col == "collapse" { return if mode == "wrap" { "normal" } else { "nowrap" } }
+        if col == "preserve" { return if mode == "wrap" { "pre-wrap" } else { "pre" } }
+        if col == "preserve-breaks" && mode == "wrap" { return "pre-line" }
+        return "${col} ${mode}"
+    }
+    if p == P_TEXT_WRAP {
+        if parts[1] == "auto" { return parts[0].clone() }
+        if parts[0] == "wrap" { return parts[1].clone() }
+        return "${parts[0]} ${parts[1]}"
+    }
+    if p == P_OUTLINE { return "${parts[2]} ${parts[0]} ${parts[1]}" }
+    if p == P_BORDER || (p >= P_BORDER_TOP && p < P_BORDER_TOP + 4) {
+        // width style color, when the sides agree
+        let w = computed_value_text(c, ls[0], flex_item)
+        let s = computed_value_text(c, if p == P_BORDER { ls[4] } else { ls[1] }, flex_item)
+        let col = computed_value_text(c, if p == P_BORDER { ls[8] } else { ls[2] }, flex_item)
+        if p == P_BORDER {
+            for k in 0..4 {
+                if parts[k] != parts[0] || parts[4 + k] != parts[4] || parts[8 + k] != parts[8] { return "" }
+            }
+        }
+        return "${w} ${s} ${col}"
+    }
+    std.text.join(parts, " ")
+}

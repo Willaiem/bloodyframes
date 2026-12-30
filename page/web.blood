@@ -1,0 +1,1424 @@
+namespace page
+
+// The natives behind page/prelude.js: the object __bf of primitive DOM calls on node numbers, and
+// CanvasRenderingContext2D and Path2D, whose methods are natives without a JS wrapper.
+// Arguments are read before vm.host is touched, since both borrow the VM.
+
+/// Kinds of host objects, in the high 32 bits of an object's tag; the low bits are the number.
+pub const TAG_NODE: u64 = 0x1_0000_0000
+pub const TAG_CTX: u64 = 0x2_0000_0000
+pub const TAG_PATH: u64 = 0x3_0000_0000
+pub const TAG_PAINT: u64 = 0x4_0000_0000
+priv const WB_TAG_KIND: u64 = 0xffff_ffff_0000_0000
+priv const WB_TAG_LOW: u64 = 0xffff_ffff
+priv const WB_NO: u64 = 0xffff_ffff_ffff_ffff
+
+priv fn wb_undef() -> js.Value { js.Value.undefined() }
+priv fn wb_num(x: f64) -> js.Value { js.Value.num(x) }
+priv fn wb_yes(b: bool) -> js.Value { js.Value.of_bool(b) }
+priv fn wb_idv(n: u32) -> js.Value { if n == NONE { wb_num(-1.0) } else { wb_num(n.to_f64()) } }
+
+/// The first k number arguments (k up to 8).
+priv fn wb_nums(mut vm: js.Vm<Page>, a: js.Args, k: u64) -> [f64; 8] {
+    let o: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..k { o[i] = vm.arg_f64(a, i) }
+    o
+}
+/// A node number argument; NONE when it is not one.
+priv fn wb_arg_node(mut vm: js.Vm<Page>, a: js.Args, i: u64) -> u32 {
+    let f = vm.arg_f64(a, i)
+    if !(f >= 0.0) || f >= vm.host.doc.nodes.len().to_f64() { return NONE }
+    f.to_u64().to_u32()
+}
+priv fn wb_arg_elem(mut vm: js.Vm<Page>, a: js.Args, i: u64) -> u32 {
+    let n = wb_arg_node(mut vm, a, i)
+    if n == NONE || vm.host.doc.nodes[n.to_u64()].kind != .Element { NONE } else { n }
+}
+/// The node of a wrapper object (an Element passed to a native), or NONE.
+priv fn wb_node_of(vm: js.Vm<Page>, v: js.Value) -> u32 {
+    let t = vm.tag(v)
+    if t & WB_TAG_KIND == TAG_NODE { (t & WB_TAG_LOW).to_u32() } else { NONE }
+}
+priv fn wb_new_array_f64(mut vm: js.Vm<Page>, xs: [f64]) -> js.Value {
+    let arr = vm.new_array()
+    for x in xs { vm.array_push(arr, wb_num(x)) }
+    arr
+}
+priv fn wb_str_val(mut vm: js.Vm<Page>, s: str) -> js.Value { vm.new_string(s) }
+
+/// Puts __bf, CanvasRenderingContext2D and Path2D into the global object, then runs the prelude.
+pub fn install_web(mut vm: js.Vm<Page>) fails { js.JsError } {
+    install_natives(mut vm)?
+    let _ = vm.run(PRELUDE, "prelude.js")?
+}
+
+/// The natives the prelude uses (the global __bf) and the canvas classes, without the prelude.
+pub fn install_natives(mut vm: js.Vm<Page>) fails { js.JsError } {
+    let h = vm.new_object()
+    let fns: Vec<(str, u64, fn(mut js.Vm<Page>, move js.Value, move js.Args) -> js.Value)> = [
+        ("now", 0, wb_h_now), ("setNow", 1, wb_h_set_now), ("note", 1, wb_h_note), ("log", 2, wb_h_log),
+        ("kind", 1, wb_h_kind), ("tag", 1, wb_h_tag), ("ns", 1, wb_h_ns), ("tagNode", 2, wb_h_tag_node),
+        ("parent", 1, wb_h_parent), ("first", 1, wb_h_first), ("last", 1, wb_h_last), ("next", 1, wb_h_next), ("prev", 1, wb_h_prev),
+        ("order", 2, wb_h_order), ("create", 2, wb_h_create), ("text", 1, wb_h_text), ("comment", 1, wb_h_comment), ("fragment", 0, wb_h_fragment),
+        ("insert", 3, wb_h_insert), ("remove", 1, wb_h_remove), ("clone", 2, wb_h_clone),
+        ("data", 1, wb_h_data), ("setData", 2, wb_h_set_data), ("textContent", 1, wb_h_text_content), ("setTextContent", 2, wb_h_set_text_content),
+        ("attr", 2, wb_h_attr), ("setAttr", 3, wb_h_set_attr), ("removeAttr", 2, wb_h_remove_attr), ("attrNames", 1, wb_h_attr_names),
+        ("select", 2, wb_h_select), ("selectFirst", 2, wb_h_select_first), ("matches", 2, wb_h_matches), ("byId", 1, wb_h_by_id),
+        ("innerHTML", 1, wb_h_inner_html), ("setInnerHTML", 2, wb_h_set_inner_html), ("outerHTML", 1, wb_h_outer_html), ("insertHTML", 3, wb_h_insert_html),
+        ("styleGet", 2, wb_h_style_get), ("stylePrio", 2, wb_h_style_prio), ("styleSet", 4, wb_h_style_set), ("styleRemove", 2, wb_h_style_remove),
+        ("styleText", 1, wb_h_style_text), ("styleSetText", 2, wb_h_style_set_text), ("styleLength", 1, wb_h_style_length), ("styleItem", 2, wb_h_style_item),
+        ("computed", 2, wb_h_computed), ("rect", 1, wb_h_rect), ("client", 1, wb_h_client), ("scroll", 1, wb_h_scroll), ("offset", 1, wb_h_offset),
+        ("textRects", 2, wb_h_text_rects), ("picture", 1, wb_h_picture), ("mediaDuration", 1, wb_h_media_duration), ("matrix", 1, wb_h_matrix),
+        ("context", 2, wb_h_context), ("paintObject", 1, wb_h_paint_object), ("request", 3, wb_h_request), ("fontFace", 4, wb_h_font_face),
+        ("fontCheck", 1, wb_h_font_check), ("media", 1, wb_h_media), ("supports", 1, wb_h_supports), ("variables", 1, wb_h_variables),
+    ]
+    for (name, len, f) in fns { vm.define_method(h, name, len, f) }
+    let vw = vm.host.doc.view_w
+    let vh = vm.host.doc.view_h
+    vm.set(h, "viewW", wb_num(vw))?
+    vm.set(h, "viewH", wb_num(vh))?
+    vm.set_global("__bf", h)
+    wb_install_canvas(mut vm)?
+}
+
+// ---------------------------------------------------------------- clock, notes
+
+priv fn wb_h_now(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value { wb_num(vm.host.clock) }
+priv fn wb_h_set_now(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let t = vm.arg_f64(a, 0)
+    if t > vm.host.clock { vm.host.clock = t }
+    wb_undef()
+}
+priv fn wb_h_note(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let s = vm.arg_str(a, 0)
+    vm.host.tables.note(s)
+    wb_undef()
+}
+priv fn wb_h_log(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let lv = vm.arg_i32(a, 0)
+    let s = vm.arg_str(a, 1)
+    vm.host.console(lv.to_u8(), s)
+    wb_undef()
+}
+
+// ---------------------------------------------------------------- the tree
+
+priv fn wb_h_kind(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_node(mut vm, a, 0)
+    if n == NONE { return wb_num(0.0) }
+    wb_num(match vm.host.doc.nodes[n.to_u64()].kind { .Element => 1.0, .Text => 3.0, .Comment => 8.0, .Document => 9.0, .Fragment => 11.0 })
+}
+priv fn wb_h_tag(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_node(mut vm, a, 0)
+    if n == NONE { return wb_str_val(mut vm, "") }
+    let t = vm.host.doc.nodes[n.to_u64()].tag.clone()
+    wb_str_val(mut vm, t)
+}
+priv fn wb_h_ns(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_node(mut vm, a, 0)
+    wb_num(if n != NONE && vm.host.is_svg(n) { 1.0 } else { 0.0 })
+}
+priv fn wb_h_tag_node(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let o = vm.arg(a, 0)
+    let n = wb_arg_node(mut vm, a, 1)
+    if n != NONE { vm.set_tag(o, TAG_NODE | n.to_u64()) }
+    wb_undef()
+}
+priv fn wb_link(mut vm: js.Vm<Page>, a: js.Args, which: u8) -> js.Value {
+    let n = wb_arg_node(mut vm, a, 0)
+    if n == NONE { return wb_num(-1.0) }
+    let x = vm.host.doc.nodes[n.to_u64()]
+    wb_idv(if which == 0 { x.parent } else if which == 1 { x.first } else if which == 2 { x.last } else if which == 3 { x.next } else { x.prev })
+}
+priv fn wb_h_parent(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value { wb_link(mut vm, a, 0) }
+priv fn wb_h_first(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value { wb_link(mut vm, a, 1) }
+priv fn wb_h_last(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value { wb_link(mut vm, a, 2) }
+priv fn wb_h_next(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value { wb_link(mut vm, a, 3) }
+priv fn wb_h_prev(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value { wb_link(mut vm, a, 4) }
+priv fn wb_h_order(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let x = wb_arg_node(mut vm, a, 0)
+    let y = wb_arg_node(mut vm, a, 1)
+    if x == NONE || y == NONE { return wb_num(0.0) }
+    wb_num(vm.host.order(x, y).to_f64())
+}
+priv fn wb_h_create(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let t = vm.arg_str(a, 0)
+    let n = vm.host.doc.create_element(t)
+    if t == "canvas" {
+        vm.host.doc.nodes[n.to_u64()].pic_w = 300.0
+        vm.host.doc.nodes[n.to_u64()].pic_h = 150.0
+    }
+    wb_idv(n)
+}
+priv fn wb_h_text(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let s = vm.arg_str(a, 0)
+    wb_idv(vm.host.doc.create_text(s))
+}
+priv fn wb_h_comment(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let s = vm.arg_str(a, 0)
+    wb_idv(vm.host.doc.create_comment(s))
+}
+priv fn wb_h_fragment(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value { wb_idv(vm.host.doc.create_fragment()) }
+priv fn wb_h_insert(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let p = wb_arg_node(mut vm, a, 0)
+    let c = wb_arg_node(mut vm, a, 1)
+    let b = wb_arg_node(mut vm, a, 2)
+    if p == NONE || c == NONE { return wb_undef() }
+    if b != NONE && vm.host.doc.nodes[b.to_u64()].parent != p { return wb_undef() }
+    vm.host.doc.insert_before(p, c, b)
+    wb_undef()
+}
+priv fn wb_h_remove(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_node(mut vm, a, 0)
+    if n != NONE { vm.host.doc.remove(n) }
+    wb_undef()
+}
+priv fn wb_h_clone(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_node(mut vm, a, 0)
+    let deep = vm.arg_bool(a, 1)
+    if n == NONE { return wb_num(-1.0) }
+    let c = vm.host.doc.clone_node(n, deep)
+    // a copied picture keeps its state
+    if vm.host.pic_state.lookup(n) is .Some(st) { vm.host.pic_state.insert(c, st) }
+    wb_idv(c)
+}
+priv fn wb_h_data(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_node(mut vm, a, 0)
+    if n == NONE { return wb_str_val(mut vm, "") }
+    let t = vm.host.doc.nodes[n.to_u64()].text.clone()
+    wb_str_val(mut vm, t)
+}
+priv fn wb_h_set_data(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_node(mut vm, a, 0)
+    let s = vm.arg_str(a, 1)
+    if n != NONE && vm.host.doc.nodes[n.to_u64()].text != s { vm.host.doc.set_text_content(n, s) }
+    wb_undef()
+}
+priv fn wb_h_text_content(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_node(mut vm, a, 0)
+    if n == NONE { return wb_str_val(mut vm, "") }
+    let t = vm.host.doc.text_content(n)
+    wb_str_val(mut vm, t)
+}
+priv fn wb_h_set_text_content(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_node(mut vm, a, 0)
+    let s = vm.arg_str(a, 1)
+    if n == NONE { return wb_undef() }
+    // the same single text again changes nothing, so layout stays clean
+    let first = vm.host.doc.nodes[n.to_u64()].first
+    if first != NONE && first == vm.host.doc.nodes[n.to_u64()].last && vm.host.doc.nodes[first.to_u64()].kind == .Text {
+        if vm.host.doc.nodes[first.to_u64()].text == s { return wb_undef() }
+    }
+    vm.host.doc.set_text_content(n, s)
+    wb_undef()
+}
+
+// ---------------------------------------------------------------- attributes
+
+priv fn wb_h_attr(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_elem(mut vm, a, 0)
+    let k = vm.arg_str(a, 1)
+    if n == NONE { return js.Value.null() }
+    match vm.host.attr(n, lower(k)) {
+        .Some(v) => wb_str_val(mut vm, v),
+        .None => js.Value.null(),
+    }
+}
+priv fn wb_h_set_attr(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_elem(mut vm, a, 0)
+    let k = lower(vm.arg_str(a, 1))
+    let v = vm.arg_str(a, 2)
+    if n == NONE { return wb_undef() }
+    // the same value again changes nothing
+    if k != "style" && k != "src" && vm.host.doc.has_attr(n, k) && vm.host.doc.attr_view(n, k) == v { return wb_undef() }
+    vm.host.set_attr(n, k, v)
+    wb_undef()
+}
+priv fn wb_h_remove_attr(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_elem(mut vm, a, 0)
+    let k = vm.arg_str(a, 1)
+    if n != NONE { vm.host.remove_attr(n, k) }
+    wb_undef()
+}
+priv fn wb_h_attr_names(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_elem(mut vm, a, 0)
+    let arr = vm.new_array()
+    if n == NONE { return arr }
+    let names: Vec<str> = []
+    for at in vm.host.doc.nodes[n.to_u64()].attrs { names.push(at.name.clone()) }
+    if !vm.host.doc.has_attr(n, "style") && vm.host.doc.nodes[n.to_u64()].inline.len() > 0 { names.push("style") }
+    for s in names {
+        let v = wb_str_val(mut vm, s)
+        vm.array_push(arr, v)
+    }
+    arr
+}
+
+// ---------------------------------------------------------------- selectors
+
+priv fn wb_h_select(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_node(mut vm, a, 0)
+    let s = vm.arg_str(a, 1)
+    if n == NONE { return vm.new_array() }
+    let r = vm.host.doc.select(n, s) catch { BadSelector { .. } => { return js.Value.null() } }
+    let arr = vm.new_array()
+    for x in r { vm.array_push(arr, wb_num(x.to_f64())) }
+    arr
+}
+priv fn wb_h_select_first(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_node(mut vm, a, 0)
+    let s = vm.arg_str(a, 1)
+    if n == NONE { return wb_num(-1.0) }
+    let r = vm.host.doc.select_first(n, s) catch { BadSelector { .. } => { return wb_num(-2.0) } }
+    wb_idv(r)
+}
+priv fn wb_h_matches(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_elem(mut vm, a, 0)
+    let s = vm.arg_str(a, 1)
+    if n == NONE { return wb_yes(false) }
+    wb_yes(matches(vm.host.doc, n, s))
+}
+priv fn wb_h_by_id(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let s = vm.arg_str(a, 0)
+    wb_idv(vm.host.doc.by_id(s))
+}
+
+// ---------------------------------------------------------------- markup
+
+priv fn wb_h_inner_html(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_node(mut vm, a, 0)
+    if n == NONE { return wb_str_val(mut vm, "") }
+    let s = vm.host.inner_html(n)
+    wb_str_val(mut vm, s)
+}
+priv fn wb_h_outer_html(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_node(mut vm, a, 0)
+    if n == NONE { return wb_str_val(mut vm, "") }
+    let s = vm.host.outer_html(n)
+    wb_str_val(mut vm, s)
+}
+priv fn wb_h_set_inner_html(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_node(mut vm, a, 0)
+    let s = vm.arg_str(a, 1)
+    if n != NONE { vm.host.set_inner_html(n, s) }
+    wb_undef()
+}
+priv fn wb_h_insert_html(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_node(mut vm, a, 0)
+    let wh = vm.arg_str(a, 1)
+    let s = vm.arg_str(a, 2)
+    if n != NONE { vm.host.insert_html(n, wh, s) }
+    wb_undef()
+}
+
+// ---------------------------------------------------------------- style
+
+priv fn wb_h_style_get(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_elem(mut vm, a, 0)
+    let p = vm.arg_str(a, 1)
+    if n == NONE { return wb_str_val(mut vm, "") }
+    let v = vm.host.style_get(n, p)
+    wb_str_val(mut vm, v)
+}
+priv fn wb_h_style_prio(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_elem(mut vm, a, 0)
+    let p = vm.arg_str(a, 1)
+    if n == NONE { return wb_str_val(mut vm, "") }
+    let v = vm.host.style_priority(n, p)
+    wb_str_val(mut vm, v)
+}
+priv fn wb_h_style_set(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_elem(mut vm, a, 0)
+    let p = vm.arg_str(a, 1)
+    let v = vm.arg_str(a, 2)
+    let prio = vm.arg_str(a, 3)
+    if n == NONE { return wb_undef() }
+    vm.host.style_set(n, p, v, prio == "important")
+    wb_undef()
+}
+priv fn wb_h_style_remove(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_elem(mut vm, a, 0)
+    let p = vm.arg_str(a, 1)
+    if n != NONE { vm.host.style_remove(n, p) }
+    wb_undef()
+}
+priv fn wb_h_style_text(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_elem(mut vm, a, 0)
+    if n == NONE { return wb_str_val(mut vm, "") }
+    let s = vm.host.style_text(n)
+    wb_str_val(mut vm, s)
+}
+priv fn wb_h_style_set_text(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_elem(mut vm, a, 0)
+    let s = vm.arg_str(a, 1)
+    if n != NONE { vm.host.doc.set_attr(n, "style", s) }
+    wb_undef()
+}
+priv fn wb_h_style_length(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_elem(mut vm, a, 0)
+    if n == NONE { return wb_num(0.0) }
+    wb_num(vm.host.doc.nodes[n.to_u64()].inline.len().to_f64())
+}
+priv fn wb_h_style_item(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_elem(mut vm, a, 0)
+    let i = vm.arg_f64(a, 1)
+    if n == NONE || !(i >= 0.0) || i >= vm.host.doc.nodes[n.to_u64()].inline.len().to_f64() { return wb_str_val(mut vm, "") }
+    let s = vm.host.doc.nodes[n.to_u64()].inline[i.to_u64()].name.clone()
+    wb_str_val(mut vm, s)
+}
+priv fn wb_h_computed(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_elem(mut vm, a, 0)
+    let p = vm.arg_str(a, 1)
+    if n == NONE { return wb_str_val(mut vm, "") }
+    let s = vm.host.computed(n, p)
+    wb_str_val(mut vm, s)
+}
+
+// ---------------------------------------------------------------- boxes
+
+priv fn wb_h_rect(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_elem(mut vm, a, 0)
+    if n == NONE { return wb_new_array_f64(mut vm, [0.0, 0.0, 0.0, 0.0]) }
+    let (x, y, w, h) = vm.host.rect(n)
+    wb_new_array_f64(mut vm, [x, y, w, h])
+}
+priv fn wb_h_client(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_elem(mut vm, a, 0)
+    if n == NONE { return wb_new_array_f64(mut vm, [0.0, 0.0, 0.0, 0.0]) }
+    let (w, h, l, t) = vm.host.client(n)
+    wb_new_array_f64(mut vm, [w, h, l, t])
+}
+priv fn wb_h_scroll(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_elem(mut vm, a, 0)
+    if n == NONE { return wb_new_array_f64(mut vm, [0.0, 0.0]) }
+    let (w, h) = vm.host.scroll(n)
+    wb_new_array_f64(mut vm, [w, h])
+}
+priv fn wb_h_offset(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_elem(mut vm, a, 0)
+    if n == NONE { return wb_new_array_f64(mut vm, [0.0, 0.0, 0.0, 0.0, -1.0]) }
+    let (l, t, w, h, p) = vm.host.offset(n)
+    wb_new_array_f64(mut vm, [l, t, w, h, if p == NONE { -1.0 } else { p.to_f64() }])
+}
+priv fn wb_h_text_rects(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_node(mut vm, a, 0)
+    let part = vm.arg_bool(a, 1)
+    if n == NONE { return vm.new_array() }
+    let r = vm.host.text_rects(n, part)
+    wb_new_array_f64(mut vm, r)
+}
+priv fn wb_h_picture(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_elem(mut vm, a, 0)
+    if n == NONE { return wb_new_array_f64(mut vm, [0.0, 0.0, 2.0]) }
+    let (w, h, st) = vm.host.picture(n)
+    wb_new_array_f64(mut vm, [w, h, st.to_f64()])
+}
+priv fn wb_h_media_duration(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    vm.host.tables.note("HTMLMediaElement.duration")
+    wb_num(-1.0)
+}
+priv fn wb_h_matrix(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let s = vm.arg_str(a, 0)
+    let m = css_matrix(s, 0.0, 0.0) catch { NotFlat { .. } => { return js.Value.null() } }
+    wb_new_array_f64(mut vm, [m.a, m.b, m.c, m.d, m.e, m.f])
+}
+
+// ---------------------------------------------------------------- files, fonts, media queries
+
+priv fn wb_h_request(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let k = vm.arg_i32(a, 0)
+    let u = vm.arg_str(a, 1)
+    let n = wb_arg_node(mut vm, a, 2)
+    wb_num(vm.host.request(k.to_u8(), u, n).to_f64())
+}
+priv fn wb_h_font_face(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let fam = vm.arg_str(a, 0)
+    let u = vm.arg_str(a, 1)
+    let wt = vm.arg_str(a, 2)
+    let st = vm.arg_str(a, 3)
+    let id = vm.host.request(2, u, NONE)
+    let last = vm.host.requests.len() - 1
+    vm.host.requests[last].family = fam
+    vm.host.requests[last].weight = wt
+    vm.host.requests[last].style = st
+    wb_num(id.to_f64())
+}
+priv fn wb_h_font_check(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let s = vm.arg_str(a, 0)
+    let c = Ctx.new(1.0, 1.0)
+    c.set_font(s, 16.0)
+    wb_yes(vm.host.fonts.find(c.families(), c.s.weight, c.s.italic) != NONE)
+}
+priv fn wb_h_media(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let q = vm.arg_str(a, 0)
+    wb_yes(media_ok(q, vm.host.doc.view_w, vm.host.doc.view_h))
+}
+priv fn wb_h_supports(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let q = vm.arg_str(a, 0)
+    let t = q.trim()
+    let cond = if t.starts_with("(") || t.starts_with("not ") || t.starts_with("selector(") { t.clone() } else { "(${t})" }
+    wb_yes(supports_ok(cond))
+}
+priv fn wb_h_variables(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let id = vm.arg_str(a, 0)
+    let s = vm.host.variables.lookup(id) ?? "{}"
+    wb_str_val(mut vm, s)
+}
+
+// ---------------------------------------------------------------- canvas objects
+
+priv fn wb_h_context(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let n = wb_arg_elem(mut vm, a, 0)
+    let opaque = vm.arg_bool(a, 1)
+    if n == NONE { return js.Value.null() }
+    let i = vm.host.context(n, opaque)
+    let proto = vm.host.ctx_proto
+    let o = vm.new_object_with_proto(proto)
+    vm.set_tag(o, TAG_CTX | i.to_u64())
+    o
+}
+priv fn wb_h_paint_object(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let k = vm.arg_i32(a, 0)
+    let o = vm.new_object()
+    vm.set_tag(o, TAG_PAINT | k.to_u64())
+    o
+}
+
+// ---------------------------------------------------------------- CanvasRenderingContext2D
+
+priv fn wb_c_illegal(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value { vm.type_error("Illegal constructor") }
+priv fn wb_c_false(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value { wb_yes(false) }
+
+/// The context number of `this`, or NO.
+priv fn wb_cx(vm: js.Vm<Page>, this: js.Value) -> u64 {
+    let t = vm.tag(this)
+    if t & WB_TAG_KIND == TAG_CTX { t & WB_TAG_LOW } else { WB_NO }
+}
+/// The Path2D number of `this`, or NO.
+priv fn wb_pth(vm: js.Vm<Page>, v: js.Value) -> u64 {
+    let t = vm.tag(v)
+    if t & WB_TAG_KIND == TAG_PATH { t & WB_TAG_LOW } else { WB_NO }
+}
+priv fn wb_bad_this(mut vm: js.Vm<Page>) -> js.Value { vm.type_error("Illegal invocation") }
+priv fn wb_c_save(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    vm.host.ctxs[i].save()
+    wb_undef()
+}
+priv fn wb_c_restore(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    vm.host.ctxs[i].restore()
+    wb_undef()
+}
+priv fn wb_c_reset(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    vm.host.ctxs[i].reset()
+    wb_undef()
+}
+priv fn wb_c_scale(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = wb_nums(mut vm, a, 2)
+    vm.host.ctxs[i].scale(v[0], v[1])
+    wb_undef()
+}
+priv fn wb_c_rotate(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = wb_nums(mut vm, a, 1)
+    vm.host.ctxs[i].rotate(v[0])
+    wb_undef()
+}
+priv fn wb_c_translate(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = wb_nums(mut vm, a, 2)
+    vm.host.ctxs[i].translate(v[0], v[1])
+    wb_undef()
+}
+priv fn wb_c_transform(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = wb_nums(mut vm, a, 6)
+    vm.host.ctxs[i].transform(v[0], v[1], v[2], v[3], v[4], v[5])
+    wb_undef()
+}
+priv fn wb_c_reset_transform(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    vm.host.ctxs[i].set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    wb_undef()
+}
+priv fn wb_c_begin_path(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    vm.host.ctxs[i].begin_path()
+    wb_undef()
+}
+priv fn wb_c_fill_rect(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = wb_nums(mut vm, a, 4)
+    vm.host.ctxs[i].fill_rect(mut vm.host.tables, v[0], v[1], v[2], v[3])
+    wb_undef()
+}
+priv fn wb_c_stroke_rect(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = wb_nums(mut vm, a, 4)
+    vm.host.ctxs[i].stroke_rect(mut vm.host.tables, v[0], v[1], v[2], v[3])
+    wb_undef()
+}
+priv fn wb_c_clear_rect(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = wb_nums(mut vm, a, 4)
+    vm.host.ctxs[i].clear_rect(mut vm.host.tables, v[0], v[1], v[2], v[3])
+    wb_undef()
+}
+priv fn wb_c_close_path(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    vm.host.ctxs[i].path.close()
+    wb_undef()
+}
+priv fn wb_c_move_to(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = wb_nums(mut vm, a, 2)
+    vm.host.ctxs[i].path.move_to(v[0], v[1])
+    wb_undef()
+}
+priv fn wb_c_line_to(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = wb_nums(mut vm, a, 2)
+    vm.host.ctxs[i].path.line_to(v[0], v[1])
+    wb_undef()
+}
+priv fn wb_c_bezier(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = wb_nums(mut vm, a, 6)
+    vm.host.ctxs[i].path.bezier_to(v[0], v[1], v[2], v[3], v[4], v[5])
+    wb_undef()
+}
+priv fn wb_c_quad(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = wb_nums(mut vm, a, 4)
+    vm.host.ctxs[i].path.quad_to(v[0], v[1], v[2], v[3])
+    wb_undef()
+}
+priv fn wb_c_arc(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = wb_nums(mut vm, a, 5)
+    let ccw = vm.arg_bool(a, 5)
+    if v[2] < 0.0 { return vm.range_error("The radius provided is negative.") }
+    vm.host.ctxs[i].path.arc(v[0], v[1], v[2], v[3], v[4], ccw)
+    wb_undef()
+}
+priv fn wb_c_arc_to(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = wb_nums(mut vm, a, 5)
+    if v[4] < 0.0 { return vm.range_error("The radius provided is negative.") }
+    vm.host.ctxs[i].path.arc_to(v[0], v[1], v[2], v[3], v[4])
+    wb_undef()
+}
+priv fn wb_c_ellipse(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = wb_nums(mut vm, a, 7)
+    let ccw = vm.arg_bool(a, 7)
+    if v[2] < 0.0 || v[3] < 0.0 { return vm.range_error("The radius provided is negative.") }
+    vm.host.ctxs[i].path.ellipse(v[0], v[1], v[2], v[3], v[4], v[5], v[6], ccw)
+    wb_undef()
+}
+priv fn wb_c_rect(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = wb_nums(mut vm, a, 4)
+    vm.host.ctxs[i].path.rect(v[0], v[1], v[2], v[3])
+    wb_undef()
+}
+priv fn wb_p_close_path(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_pth(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    vm.host.paths[i].close()
+    wb_undef()
+}
+priv fn wb_p_move_to(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_pth(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = wb_nums(mut vm, a, 2)
+    vm.host.paths[i].move_to(v[0], v[1])
+    wb_undef()
+}
+priv fn wb_p_line_to(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_pth(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = wb_nums(mut vm, a, 2)
+    vm.host.paths[i].line_to(v[0], v[1])
+    wb_undef()
+}
+priv fn wb_p_bezier(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_pth(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = wb_nums(mut vm, a, 6)
+    vm.host.paths[i].bezier_to(v[0], v[1], v[2], v[3], v[4], v[5])
+    wb_undef()
+}
+priv fn wb_p_quad(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_pth(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = wb_nums(mut vm, a, 4)
+    vm.host.paths[i].quad_to(v[0], v[1], v[2], v[3])
+    wb_undef()
+}
+priv fn wb_p_arc(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_pth(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = wb_nums(mut vm, a, 5)
+    let ccw = vm.arg_bool(a, 5)
+    if v[2] < 0.0 { return vm.range_error("The radius provided is negative.") }
+    vm.host.paths[i].arc(v[0], v[1], v[2], v[3], v[4], ccw)
+    wb_undef()
+}
+priv fn wb_p_arc_to(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_pth(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = wb_nums(mut vm, a, 5)
+    if v[4] < 0.0 { return vm.range_error("The radius provided is negative.") }
+    vm.host.paths[i].arc_to(v[0], v[1], v[2], v[3], v[4])
+    wb_undef()
+}
+priv fn wb_p_ellipse(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_pth(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = wb_nums(mut vm, a, 7)
+    let ccw = vm.arg_bool(a, 7)
+    if v[2] < 0.0 || v[3] < 0.0 { return vm.range_error("The radius provided is negative.") }
+    vm.host.paths[i].ellipse(v[0], v[1], v[2], v[3], v[4], v[5], v[6], ccw)
+    wb_undef()
+}
+priv fn wb_p_rect(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_pth(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = wb_nums(mut vm, a, 4)
+    vm.host.paths[i].rect(v[0], v[1], v[2], v[3])
+    wb_undef()
+}
+priv fn wb_g_line_width(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    wb_num(vm.host.ctxs[i].s.line_width)
+}
+priv fn wb_s_line_width(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = vm.arg_f64(a, 0)
+    vm.host.ctxs[i].set_line_width(v)
+    wb_undef()
+}
+priv fn wb_g_alpha(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    wb_num(vm.host.ctxs[i].s.alpha)
+}
+priv fn wb_s_alpha(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = vm.arg_f64(a, 0)
+    vm.host.ctxs[i].set_alpha(v)
+    wb_undef()
+}
+priv fn wb_g_miter(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    wb_num(vm.host.ctxs[i].s.miter)
+}
+priv fn wb_s_miter(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = vm.arg_f64(a, 0)
+    vm.host.ctxs[i].set_miter(v)
+    wb_undef()
+}
+priv fn wb_g_shadow_blur(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    wb_num(vm.host.ctxs[i].s.shadow_blur)
+}
+priv fn wb_s_shadow_blur(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = vm.arg_f64(a, 0)
+    vm.host.ctxs[i].set_shadow_blur(v)
+    wb_undef()
+}
+priv fn wb_g_shadow_x(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    wb_num(vm.host.ctxs[i].s.shadow_x)
+}
+priv fn wb_s_shadow_x(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = vm.arg_f64(a, 0)
+    vm.host.ctxs[i].set_shadow_x(v)
+    wb_undef()
+}
+priv fn wb_g_shadow_y(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    wb_num(vm.host.ctxs[i].s.shadow_y)
+}
+priv fn wb_s_shadow_y(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = vm.arg_f64(a, 0)
+    vm.host.ctxs[i].set_shadow_y(v)
+    wb_undef()
+}
+priv fn wb_g_dash_offset(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    wb_num(vm.host.ctxs[i].s.dash_offset)
+}
+priv fn wb_s_dash_offset(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = vm.arg_f64(a, 0)
+    vm.host.ctxs[i].set_dash_offset(v)
+    wb_undef()
+}
+priv fn wb_g_cap(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let c = vm.host.ctxs[i]
+    let s = c.line_cap_text()
+    wb_str_val(mut vm, s)
+}
+priv fn wb_s_cap(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = vm.arg_str(a, 0)
+    vm.host.ctxs[i].set_line_cap(v)
+    wb_undef()
+}
+priv fn wb_g_join(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let c = vm.host.ctxs[i]
+    let s = c.line_join_text()
+    wb_str_val(mut vm, s)
+}
+priv fn wb_s_join(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = vm.arg_str(a, 0)
+    vm.host.ctxs[i].set_line_join(v)
+    wb_undef()
+}
+priv fn wb_g_font(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let c = vm.host.ctxs[i]
+    let s = c.s.font.clone()
+    wb_str_val(mut vm, s)
+}
+priv fn wb_s_font(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = vm.arg_str(a, 0)
+    if v != vm.host.ctxs[i].s.font { vm.host.ctxs[i].set_font(v, 10.0) }
+    wb_undef()
+}
+priv fn wb_g_align(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let c = vm.host.ctxs[i]
+    let s = c.text_align_text()
+    wb_str_val(mut vm, s)
+}
+priv fn wb_s_align(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = vm.arg_str(a, 0)
+    vm.host.ctxs[i].set_text_align(v)
+    wb_undef()
+}
+priv fn wb_g_baseline(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let c = vm.host.ctxs[i]
+    let s = c.text_baseline_text()
+    wb_str_val(mut vm, s)
+}
+priv fn wb_s_baseline(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = vm.arg_str(a, 0)
+    vm.host.ctxs[i].set_text_baseline(v)
+    wb_undef()
+}
+priv fn wb_g_direction(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let c = vm.host.ctxs[i]
+    let s = if c.s.rtl { "rtl" } else { "ltr" }
+    wb_str_val(mut vm, s)
+}
+priv fn wb_s_direction(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = vm.arg_str(a, 0)
+    vm.host.ctxs[i].set_direction(v)
+    wb_undef()
+}
+priv fn wb_g_spacing(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let c = vm.host.ctxs[i]
+    let s = c.s.spacing_text.clone()
+    wb_str_val(mut vm, s)
+}
+priv fn wb_s_spacing(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = vm.arg_str(a, 0)
+    vm.host.ctxs[i].set_letter_spacing(v)
+    wb_undef()
+}
+priv fn wb_g_word_spacing(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let c = vm.host.ctxs[i]
+    let s = c.s.word_spacing_text.clone()
+    wb_str_val(mut vm, s)
+}
+priv fn wb_s_word_spacing(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = vm.arg_str(a, 0)
+    if v.trim() != "0px" && v.trim() != "0" { vm.host.tables.note("canvas wordSpacing") }
+    vm.host.ctxs[i].s.word_spacing_text = v.trim()
+    wb_undef()
+}
+priv fn wb_g_composite(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let c = vm.host.ctxs[i]
+    let s = c.s.composite.clone()
+    wb_str_val(mut vm, s)
+}
+priv fn wb_s_composite(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = vm.arg_str(a, 0)
+    vm.host.ctxs[i].set_composite(v)
+    wb_undef()
+}
+priv fn wb_g_filter(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let c = vm.host.ctxs[i]
+    let s = c.s.filter.clone()
+    wb_str_val(mut vm, s)
+}
+priv fn wb_s_filter(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = vm.arg_str(a, 0)
+    vm.host.ctxs[i].s.filter = v.trim()
+    wb_undef()
+}
+priv fn wb_g_smoothing_q(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let c = vm.host.ctxs[i]
+    let s = c.s.smoothing_quality.clone()
+    wb_str_val(mut vm, s)
+}
+priv fn wb_s_smoothing_q(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = vm.arg_str(a, 0)
+    if v == "low" || v == "medium" || v == "high" { vm.host.ctxs[i].s.smoothing_quality = v }
+    wb_undef()
+}
+priv fn wb_g_kerning(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let c = vm.host.ctxs[i]
+    let s = c.s.font_kerning.clone()
+    wb_str_val(mut vm, s)
+}
+priv fn wb_s_kerning(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = vm.arg_str(a, 0)
+    if v == "none" { vm.host.tables.note("canvas fontKerning none") }
+    if v == "auto" || v == "normal" || v == "none" { vm.host.ctxs[i].s.font_kerning = v }
+    wb_undef()
+}
+priv fn wb_g_stretch(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let c = vm.host.ctxs[i]
+    let s = c.s.font_stretch.clone()
+    wb_str_val(mut vm, s)
+}
+priv fn wb_s_stretch(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = vm.arg_str(a, 0)
+    if v != "normal" { vm.host.tables.note("canvas fontStretch") }
+    vm.host.ctxs[i].s.font_stretch = v
+    wb_undef()
+}
+priv fn wb_g_caps(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let c = vm.host.ctxs[i]
+    let s = c.s.font_variant_caps.clone()
+    wb_str_val(mut vm, s)
+}
+priv fn wb_s_caps(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = vm.arg_str(a, 0)
+    if v != "normal" { vm.host.tables.note("canvas fontVariantCaps") }
+    vm.host.ctxs[i].s.font_variant_caps = v
+    wb_undef()
+}
+priv fn wb_g_text_rendering(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let c = vm.host.ctxs[i]
+    let s = c.s.text_rendering.clone()
+    wb_str_val(mut vm, s)
+}
+priv fn wb_s_text_rendering(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = vm.arg_str(a, 0)
+    vm.host.ctxs[i].s.text_rendering = v
+    wb_undef()
+}
+priv fn wb_g_fill(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let c = vm.host.ctxs[i]
+    let s = c.s.fill_text.clone()
+    wb_str_val(mut vm, s)
+}
+priv fn wb_g_stroke(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let c = vm.host.ctxs[i]
+    let s = c.s.stroke_text.clone()
+    wb_str_val(mut vm, s)
+}
+priv fn wb_g_shadow(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let c = vm.host.ctxs[i]
+    let s = c.s.shadow_text.clone()
+    wb_str_val(mut vm, s)
+}
+priv fn wb_s_shadow(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = vm.arg_str(a, 0)
+    vm.host.ctxs[i].set_shadow_color(v)
+    wb_undef()
+}
+priv fn wb_g_smoothing(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    wb_yes(vm.host.ctxs[i].s.smoothing)
+}
+priv fn wb_s_smoothing(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let b = vm.arg_bool(a, 0)
+    if !b { vm.host.tables.note("imageSmoothingEnabled false") }
+    vm.host.ctxs[i].s.smoothing = b
+    wb_undef()
+}
+
+/// fillStyle and strokeStyle: a colour text, or a gradient or pattern object, noted when drawn.
+priv fn wb_set_paint(mut vm: js.Vm<Page>, this: js.Value, a: js.Args, stroke: bool) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = vm.arg(a, 0)
+    if v.is_object() {
+        let t = vm.tag(v)
+        if t & WB_TAG_KIND == TAG_PAINT {
+            let pnt: Paint = if t & WB_TAG_LOW == 2 { .Pattern } else { .Gradient }
+            if stroke { vm.host.ctxs[i].s.stroke = pnt } else { vm.host.ctxs[i].s.fill = pnt }
+        }
+        return wb_undef()
+    }
+    let s = vm.to_str(v)
+    if stroke { vm.host.ctxs[i].set_stroke_style(s) } else { vm.host.ctxs[i].set_fill_style(s) }
+    wb_undef()
+}
+priv fn wb_s_fill(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value { wb_set_paint(mut vm, this, a, false) }
+priv fn wb_s_stroke(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value { wb_set_paint(mut vm, this, a, true) }
+
+priv fn wb_install_canvas(mut vm: js.Vm<Page>) fails { js.JsError } {
+    let cls = vm.new_class("CanvasRenderingContext2D", 0, wb_c_illegal)
+    let p = vm.prototype_of_class(cls)
+    vm.host.ctx_proto = p
+    let ms: Vec<(str, u64, fn(mut js.Vm<Page>, move js.Value, move js.Args) -> js.Value)> = [
+        ("save", 0, wb_c_save), ("restore", 0, wb_c_restore), ("reset", 0, wb_c_reset),
+        ("scale", 2, wb_c_scale), ("rotate", 1, wb_c_rotate), ("translate", 2, wb_c_translate), ("transform", 6, wb_c_transform),
+        ("setTransform", 6, wb_c_set_transform), ("getTransform", 0, wb_c_get_transform), ("resetTransform", 0, wb_c_reset_transform),
+        ("beginPath", 0, wb_c_begin_path), ("closePath", 0, wb_c_close_path), ("moveTo", 2, wb_c_move_to), ("lineTo", 2, wb_c_line_to),
+        ("bezierCurveTo", 6, wb_c_bezier), ("quadraticCurveTo", 4, wb_c_quad), ("arc", 5, wb_c_arc), ("arcTo", 5, wb_c_arc_to),
+        ("ellipse", 7, wb_c_ellipse), ("rect", 4, wb_c_rect), ("roundRect", 4, wb_c_round_rect),
+        ("fill", 0, wb_c_fill), ("stroke", 0, wb_c_stroke), ("clip", 0, wb_c_clip),
+        ("fillRect", 4, wb_c_fill_rect), ("strokeRect", 4, wb_c_stroke_rect), ("clearRect", 4, wb_c_clear_rect),
+        ("fillText", 3, wb_c_fill_text), ("strokeText", 3, wb_c_stroke_text), ("measureText", 1, wb_c_measure_text),
+        ("drawImage", 3, wb_c_draw_image), ("setLineDash", 1, wb_c_set_line_dash), ("getLineDash", 0, wb_c_get_line_dash),
+        ("isContextLost", 0, wb_c_false),
+    ]
+    for (name, len, f) in ms { vm.define_method(p, name, len, f) }
+    let ac: Vec<(str, fn(mut js.Vm<Page>, move js.Value, move js.Args) -> js.Value, fn(mut js.Vm<Page>, move js.Value, move js.Args) -> js.Value)> = [
+        ("fillStyle", wb_g_fill, wb_s_fill), ("strokeStyle", wb_g_stroke, wb_s_stroke), ("shadowColor", wb_g_shadow, wb_s_shadow),
+        ("lineWidth", wb_g_line_width, wb_s_line_width), ("globalAlpha", wb_g_alpha, wb_s_alpha), ("miterLimit", wb_g_miter, wb_s_miter),
+        ("shadowBlur", wb_g_shadow_blur, wb_s_shadow_blur), ("shadowOffsetX", wb_g_shadow_x, wb_s_shadow_x), ("shadowOffsetY", wb_g_shadow_y, wb_s_shadow_y),
+        ("lineDashOffset", wb_g_dash_offset, wb_s_dash_offset), ("lineCap", wb_g_cap, wb_s_cap), ("lineJoin", wb_g_join, wb_s_join),
+        ("font", wb_g_font, wb_s_font), ("textAlign", wb_g_align, wb_s_align), ("textBaseline", wb_g_baseline, wb_s_baseline),
+        ("direction", wb_g_direction, wb_s_direction), ("letterSpacing", wb_g_spacing, wb_s_spacing), ("wordSpacing", wb_g_word_spacing, wb_s_word_spacing),
+        ("globalCompositeOperation", wb_g_composite, wb_s_composite), ("filter", wb_g_filter, wb_s_filter),
+        ("imageSmoothingEnabled", wb_g_smoothing, wb_s_smoothing), ("imageSmoothingQuality", wb_g_smoothing_q, wb_s_smoothing_q),
+        ("fontKerning", wb_g_kerning, wb_s_kerning), ("fontStretch", wb_g_stretch, wb_s_stretch), ("fontVariantCaps", wb_g_caps, wb_s_caps),
+        ("textRendering", wb_g_text_rendering, wb_s_text_rendering),
+    ]
+    for (name, g, s) in ac { vm.define_accessor(p, name, g, s) }
+    vm.set_global("CanvasRenderingContext2D", cls)
+
+    let pc = vm.new_class("Path2D", 0, wb_p_new)
+    let pp = vm.prototype_of_class(pc)
+    let pm: Vec<(str, u64, fn(mut js.Vm<Page>, move js.Value, move js.Args) -> js.Value)> = [
+        ("closePath", 0, wb_p_close_path), ("moveTo", 2, wb_p_move_to), ("lineTo", 2, wb_p_line_to), ("bezierCurveTo", 6, wb_p_bezier),
+        ("quadraticCurveTo", 4, wb_p_quad), ("arc", 5, wb_p_arc), ("arcTo", 5, wb_p_arc_to), ("ellipse", 7, wb_p_ellipse),
+        ("rect", 4, wb_p_rect), ("roundRect", 4, wb_p_round_rect), ("addPath", 1, wb_p_add_path),
+    ]
+    for (name, len, f) in pm { vm.define_method(pp, name, len, f) }
+    vm.set_global("Path2D", pc)
+}
+
+/// Six numbers a to f from a DOMMatrix or a dictionary; missing ones from the identity.
+priv fn wb_matrix_of(mut vm: js.Vm<Page>, m: js.Value) -> Mat fails { js.JsError } {
+    let vs: Vec<f64> = []
+    let keys: [(str, f64); 6] = [("a", 1.0), ("b", 0.0), ("c", 0.0), ("d", 1.0), ("e", 0.0), ("f", 0.0)]
+    for (k, d) in keys {
+        let v = vm.get(m, k)?
+        vs.push(if v.is_undefined() { d } else { vm.to_number(v) })
+    }
+    Mat { a: vs[0], b: vs[1], c: vs[2], d: vs[3], e: vs[4], f: vs[5] }
+}
+
+priv fn wb_c_set_transform(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    if a.len() >= 6 {
+        let v = wb_nums(mut vm, a, 6)
+        vm.host.ctxs[i].set_transform(v[0], v[1], v[2], v[3], v[4], v[5])
+        return wb_undef()
+    }
+    let m = vm.arg(a, 0)
+    if m.is_nullish() {
+        vm.host.ctxs[i].set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+        return wb_undef()
+    }
+    let t = wb_matrix_of(mut vm, m) catch { js.JsError { value, .. } => { return vm.throw_value(value) } }
+    vm.host.ctxs[i].set_transform(t.a, t.b, t.c, t.d, t.e, t.f)
+    wb_undef()
+}
+priv fn wb_c_get_transform(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let m = vm.host.ctxs[i].s.m
+    let arr = wb_new_array_f64(mut vm, [m.a, m.b, m.c, m.d, m.e, m.f])
+    let cls = vm.global("DOMMatrix")
+    vm.construct(cls, [arr]) catch { js.JsError { value, .. } => vm.throw_value(value) }
+}
+
+/// One radius for roundRect: a number, a DOMPointInit or a list. Different radii per corner are noted and the first is used.
+priv fn wb_radius(mut vm: js.Vm<Page>, a: js.Args) -> f64 {
+    let v = vm.arg(a, 4)
+    if v.is_undefined() { return 0.0 }
+    if v.is_number() { return v.as_num() }
+    if vm.is_array(v) {
+        let n = vm.array_len(v)
+        if n == 0 { return 0.0 }
+        let first = wb_radius_of(mut vm, vm.array_get(v, 0))
+        for k in 1..n {
+            let x = vm.array_get(v, k)
+            if wb_radius_of(mut vm, x) != first { vm.host.tables.note("roundRect with different radii") }
+        }
+        return first
+    }
+    wb_radius_of(mut vm, v)
+}
+priv fn wb_radius_of(mut vm: js.Vm<Page>, v: js.Value) -> f64 {
+    if v.is_number() { return v.as_num() }
+    if v.is_object() {
+        let x = vm.get(v, "x") ?? wb_undef()
+        let y = vm.get(v, "y") ?? wb_undef()
+        let rx = if x.is_undefined() { 0.0 } else { vm.to_number(x) }
+        let ry = if y.is_undefined() { 0.0 } else { vm.to_number(y) }
+        if rx != ry { vm.host.tables.note("roundRect with elliptical corners") }
+        return rx
+    }
+    vm.to_number(v)
+}
+priv fn wb_c_round_rect(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = wb_nums(mut vm, a, 4)
+    let r = wb_radius(mut vm, a)
+    if r < 0.0 { return vm.range_error("The radius provided is negative.") }
+    vm.host.ctxs[i].path.round_rect(v[0], v[1], v[2], v[3], r)
+    wb_undef()
+}
+priv fn wb_p_round_rect(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_pth(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = wb_nums(mut vm, a, 4)
+    let r = wb_radius(mut vm, a)
+    if r < 0.0 { return vm.range_error("The radius provided is negative.") }
+    vm.host.paths[i].round_rect(v[0], v[1], v[2], v[3], r)
+    wb_undef()
+}
+
+/// The fill rule at argument i.
+priv fn wb_evenodd(mut vm: js.Vm<Page>, a: js.Args, i: u64) -> bool {
+    let v = vm.arg(a, i)
+    v.is_string() && vm.to_str(v) == "evenodd"
+}
+priv fn wb_c_fill(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let pi = wb_pth(vm, vm.arg(a, 0))
+    let eo = wb_evenodd(mut vm, a, if pi == WB_NO { 0 } else { 1 })
+    if pi == WB_NO { vm.host.ctxs[i].fill(mut vm.host.tables, eo) } else { vm.host.ctxs[i].fill_path(mut vm.host.tables, mut vm.host.paths[pi], eo) }
+    wb_undef()
+}
+priv fn wb_c_stroke(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let pi = wb_pth(vm, vm.arg(a, 0))
+    if pi == WB_NO { vm.host.ctxs[i].stroke(mut vm.host.tables) } else { vm.host.ctxs[i].stroke_path(mut vm.host.tables, mut vm.host.paths[pi]) }
+    wb_undef()
+}
+priv fn wb_c_clip(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let pi = wb_pth(vm, vm.arg(a, 0))
+    let eo = wb_evenodd(mut vm, a, if pi == WB_NO { 0 } else { 1 })
+    if pi == WB_NO { vm.host.ctxs[i].clip(mut vm.host.tables, eo) } else { vm.host.ctxs[i].clip_path(mut vm.host.tables, mut vm.host.paths[pi], eo) }
+    wb_undef()
+}
+
+// ---------- text ----------
+
+/// The face of the context's font, cached by its font text.
+priv fn wb_face_of(mut p: Page, i: u64) -> u32 {
+    if p.ctxs[i].s.font != p.font_key || p.font_key.is_empty() {
+        p.font_key = p.ctxs[i].s.font.clone()
+        p.font_face = p.fonts.find(p.ctxs[i].families(), p.ctxs[i].s.weight, p.ctxs[i].s.italic)
+        if p.font_face == NONE {
+            let k = p.font_key.clone()
+            p.tables.note("a canvas font without a face: ${k}")
+        }
+    }
+    p.font_face
+}
+priv fn wb_text_width(mut p: Page, i: u64, text: str) -> f64 {
+    let face = wb_face_of(mut p, i)
+    let size = p.ctxs[i].s.size
+    let weight = p.ctxs[i].s.weight
+    let spacing = p.ctxs[i].s.spacing
+    p.fonts.width(face, text, size, weight, spacing, false)
+}
+priv fn wb_text_shift(mut p: Page, i: u64) -> (f64, f64, f64) {
+    let face = wb_face_of(mut p, i)
+    let size = p.ctxs[i].s.size
+    let weight = p.ctxs[i].s.weight
+    let (asc, desc) = p.fonts.metrics(face, size, weight)
+    (asc, desc, p.ctxs[i].baseline_shift(asc, desc))
+}
+priv fn wb_draw_text(mut vm: js.Vm<Page>, this: js.Value, a: js.Args, stroke: bool) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let text = vm.arg_str(a, 0)
+    let x = vm.arg_f64(a, 1)
+    let y = vm.arg_f64(a, 2)
+    let has_max = a.len() > 3 && !vm.arg(a, 3).is_undefined()
+    let mw = vm.arg_f64(a, 3)
+    let squeeze: f64 = 1.0
+    if has_max {
+        if !(mw > 0.0) { return wb_undef() }
+        let w = wb_text_width(mut vm.host, i, text)
+        if w > mw { squeeze = mw / w }
+    }
+    let shift: f64 = 0.0
+    if vm.host.ctxs[i].s.baseline != 3 {
+        let (_, _, sh) = wb_text_shift(mut vm.host, i)
+        shift = sh
+    }
+    let face = wb_face_of(mut vm.host, i)
+    vm.host.ctxs[i].face = if face == NONE { 0 } else { face }
+    vm.host.ctxs[i].text(mut vm.host.tables, text, x, y, shift, squeeze, stroke)
+    wb_undef()
+}
+priv fn wb_c_fill_text(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value { wb_draw_text(mut vm, this, a, false) }
+priv fn wb_c_stroke_text(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value { wb_draw_text(mut vm, this, a, true) }
+
+/// measureText. The glyph box is taken as the font box: actualBoundingBox* use the font's ascent and descent.
+priv fn wb_c_measure_text(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let text = vm.arg_str(a, 0)
+    let w = wb_text_width(mut vm.host, i, text)
+    let (asc, desc, shift) = wb_text_shift(mut vm.host, i)
+    let al = vm.host.ctxs[i].s.align
+    let rtl = vm.host.ctxs[i].s.rtl
+    let right = al == 3 || (al == 1 && !rtl) || (al == 0 && rtl)
+    let left = if al == 4 { w / 2.0 } else if right { w } else { 0.0 }
+    let o = vm.new_object()
+    let fields = [
+        ("width", w), ("actualBoundingBoxLeft", left), ("actualBoundingBoxRight", w - left),
+        ("actualBoundingBoxAscent", asc - shift), ("actualBoundingBoxDescent", desc + shift),
+        ("fontBoundingBoxAscent", asc - shift), ("fontBoundingBoxDescent", desc + shift),
+        ("emHeightAscent", asc - shift), ("emHeightDescent", desc + shift),
+        ("alphabeticBaseline", shift), ("hangingBaseline", asc * 0.8 - shift), ("ideographicBaseline", 0.0 - desc - shift),
+    ]
+    for (k, x) in fields {
+        vm.set(o, k, wb_num(x)) catch { js.JsError { value, .. } => { return vm.throw_value(value) } }
+    }
+    o
+}
+
+// ---------- images ----------
+
+priv fn wb_c_draw_image(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let n = wb_node_of(vm, vm.arg(a, 0))
+    if n == NONE {
+        vm.host.tables.note("drawImage of something that is not an image or canvas element")
+        return vm.type_error("Failed to execute 'drawImage': The provided value is not of a supported type.")
+    }
+    let k = a.len()
+    if k != 3 && k != 5 && k != 9 { return vm.type_error("Failed to execute 'drawImage': Valid arities are: [3, 5, 9], but ${k} arguments provided.") }
+    let v: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for q in 1..k { v[q - 1] = vm.arg_f64(a, q) }
+    // source x y w h (w = h = 0: all of it), destination x y; destination w h when given
+    let z: f64 = 0.0
+    let (sx, sy, sw, sh, dx, dy) = if k == 9 { (v[0], v[1], v[2], v[3], v[4], v[5]) } else { (z, z, z, z, v[0], v[1]) }
+    if k == 9 && (sw == 0.0 || sh == 0.0) { return wb_undef() }
+    let tag = vm.host.doc.nodes[n.to_u64()].tag.clone()
+    if tag == "canvas" {
+        let cw = vm.host.doc.nodes[n.to_u64()].pic_w
+        let ch = vm.host.doc.nodes[n.to_u64()].pic_h
+        if cw <= 0.0 || ch <= 0.0 { return vm.throw_error(.Error, "Failed to execute 'drawImage': The image argument is a canvas element with a width or height of 0.") }
+        let dw = if k == 3 { cw } else if k == 5 { v[2] } else { v[6] }
+        let dh = if k == 3 { ch } else if k == 5 { v[3] } else { v[7] }
+        let j: u64 = WB_NO
+        for q in 0..vm.host.ctx_node.len() {
+            if vm.host.ctx_node[q] == n { j = q }
+        }
+        if j == WB_NO { return wb_undef() } // nothing drawn on it
+        if j == i {
+            vm.host.tables.note("drawImage of a canvas onto itself")
+            return wb_undef()
+        }
+        let cmds = vm.host.ctxs[j].cmds.clone()
+        let depth = vm.host.ctxs[j].stack.len()
+        vm.host.ctxs[i].draw_canvas(mut vm.host.tables, cmds, depth, cw, ch, sx, sy, sw, sh, dx, dy, dw, dh)
+        return wb_undef()
+    }
+    if tag != "img" {
+        vm.host.tables.note("drawImage of a <${tag}>")
+        return wb_undef()
+    }
+    let (iw, ih, st) = vm.host.picture(n)
+    if st == 2 { return vm.throw_error(.Error, "Failed to execute 'drawImage': The HTMLImageElement provided is in the 'broken' state.") }
+    if st == 1 || iw <= 0.0 || ih <= 0.0 { return wb_undef() }
+    let dw = if k == 3 { iw } else if k == 5 { v[2] } else { v[6] }
+    let dh = if k == 3 { ih } else if k == 5 { v[3] } else { v[7] }
+    let url = vm.host.doc.attr(n, "src") ?? ""
+    let path = vm.host.local_path(url)
+    vm.host.ctxs[i].draw_image(mut vm.host.tables, path, iw, ih, sx, sy, sw, sh, dx, dy, dw, dh)
+    wb_undef()
+}
+
+priv fn wb_c_set_line_dash(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let v = vm.arg(a, 0)
+    if !vm.is_array(v) { return vm.type_error("Failed to execute 'setLineDash': The provided value cannot be converted to a sequence.") }
+    let d: Vec<f64> = []
+    for q in 0..vm.array_len(v) {
+        let x = vm.array_get(v, q)
+        d.push(vm.to_number(x))
+    }
+    vm.host.ctxs[i].set_line_dash(d)
+    wb_undef()
+}
+priv fn wb_c_get_line_dash(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_cx(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let d = vm.host.ctxs[i].s.dash.clone()
+    wb_new_array_f64(mut vm, d)
+}
+
+// ---------------------------------------------------------------- Path2D
+
+/// new Path2D(), new Path2D(path) and new Path2D(SVG path text).
+priv fn wb_p_new(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    if !this.is_object() { return vm.type_error("Failed to construct 'Path2D': Please use the 'new' operator, this DOM object constructor cannot be called as a function.") }
+    let i = vm.host.new_path().to_u64()
+    vm.set_tag(this, TAG_PATH | i)
+    let v = vm.arg(a, 0)
+    if v.is_undefined() { return wb_undef() }
+    let j = wb_pth(vm, v)
+    if j != WB_NO {
+        let src = vm.host.paths[j].v.clone()
+        vm.host.paths[i].add_verbs(src, IDENT)
+        return wb_undef()
+    }
+    let d = vm.to_str(v)
+    if !vm.host.paths[i].add_svg(d) { vm.host.tables.note("Path2D text with an error") }
+    wb_undef()
+}
+priv fn wb_p_add_path(mut vm: js.Vm<Page>, move this: js.Value, move a: js.Args) -> js.Value {
+    let i = wb_pth(vm, this)
+    if i == WB_NO { return wb_bad_this(mut vm) }
+    let j = wb_pth(vm, vm.arg(a, 0))
+    if j == WB_NO { return vm.type_error("Failed to execute 'addPath' on 'Path2D': parameter 1 is not of type 'Path2D'.") }
+    let m = vm.arg(a, 1)
+    let t = if m.is_object() { wb_matrix_of(mut vm, m) catch { js.JsError { value, .. } => { return vm.throw_value(value) } } } else { IDENT }
+    let src = vm.host.paths[j].v.clone()
+    vm.host.paths[i].add_verbs(src, t)
+    wb_undef()
+}
+
+/// Path2D objects that the collector freed give their buffers back. Call between seeks.
+pub fn reclaim_paths(mut vm: js.Vm<Page>) {
+    for t in vm.take_freed_tags() {
+        if t & WB_TAG_KIND == TAG_PATH { vm.host.free_path((t & WB_TAG_LOW).to_u32()) }
+    }
+}

@@ -1,0 +1,109 @@
+namespace page.web_check
+
+// web_check.exe [project folder] [out folder] [seeks] [last second]
+// Opens a project, seeks evenly over the first seconds and writes what scripts made: the commands of every canvas
+// (frames.f32 with index.json and tables.json, in the format of the Chrome recording), the inline styles of
+// every element per seek (styles.txt), the unsupported list, script errors and timings.
+// Build: blood build page.web_check.main -o .ref/web/check.exe
+
+priv fn push_f32(mut b: std.bytes.Bytes, x: f32) { b.push_u32_le(x.to_bits()) }
+
+priv fn json_str(s: str) -> str {
+    let o = std.bytes.Bytes.new()
+    std.json.push_str_with(mut o, s, std.json.PutStrOptions {})
+    o.to_str() ?? "\"\""
+}
+
+priv fn num_text(x: f64) -> str {
+    let s = ""
+    page.cv_push_num(mut s, x)
+    s
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, page.OpenError } {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        let film = if a.len() > 0 { a[0].clone() } else { ".ref/film/czechia-motorways" }
+        let out = if a.len() > 1 { a[1].clone() } else { ".ref/web/out" }
+        let seeks: u64 = if a.len() > 2 { std.num.parse_u64(a[2]) ?? 40 } else { 40 }
+        let last: f64 = if a.len() > 3 { std.num.parse_f64(a[3]) ?? 100.0 } else { 100.0 }
+        std.sys.Fs.make_dir_all(out)?
+        let t0 = std.sys.Clock.now()
+        let w = page.open(film)?
+        let t1 = std.sys.Clock.now()
+        std.sys.Stdio.eprintln("open: ${(t1 - t0) / 1000000} ms, ${w.vm.host.doc.nodes.len()} nodes, length ${w.length} s")
+        let frames = std.bytes.Bytes.new()
+        let index = "["
+        let styles = std.bytes.Bytes.new()
+        let pos: u64 = 0
+        let worst: u64 = 0
+        let total: u64 = 0
+        for k in 0..seeks {
+            // whole frames at 60 fps, as the recording has them
+            let frame = (last * 60.0 * k.to_f64() / seeks.to_f64()).to_u64()
+            let t = frame.to_f64() / 60.0
+            let s0 = std.sys.Clock.now()
+            w.seek(t)
+            let s1 = std.sys.Clock.now()
+            let ns = s1 - s0
+            total += ns
+            if ns > worst { worst = ns }
+            // every canvas, one after another, as one frame
+            let cmds: Vec<f32> = []
+            for c in w.vm.host.ctxs { c.emit(page.IDENT, 1.0, mut cmds) }
+            cmds.push(0.0)
+            for x in cmds { push_f32(mut frames, x) }
+            if k > 0 { index.push(",") }
+            index.push("[${frame},${pos},${cmds.len()}]")
+            pos += cmds.len()
+            styles.push_str("@ ${frame}\n")
+            for i in 0..w.vm.host.doc.nodes.len() {
+                let n = i.to_u32()
+                if w.vm.host.doc.nodes[i].inline.len() == 0 { continue }
+                let id = w.vm.host.doc.attr(n, "id") ?? w.vm.host.doc.attr(n, "data-hf-authored-id") ?? "#${i}"
+                styles.push_str("${id}\t${w.vm.host.style_text(n)}\n")
+            }
+        }
+        index.push("]")
+        std.sys.Fs.write("${out}/frames.f32", std.bytes.Bytes.into_vec(frames))?
+        std.sys.write_text("${out}/index.json", index)?
+        std.sys.Fs.write("${out}/styles.txt", std.bytes.Bytes.into_vec(styles))?
+        let tb = std.bytes.Bytes.new()
+        tb.push_str("{\"strings\":[")
+        for i in 0..w.vm.host.tables.strings.len() {
+            if i > 0 { tb.push_str(",") }
+            tb.push_str(json_str(w.vm.host.tables.strings[i]))
+        }
+        tb.push_str("],\"images\":[")
+        for i in 0..w.vm.host.tables.images.len() {
+            if i > 0 { tb.push_str(",") }
+            tb.push_str(json_str(w.vm.host.tables.images[i]))
+        }
+        tb.push_str("],\"paths\":[")
+        for i in 0..w.vm.host.tables.paths.len() {
+            if i > 0 { tb.push_str(",") }
+            tb.push_str("[")
+            let p = w.vm.host.tables.paths[i]
+            for j in 0..p.len() {
+                if j > 0 { tb.push_str(",") }
+                tb.push_str(num_text(p[j].to_f64()))
+            }
+            tb.push_str("]")
+        }
+        tb.push_str("]}")
+        std.sys.Fs.write("${out}/tables.json", std.bytes.Bytes.into_vec(tb))?
+        let rep = std.bytes.Bytes.new()
+        rep.push_str("open ${(t1 - t0) / 1000000} ms; seek mean ${total / std.num.max(seeks, 1) / 1000} us, worst ${worst / 1000} us\n")
+        rep.push_str("unsupported:\n")
+        for u in w.unsupported() { rep.push_str("  ${u}\n") }
+        rep.push_str("errors:\n")
+        for e in w.errors { rep.push_str("  ${e}\n") }
+        rep.push_str("console:\n")
+        for l in w.vm.host.log { rep.push_str("  ${l}\n") }
+        rep.push_str("media:\n")
+        for m in w.media { rep.push_str("  ${m.id} ${m.src} start ${m.start} duration ${m.duration} volume ${m.volume}\n") }
+        std.sys.Fs.write("${out}/report.txt", std.bytes.Bytes.into_vec(rep))?
+        std.sys.Stdio.eprintln("seek: mean ${total / std.num.max(seeks, 1) / 1000} us, worst ${worst / 1000} us; ${w.errors.len()} errors")
+        0
+    }
+}

@@ -1,0 +1,468 @@
+namespace page
+
+// Drawing commands of a whole frame (docs/web-engine.md): walks the boxes in the painting order of CSS 2.1, appendix E.
+
+/// Keeps what does not change between frames, so that painting a frame allocates nothing.
+pub struct Painter {
+    /// First and one past the last run in Doc.runs, by text node.
+    priv from: Vec<u32> = [], priv to: Vec<u32> = []
+    priv nruns: u64 = 0
+    /// Boxes that wait for their turn, for all open stacking contexts.
+    priv wait: Vec<Later> = []
+    priv faces: Set<str> = Set.new()
+}
+@derive(Copy) priv struct Later { node: u32, z: i64, ctx: Mat }
+
+pub fn Painter.new() -> Painter { Painter {} }
+
+/// The matrices are written as f32.
+priv fn pt_mat(mut o: Vec<f32>, m: Mat) {
+    for v in [m.a, m.b, m.c, m.d, m.e, m.f] { o.push(v.to_f32()) }
+}
+priv fn pt_color(mut o: Vec<f32>, c: Rgba) {
+    for v in [c.r, c.g, c.b, c.a] { o.push(v.to_f32()) }
+}
+priv fn pt_box(mut o: Vec<f32>, x: f64, y: f64, w: f64, h: f64, r0: f64) {
+    let r = std.f64.max(0.0, std.f64.min(r0, std.f64.min(w / 2.0, h / 2.0)))
+    o.push(-1.0)
+    if r > 0.0 {
+        for v in [6.0f64, 5.0, x, y, w, h, r] { o.push(v.to_f32()) }
+    } else {
+        for v in [5.0f64, 4.0, x, y, w, h] { o.push(v.to_f32()) }
+    }
+}
+priv fn pt_fill(mut o: Vec<f32>, m: Mat, c: Rgba, blur: f64, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    o.push(1.0)
+    o.push(0.0)
+    pt_mat(mut o, m)
+    pt_color(mut o, c)
+    o.push(blur.to_f32())
+    pt_box(mut o, x, y, w, h, r)
+}
+priv fn pt_stroke(mut o: Vec<f32>, m: Mat, c: Rgba, width: f64, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    for v in [2.0f64, width, 0.0, 0.0, 0.0] { o.push(v.to_f32()) }
+    pt_mat(mut o, m)
+    pt_color(mut o, c)
+    o.push(0.0)
+    pt_box(mut o, x, y, w, h, r)
+}
+priv fn pt_clip(mut o: Vec<f32>, m: Mat, inverse: bool, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    o.push(7.0)
+    o.push(0.0)
+    o.push(if inverse { 1.0 } else { 0.0 })
+    pt_mat(mut o, m)
+    pt_box(mut o, x, y, w, h, r)
+}
+/// Browsers draw boxes on whole pixels: both edges are rounded, halves up. Transforms come after that.
+priv fn pt_snap(a: Area) -> Area {
+    let x = pt_round(a.x)
+    let y = pt_round(a.y)
+    Area { x, y, w: pt_round(a.x + a.w) - x, h: pt_round(a.y + a.h) - y, there: a.there }
+}
+priv fn pt_round(v: f64) -> f64 { std.f64.floor(v + 0.5) }
+
+priv fn pt_len(l: Len, base: f64) -> f64 {
+    match l {
+        .Auto => 0.0,
+        .Px { v } => v,
+        .Pct { v } => base * v / 100.0,
+        .Calc { px, pct } => px + base * pct / 100.0,
+    }
+}
+priv fn pt_origin(l: Len, base: f64) -> f64 { if l == .Auto { base / 2.0 } else { pt_len(l, base) } }
+
+/// One radius for the box. Different corners are reported.
+priv fn pt_radius(s: Computed, a: Area, mut t: Tables) -> f64 {
+    let r = pt_len(s.radius[0], std.f64.min(a.w, a.h))
+    if s.radius[1] != s.radius[0] || s.radius[2] != s.radius[0] || s.radius[3] != s.radius[0] { t.note("border-radius that differs by corner") }
+    r
+}
+
+/// A clip outside its time: nothing in it is seen.
+priv fn pt_hidden(d: Doc, n: u32) -> bool { !d.style[n.to_u64()].visible && d.has_attr(n, "data-hf-clip-hidden") }
+priv fn pt_positioned(s: Computed) -> bool { s.position != .Static }
+/// The box makes a stacking context.
+priv fn pt_context(s: Computed) -> bool {
+    s.opacity < 1.0 || s.transform != "none" || s.clip.is_some() || s.position == .Fixed || (s.position != .Static && s.z.is_some())
+}
+
+/// Appends the commands of the page as it is now, and the 0 that ends a frame.
+pub fn paint(mut k: Painter, mut p: Page, mut o: Vec<f32>) {
+    p.ensure_layout()
+    k.index_runs(p.doc)
+    k.wait.clear()
+    let top = p.doc.html()
+    if top != NONE { k.context(mut p, top, IDENT, mut o) }
+    o.push(0.0)
+}
+
+priv fn Painter.index_runs(mut k: Painter, d: Doc) {
+    let n = d.nodes.len()
+    // cheap enough to do every frame: layout may have changed the runs without changing their number
+    k.from.clear()
+    k.to.clear()
+    for _ in 0..n {
+        k.from.push(0)
+        k.to.push(0)
+    }
+    for i in 0..d.runs.len() {
+        let r = d.runs[i].node.to_u64()
+        if k.to[r] == 0 { k.from[r] = i.to_u32() }
+        k.to[r] = i.to_u32() + 1
+    }
+}
+
+/// Paints a box that is a stacking context, or a positioned one that is treated like one.
+/// `outer` is the matrix of its parent box.
+priv fn Painter.context(mut k: Painter, mut p: Page, n: u32, outer: Mat, mut o: Vec<f32>) {
+    let i = n.to_u64()
+    let depth: u64 = 0
+    let m = outer
+    let start = o.len()
+    {
+        let s = p.doc.style[i]
+        let a = p.doc.area[i]
+        if s.opacity <= 0.0 { return }
+        if s.transform != "none" {
+            let own = box_matrix(s.transform, a.x, a.y, a.w, a.h, pt_origin(s.origin[0], a.w), pt_origin(s.origin[1], a.h)) catch { NotFlat { what } => {
+                p.tables.note(what)
+                IDENT
+            } }
+            m = outer.mul(own)
+        }
+        if s.opacity < 1.0 {
+            o.push(8.0)
+            o.push(s.opacity.to_f32())
+            depth += 1
+        }
+        if s.clip is .Some(c) {
+            let l = pt_len(c.l, a.w)
+            let t = pt_len(c.t, a.h)
+            let w = a.w - l - pt_len(c.r, a.w)
+            let h = a.h - t - pt_len(c.b, a.h)
+            o.push(5.0)
+            depth += 1
+            pt_clip(mut o, m, false, a.x + l, a.y + t, std.f64.max(0.0, w), std.f64.max(0.0, h), c.round)
+        }
+    }
+    let base = k.wait.len()
+    let inside: u64 = 0
+    let head = o.len()
+    let own = k.own_box(mut p, n, m, mut o)
+    let empty = o.len() == head
+    // boxes that wait are collected first, because those with a negative z come before the content
+    k.collect(p.doc, n, m, !p.shows_inside)
+    let end = k.wait.len()
+    if own {
+        o.push(5.0)
+        inside += 1
+        k.clip_content(mut p, n, m, mut o)
+    }
+    let body = o.len()
+    k.sort(base, end)
+    let j = base
+    while j < end && k.wait[j].z < 0 {
+        k.later(mut p, n, j, m, mut o)
+        j += 1
+    }
+    k.children(mut p, n, m, mut o)
+    while j < end {
+        k.later(mut p, n, j, m, mut o)
+        j += 1
+    }
+    while k.wait.len() > base { let _ = k.wait.pop() ?? Later { node: NONE, z: 0, ctx: IDENT } }
+    if empty && o.len() == body {
+        o.truncate(start) // nothing was drawn
+        return
+    }
+    for _ in 0..depth + inside { o.push(6.0) }
+}
+
+/// Stable, by z. The lists are short.
+priv fn Painter.sort(mut k: Painter, base: u64, end: u64) {
+    let i = base + 1
+    while i < end {
+        let x = k.wait[i]
+        let j = i
+        while j > base && k.wait[j - 1].z > x.z {
+            k.wait[j] = k.wait[j - 1]
+            j -= 1
+        }
+        k.wait[j] = x
+        i += 1
+    }
+}
+
+/// Boxes under `n` that paint after the content of the context: positioned ones and contexts.
+priv fn Painter.collect(mut k: Painter, d: Doc, n: u32, m: Mat, skip: bool) {
+    let c = d.nodes[n.to_u64()].first
+    while c != NONE {
+        let i = c.to_u64()
+        if d.nodes[i].kind == .Element && !d.nodes[i].in_template && !(skip && pt_hidden(d, c)) {
+            let s = d.style[i]
+            if s.display != .None {
+                let pos = pt_positioned(s)
+                if pos || pt_context(s) {
+                    k.wait.push(Later { node: c, z: if pos { s.z ?? 0 } else { 0 }, ctx: m })
+                }
+                if !pt_context(s) { k.collect(d, c, m, skip) }
+            }
+        }
+        c = d.nodes[i].next
+    }
+}
+
+/// Paints a waiting box, inside the clips of the boxes between it and the context.
+priv fn Painter.later(mut k: Painter, mut p: Page, top: u32, j: u64, m: Mat, mut o: Vec<f32>) {
+    let n = k.wait[j].node
+    let clips: u64 = 0
+    let start = o.len()
+    let how = p.doc.style[n.to_u64()].position
+    let at = p.doc.nodes[n.to_u64()].parent
+    while at != top && at != NONE && how != .Fixed {
+        let i = at.to_u64()
+        // an absolute box escapes the clips of boxes that are not its containing block
+        let holds = how != .Absolute || pt_positioned(p.doc.style[i])
+        if holds && p.doc.style[i].position == .Absolute { how = .Absolute } else if holds && how == .Absolute { how = .Static }
+        if holds && pt_clips(p.doc, at) {
+            o.push(5.0)
+            clips += 1
+            k.clip_content(mut p, at, m, mut o)
+        }
+        at = p.doc.nodes[i].parent
+    }
+    let body = o.len()
+    if pt_context(p.doc.style[n.to_u64()]) {
+        k.context(mut p, n, m, mut o)
+    } else {
+        k.plain(mut p, n, m, mut o)
+    }
+    if o.len() == body {
+        o.truncate(start)
+        return
+    }
+    for _ in 0..clips { o.push(6.0) }
+}
+
+/// The box cuts what sticks out, and something may stick out: rounded corners, or content beyond the edges.
+priv fn pt_clips(d: Doc, n: u32) -> bool {
+    let i = n.to_u64()
+    let s = d.style[i]
+    if !(s.clips_x || s.clips_y) || !d.area[i].there { return false }
+    let a = d.area[i]
+    // a box that covers the whole page cuts nothing that can be seen
+    !(a.x <= 0.0 && a.y <= 0.0 && a.x + a.w >= d.view_w && a.y + a.h >= d.view_h && s.transform == "none")
+}
+priv fn Painter.clip_content(k: Painter, mut p: Page, n: u32, m: Mat, mut o: Vec<f32>) {
+    let i = n.to_u64()
+    let s = p.doc.style[i]
+    let a = pt_snap(p.doc.area[i])
+    let r = pt_radius(s, a, mut p.tables)
+    let b = s.border
+    pt_clip(mut o, m, false, a.x + b.l, a.y + b.t, a.w - b.l - b.r, a.h - b.t - b.b, r - std.f64.max(b.l, b.t))
+}
+
+/// A box in the flow: itself, then its content.
+priv fn Painter.plain(mut k: Painter, mut p: Page, n: u32, m: Mat, mut o: Vec<f32>) {
+    let clips = k.own_box(mut p, n, m, mut o) && !k.fits(p.doc, n)
+    let start = o.len()
+    if clips {
+        o.push(5.0)
+        k.clip_content(mut p, n, m, mut o)
+    }
+    let body = o.len()
+    k.children(mut p, n, m, mut o)
+    if o.len() == body { o.truncate(start) } else if clips { o.push(6.0) }
+}
+
+/// A square box that holds only lines of text, all inside it: its clip would cut nothing.
+priv fn Painter.fits(k: Painter, d: Doc, n: u32) -> bool {
+    let i = n.to_u64()
+    if d.style[i].radius[0] != (.Px { v: 0.0 }) { return false }
+    let a = d.area[i]
+    let c = d.nodes[i].first
+    while c != NONE {
+        let j = c.to_u64()
+        if d.nodes[j].kind == .Element { return false }
+        for q in k.from[j].to_u64()..k.to[j].to_u64() {
+            let r = d.runs[q]
+            if r.x < a.x || r.x + r.w > a.x + a.w || r.baseline > a.y + a.h || r.text.ends_with("\u{2026}") { return false }
+        }
+        c = d.nodes[j].next
+    }
+    true
+}
+
+priv fn Painter.children(mut k: Painter, mut p: Page, n: u32, m: Mat, mut o: Vec<f32>) {
+    let c = p.doc.nodes[n.to_u64()].first
+    while c != NONE {
+        let i = c.to_u64()
+        let kind = p.doc.nodes[i].kind
+        if kind == .Element && !p.doc.nodes[i].in_template && (p.shows_inside || !pt_hidden(p.doc, c)) {
+            let s = p.doc.style[i]
+            if s.display != .None && !pt_positioned(s) && !pt_context(s) { k.plain(mut p, c, m, mut o) }
+        } else if kind == .Text && k.to[i] > 0 {
+            k.text(mut p, n, c, m, mut o)
+        }
+        c = p.doc.nodes[i].next
+    }
+}
+
+/// Shadow, background, border, outline and picture of a box. True if its content is to be clipped.
+priv fn Painter.own_box(k: Painter, mut p: Page, n: u32, m: Mat, mut o: Vec<f32>) -> bool {
+    let i = n.to_u64()
+    let a = pt_snap(p.doc.area[i])
+    let s = p.doc.style[i]
+    if !a.there { return false }
+    if s.visible && a.w > 0.0 && a.h > 0.0 && s.display != .Contents {
+        let r = pt_radius(s, a, mut p.tables)
+        if s.box_shadow.len() > 0 {
+            o.push(5.0)
+            pt_clip(mut o, m, true, a.x, a.y, a.w, a.h, r)
+            let q = s.box_shadow.len()
+            while q > 0 {
+                q -= 1
+                let h = s.box_shadow[q]
+                if h.inset { p.tables.note("inset box-shadow"); continue }
+                pt_fill(mut o, m, h.color, h.blur / 2.0, a.x + h.x - h.spread, a.y + h.y - h.spread, a.w + 2.0 * h.spread, a.h + 2.0 * h.spread, if r > 0.0 { r + h.spread } else { 0.0 })
+            }
+            o.push(6.0)
+        }
+        if s.back_color.a > 0.0 { pt_fill(mut o, m, s.back_color, 0.0, a.x, a.y, a.w, a.h, r) }
+        match s.back {
+            .None => {},
+            .Linear { .. } => p.tables.note("background: linear-gradient()"),
+            .Url { .. } => p.tables.note("background: url()"),
+        }
+        let b = s.border
+        let col = s.border_color
+        let same = b.t == b.r && b.t == b.b && b.t == b.l && col[0] == col[1] && col[0] == col[2] && col[0] == col[3]
+        for q in 0..4 {
+            if s.border_style[q] != .None && s.border_style[q] != .Solid && s.border_style[q] != .Hidden { p.tables.note("border style other than solid") }
+        }
+        if same && b.t > 0.0 {
+            if col[0].a > 0.0 { pt_stroke(mut o, m, col[0], b.t, a.x + b.t / 2.0, a.y + b.t / 2.0, a.w - b.t, a.h - b.t, r - b.t / 2.0) }
+        } else if b.t > 0.0 || b.r > 0.0 || b.b > 0.0 || b.l > 0.0 {
+            if r > 0.0 {
+                o.push(5.0)
+                pt_clip(mut o, m, false, a.x, a.y, a.w, a.h, r)
+            }
+            if b.t > 0.0 && col[0].a > 0.0 { pt_fill(mut o, m, col[0], 0.0, a.x, a.y, a.w, b.t, 0.0) }
+            if b.r > 0.0 && col[1].a > 0.0 { pt_fill(mut o, m, col[1], 0.0, a.x + a.w - b.r, a.y, b.r, a.h, 0.0) }
+            if b.b > 0.0 && col[2].a > 0.0 { pt_fill(mut o, m, col[2], 0.0, a.x, a.y + a.h - b.b, a.w, b.b, 0.0) }
+            if b.l > 0.0 && col[3].a > 0.0 { pt_fill(mut o, m, col[3], 0.0, a.x, a.y, b.l, a.h, 0.0) }
+            if r > 0.0 { o.push(6.0) }
+        }
+        if s.outline != .None && s.outline_w > 0.0 && s.outline_color.a > 0.0 {
+            let w = s.outline_w
+            let g = s.outline_offset + w / 2.0
+            pt_stroke(mut o, m, s.outline_color, w, a.x - g, a.y - g, a.w + 2.0 * g, a.h + 2.0 * g, if r > 0.0 { r + g } else { 0.0 })
+        }
+        let tag = p.doc.nodes[i].tag
+        if tag == "img" { k.picture(mut p, n, m, r, mut o) }
+        if tag == "video" || tag == "svg" || tag == "iframe" { p.tables.note("<${tag}>") }
+        if tag == "canvas" { k.canvas(p, n, m, mut o) }
+    }
+    pt_clips(p.doc, n)
+}
+
+/// The content box and the picture's size there.
+priv fn pt_content(d: Doc, i: u64) -> Area {
+    let a = d.area[i]
+    let s = d.style[i]
+    let b = s.border
+    let l = b.l + pt_len(s.pl, a.w)
+    let t = b.t + pt_len(s.pt, a.w)
+    pt_snap(Area { x: a.x + l, y: a.y + t, w: a.w - l - b.r - pt_len(s.pr, a.w), h: a.h - t - b.b - pt_len(s.pb, a.w), there: true })
+}
+
+priv fn Painter.picture(k: Painter, mut p: Page, n: u32, m: Mat, r: f64, mut o: Vec<f32>) {
+    let i = n.to_u64()
+    let pw = p.doc.nodes[i].pic_w
+    let ph = p.doc.nodes[i].pic_h
+    if pw <= 0.0 || ph <= 0.0 { return }
+    let a = pt_content(p.doc, i)
+    if a.w <= 0.0 || a.h <= 0.0 { return }
+    let src = p.local_path(p.doc.attr_view(n, "src"))
+    let id = p.tables.image(src)
+    let kx = a.w / pw
+    let ky = a.h / ph
+    let zx = kx
+    let zy = ky
+    match p.doc.style[i].fit {
+        .Fill => {},
+        .Cover => { zx = std.f64.max(kx, ky); zy = zx },
+        .Contain => { zx = std.f64.min(kx, ky); zy = zx },
+        .None => { zx = 1.0; zy = 1.0 },
+        .ScaleDown => { zx = std.f64.min(1.0, std.f64.min(kx, ky)); zy = zx },
+    }
+    // the part of the picture that is seen, and where it goes
+    let sw = std.f64.min(pw, a.w / zx)
+    let sh = std.f64.min(ph, a.h / zy)
+    let dw = sw * zx
+    let dh = sh * zy
+    if r > 0.0 {
+        o.push(5.0)
+        pt_clip(mut o, m, false, a.x, a.y, a.w, a.h, r)
+    }
+    o.push(4.0)
+    o.push(id.to_f32())
+    for v in [(pw - sw) / 2.0, (ph - sh) / 2.0, sw, sh, a.x + (a.w - dw) / 2.0, a.y + (a.h - dh) / 2.0, dw, dh, 1.0] { o.push(v.to_f32()) }
+    pt_mat(mut o, m)
+    if r > 0.0 { o.push(6.0) }
+}
+
+priv fn Painter.canvas(k: Painter, p: Page, n: u32, m: Mat, mut o: Vec<f32>) {
+    let i = n.to_u64()
+    let a = pt_content(p.doc, i)
+    for q in 0..p.ctxs.len() {
+        if p.ctx_node[q] == n {
+            let w = p.ctxs[q].w
+            let h = p.ctxs[q].h
+            if w <= 0.0 || h <= 0.0 { return }
+            let to = if a.x == 0.0 && a.y == 0.0 && a.w == w && a.h == h { m } else { m.translate(a.x, a.y).scale(a.w / w, a.h / h) }
+            // a canvas is a picture of its own: it cannot draw outside, except where it fills the page
+            let whole = to == IDENT && w >= p.doc.view_w && h >= p.doc.view_h
+            if !whole {
+                o.push(5.0)
+                pt_clip(mut o, m, false, a.x, a.y, a.w, a.h, 0.0)
+            }
+            p.ctxs[q].emit(to, 1.0, mut o)
+            if !whole { o.push(6.0) }
+            return
+        }
+    }
+}
+
+priv fn Painter.text(mut k: Painter, mut p: Page, el: u32, t: u32, m: Mat, mut o: Vec<f32>) {
+    let e = el.to_u64()
+    let s = p.doc.style[e]
+    if !s.visible || s.size <= 0.0 { return }
+    let face = p.fonts.find(s.family, s.weight, s.italic)
+    if face == NONE {
+        p.tables.note("text without a font file: ${s.family.get_cloned(0) ?? ""}")
+        face = 0
+    }
+    let weight = s.weight + 1024.0 * face.to_f64()
+    for q in k.from[t.to_u64()].to_u64()..k.to[t.to_u64()].to_u64() {
+        let r = p.doc.runs[q]
+        if r.node != t || r.text.is_empty() { continue }
+        let id = p.tables.string(r.text).to_f32()
+        let j = s.text_shadow.len()
+        while j > 0 {
+            j -= 1
+            let h = s.text_shadow[j]
+            pt_text(mut o, id, r, s, weight, m.translate(h.x, h.y), h.color, h.blur / 2.0)
+        }
+        pt_text(mut o, id, r, s, weight, m, s.color, 0.0)
+    }
+}
+priv fn pt_text(mut o: Vec<f32>, id: f32, r: Run, s: Computed, weight: f64, m: Mat, c: Rgba, blur: f64) {
+    o.push(3.0)
+    o.push(id)
+    for v in [r.x, pt_round(r.baseline), 0.0, s.size, weight, s.spacing, if s.tabular { 1.0 } else { 0.0 }] { o.push(v.to_f32()) }
+    pt_mat(mut o, m)
+    pt_color(mut o, c)
+    o.push(0.0)
+    o.push(blur.to_f32())
+}

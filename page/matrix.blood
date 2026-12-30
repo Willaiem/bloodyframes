@@ -1,0 +1,249 @@
+namespace page
+
+// 2D matrices, and CSS transform text turned into one.
+
+/// x' = a x + c y + e, y' = b x + d y + f
+@derive(Copy, Eq) pub struct Mat { pub a: f64 = 1.0, pub b: f64 = 0.0, pub c: f64 = 0.0, pub d: f64 = 1.0, pub e: f64 = 0.0, pub f: f64 = 0.0 }
+
+pub const IDENT: Mat = Mat { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+
+/// m after n: a point goes through n first.
+pub fn Mat.mul(m: Mat, n: Mat) -> Mat {
+    Mat {
+        a: m.a * n.a + m.c * n.b, b: m.b * n.a + m.d * n.b
+        c: m.a * n.c + m.c * n.d, d: m.b * n.c + m.d * n.d
+        e: m.a * n.e + m.c * n.f + m.e, f: m.b * n.e + m.d * n.f + m.f
+    }
+}
+pub fn Mat.x(m: Mat, x: f64, y: f64) -> f64 { m.a * x + m.c * y + m.e }
+pub fn Mat.y(m: Mat, x: f64, y: f64) -> f64 { m.b * x + m.d * y + m.f }
+pub fn Mat.translate(m: Mat, x: f64, y: f64) -> Mat { Mat { e: m.e + m.a * x + m.c * y, f: m.f + m.b * x + m.d * y, ..m } }
+pub fn Mat.scale(m: Mat, x: f64, y: f64) -> Mat { Mat { a: m.a * x, b: m.b * x, c: m.c * y, d: m.d * y, ..m } }
+pub fn Mat.rotate(m: Mat, rad: f64) -> Mat {
+    let s = std.f64.sin(rad)
+    let k = std.f64.cos(rad)
+    m.mul(Mat { a: k, b: s, c: 0.0 - s, d: k, e: 0.0, f: 0.0 })
+}
+pub fn Mat.det(m: Mat) -> f64 { m.a * m.d - m.b * m.c }
+pub fn Mat.invert(m: Mat) -> Option<Mat> {
+    let det = m.det()
+    if det == 0.0 || !std.f64.is_finite(det) { return .None }
+    let a = m.d / det
+    let b = 0.0 - m.b / det
+    let c = 0.0 - m.c / det
+    let d = m.a / det
+    .Some(Mat { a, b, c, d, e: 0.0 - (a * m.e + c * m.f), f: 0.0 - (b * m.e + d * m.f) })
+}
+/// No rotation or skew.
+pub fn Mat.is_axis(m: Mat) -> bool { m.b == 0.0 && m.c == 0.0 }
+/// Keeps circles round: a rotation and one scale.
+pub fn Mat.is_similar(m: Mat) -> bool {
+    std.f64.abs(m.a - m.d) < 1e-9 && std.f64.abs(m.b + m.c) < 1e-9 || std.f64.abs(m.a + m.d) < 1e-9 && std.f64.abs(m.b - m.c) < 1e-9
+}
+/// How much lengths grow, on average.
+pub fn Mat.scale_of(m: Mat) -> f64 { std.f64.sqrt(std.f64.abs(m.det())) }
+
+/// A transform that cannot be drawn flat, by the name of what makes it so, or text that does not parse.
+pub struct NotFlat { pub what: str }
+
+/// 4x4, column major as in matrix3d(): m[col * 4 + row]
+priv struct Mx4 { m: [f64; 16] }
+
+priv fn mx_ident() -> Mx4 { Mx4 { m: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] } }
+priv fn mx_mul(p: Mx4, q: Mx4) -> Mx4 {
+    let r = mx_ident()
+    for col in 0..4 {
+        for row in 0..4 {
+            let s = 0.0
+            for k in 0..4 { s += p.m[k * 4 + row] * q.m[col * 4 + k] }
+            r.m[col * 4 + row] = s
+        }
+    }
+    r
+}
+priv fn mx_2d(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) -> Mx4 {
+    Mx4 { m: [a, b, 0.0, 0.0, c, d, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, e, f, 0.0, 1.0] }
+}
+
+/// One function of a transform list: its name in small letters and its arguments as text.
+priv struct MxFn { name: str, args: Vec<str> }
+
+priv fn mx_split(text: str) -> Vec<MxFn> fails { NotFlat } {
+    let out: Vec<MxFn> = []
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let c = text.byte(i)
+        if std.text.is_ascii_space(c) || c == ',' { i += 1; continue }
+        let s = i
+        while i < n && text.byte(i) != '(' { i += 1 }
+        if i >= n { fail NotFlat { what: "transform `$text`" } }
+        let name = std.text.ascii_lower_str(text[s..i].trim())
+        i += 1
+        let a = i
+        while i < n && text.byte(i) != ')' { i += 1 }
+        if i >= n { fail NotFlat { what: "transform `$text`" } }
+        let e = i
+        i += 1
+        let args: Vec<str> = []
+        let j = a
+        while j < e {
+            let b = text.byte(j)
+            if std.text.is_ascii_space(b) || b == ',' { j += 1; continue }
+            let k = j
+            while k < e && !std.text.is_ascii_space(text.byte(k)) && text.byte(k) != ',' { k += 1 }
+            args.push(text[j..k].clone())
+            j = k
+        }
+        out.push(MxFn { name, args })
+    }
+    out
+}
+
+/// A length: px, a percentage of `of`, or a bare 0.
+priv fn mx_len(t: str, of: f64) -> f64 fails { NotFlat } {
+    if t.ends_with("px") { return std.num.parse_f64(t[0..t.len() - 2]) catch { _ => fail NotFlat { what: "length `$t`" } } }
+    if t.ends_with("%") {
+        let v = std.num.parse_f64(t[0..t.len() - 1]) catch { _ => fail NotFlat { what: "length `$t`" } }
+        return v * of / 100.0
+    }
+    let v = std.num.parse_f64(t) catch { _ => fail NotFlat { what: "length `$t`" } }
+    if v != 0.0 { fail NotFlat { what: "length `$t` without a unit" } }
+    0.0
+}
+priv fn mx_num(t: str) -> f64 fails { NotFlat } {
+    if t.ends_with("%") {
+        let v = std.num.parse_f64(t[0..t.len() - 1]) catch { _ => fail NotFlat { what: "number `$t`" } }
+        return v / 100.0
+    }
+    std.num.parse_f64(t) catch { _ => fail NotFlat { what: "number `$t`" } }
+}
+/// An angle in radians.
+pub fn css_angle(t: str) -> f64 fails { NotFlat } {
+    let units: [str; 4] = ["deg", "grad", "rad", "turn"]
+    let per: [f64; 4] = [std.f64.PI / 180.0, std.f64.PI / 200.0, 1.0, std.f64.TAU]
+    for k in 0..4 {
+        if t.ends_with(units[k]) {
+            let v = std.num.parse_f64(t[0..t.len() - units[k].len()]) catch { _ => fail NotFlat { what: "angle `$t`" } }
+            return v * per[k]
+        }
+    }
+    let v = std.num.parse_f64(t) catch { _ => fail NotFlat { what: "angle `$t`" } }
+    if v != 0.0 { fail NotFlat { what: "angle `$t` without a unit" } }
+    0.0
+}
+priv fn mx_arg(f: MxFn, i: u64) -> str fails { NotFlat } {
+    let .Some(a) = f.args.get_view(i) else { fail NotFlat { what: "${f.name}() with too few arguments" } }
+    a.clone()
+}
+priv fn mx_rot3(x: f64, y: f64, z: f64, a: f64) -> Mx4 {
+    let l = std.f64.sqrt(x * x + y * y + z * z)
+    if l == 0.0 { return mx_ident() }
+    let u = x / l
+    let v = y / l
+    let w = z / l
+    let s = std.f64.sin(a)
+    let c = std.f64.cos(a)
+    let k = 1.0 - c
+    Mx4 { m: [
+        c + u * u * k, v * u * k + w * s, w * u * k - v * s, 0.0
+        u * v * k - w * s, c + v * v * k, w * v * k + u * s, 0.0
+        u * w * k + v * s, v * w * k - u * s, c + w * w * k, 0.0
+        0.0, 0.0, 0.0, 1.0
+    ] }
+}
+
+priv fn mx_one(f: MxFn, w: f64, h: f64) -> Mx4 fails { NotFlat } {
+    let n = f.args.len()
+    let name: view str = f.name
+    if name == "translate" {
+        let x = mx_len(mx_arg(f, 0)?, w)?
+        let y = if n > 1 { mx_len(mx_arg(f, 1)?, h)? } else { 0.0 }
+        return mx_2d(1.0, 0.0, 0.0, 1.0, x, y)
+    }
+    if name == "translatex" { return mx_2d(1.0, 0.0, 0.0, 1.0, mx_len(mx_arg(f, 0)?, w)?, 0.0) }
+    if name == "translatey" { return mx_2d(1.0, 0.0, 0.0, 1.0, 0.0, mx_len(mx_arg(f, 0)?, h)?) }
+    if name == "translate3d" {
+        let r = mx_2d(1.0, 0.0, 0.0, 1.0, mx_len(mx_arg(f, 0)?, w)?, mx_len(mx_arg(f, 1)?, h)?)
+        r.m[14] = mx_len(mx_arg(f, 2)?, 0.0)?
+        return r
+    }
+    if name == "translatez" {
+        let r = mx_ident()
+        r.m[14] = mx_len(mx_arg(f, 0)?, 0.0)?
+        return r
+    }
+    if name == "scale" {
+        let x = mx_num(mx_arg(f, 0)?)?
+        let y = if n > 1 { mx_num(mx_arg(f, 1)?)? } else { x }
+        return mx_2d(x, 0.0, 0.0, y, 0.0, 0.0)
+    }
+    if name == "scalex" { return mx_2d(mx_num(mx_arg(f, 0)?)?, 0.0, 0.0, 1.0, 0.0, 0.0) }
+    if name == "scaley" { return mx_2d(1.0, 0.0, 0.0, mx_num(mx_arg(f, 0)?)?, 0.0, 0.0) }
+    if name == "scalez" {
+        let r = mx_ident()
+        r.m[10] = mx_num(mx_arg(f, 0)?)?
+        return r
+    }
+    if name == "scale3d" {
+        let r = mx_2d(mx_num(mx_arg(f, 0)?)?, 0.0, 0.0, mx_num(mx_arg(f, 1)?)?, 0.0, 0.0)
+        r.m[10] = mx_num(mx_arg(f, 2)?)?
+        return r
+    }
+    if name == "rotate" || name == "rotatez" {
+        let a = css_angle(mx_arg(f, 0)?)?
+        let s = std.f64.sin(a)
+        let c = std.f64.cos(a)
+        return mx_2d(c, s, 0.0 - s, c, 0.0, 0.0)
+    }
+    if name == "rotatex" { return mx_rot3(1.0, 0.0, 0.0, css_angle(mx_arg(f, 0)?)?) }
+    if name == "rotatey" { return mx_rot3(0.0, 1.0, 0.0, css_angle(mx_arg(f, 0)?)?) }
+    if name == "rotate3d" {
+        return mx_rot3(mx_num(mx_arg(f, 0)?)?, mx_num(mx_arg(f, 1)?)?, mx_num(mx_arg(f, 2)?)?, css_angle(mx_arg(f, 3)?)?)
+    }
+    if name == "skew" {
+        let x = std.f64.tan(css_angle(mx_arg(f, 0)?)?)
+        let y = if n > 1 { std.f64.tan(css_angle(mx_arg(f, 1)?)?) } else { 0.0 }
+        return mx_2d(1.0, y, x, 1.0, 0.0, 0.0)
+    }
+    if name == "skewx" { return mx_2d(1.0, 0.0, std.f64.tan(css_angle(mx_arg(f, 0)?)?), 1.0, 0.0, 0.0) }
+    if name == "skewy" { return mx_2d(1.0, std.f64.tan(css_angle(mx_arg(f, 0)?)?), 0.0, 1.0, 0.0, 0.0) }
+    if name == "matrix" {
+        if n != 6 { fail NotFlat { what: "matrix() with $n arguments" } }
+        return mx_2d(mx_num(f.args[0])?, mx_num(f.args[1])?, mx_num(f.args[2])?, mx_num(f.args[3])?, mx_num(f.args[4])?, mx_num(f.args[5])?)
+    }
+    if name == "matrix3d" {
+        if n != 16 { fail NotFlat { what: "matrix3d() with $n arguments" } }
+        let r = mx_ident()
+        for i in 0..16 { r.m[i] = mx_num(f.args[i])? }
+        return r
+    }
+    if name == "perspective" {
+        let d = mx_len(mx_arg(f, 0)?, 0.0) ?? 0.0
+        if d == 0.0 || mx_arg(f, 0)? == "none" { return mx_ident() }
+        fail NotFlat { what: "perspective()" }
+    }
+    fail NotFlat { what: "transform function ${f.name}()" }
+}
+
+/// The matrix of a CSS transform list on a box of w by h, before the transform-origin is applied.
+/// Functions that leave the plane (rotateX, translateZ, matrix3d) are flattened as a browser does without perspective; perspective is reported.
+pub fn css_matrix(text: str, w: f64, h: f64) -> Mat fails { NotFlat } {
+    let t = text.trim()
+    if t.is_empty() || t == "none" { return IDENT }
+    let all = mx_ident()
+    for f in mx_split(t)? { all = mx_mul(all, mx_one(f, w, h)?) }
+    let m = all.m
+    if m[3] != 0.0 || m[7] != 0.0 || m[15] == 0.0 { fail NotFlat { what: "a transform with perspective" } }
+    let k = m[15]
+    Mat { a: m[0] / k, b: m[1] / k, c: m[4] / k, d: m[5] / k, e: m[12] / k, f: m[13] / k }
+}
+
+/// The whole transform of a box at (x, y) of w by h on the page: origin moved there, the transform, and back. ox and oy are the origin inside the box.
+pub fn box_matrix(text: str, x: f64, y: f64, w: f64, h: f64, ox: f64, oy: f64) -> Mat fails { NotFlat } {
+    let t = css_matrix(text, w, h)?
+    if t == IDENT { return IDENT }
+    let px = x + ox
+    let py = y + oy
+    IDENT.translate(px, py).mul(t).translate(0.0 - px, 0.0 - py)
+}

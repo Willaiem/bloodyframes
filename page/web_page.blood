@@ -1,0 +1,709 @@
+namespace page
+
+// The page that scripts see: the document, fonts, canvases, Path2D objects and what is waiting for files.
+// page/web.blood puts these functions behind the natives of page/prelude.js; nothing here needs the JS engine.
+
+/// A file that a script asked for. The loop in page/run.blood reads it between tasks, so natives never touch files.
+pub struct Request {
+    pub id: u64
+    pub kind: u8 // 0 text (fetch), 1 picture of an element, 2 font face
+    pub url: str // as the script wrote it
+    pub path: str // under the project, "" when it cannot be read
+    pub node: u32 = NONE
+    pub family: str = "", pub weight: str = "", pub style: str = ""
+}
+
+/// A finished request, for the prelude: ok, the text of a fetch.
+pub struct Answer { pub id: u64, pub ok: bool, pub text: str = "" }
+
+pub struct Page {
+    pub doc: Doc
+    pub fonts: Fonts = Fonts.new()
+    pub tables: Tables = Tables {}
+    /// The project folder, with forward slashes and no slash at the end.
+    pub folder: str = ""
+    /// The clock of the page in milliseconds: performance.now, timers, requestAnimationFrame.
+    pub clock: f64 = 0.0
+    pub ctxs: Vec<Ctx> = []
+    pub ctx_node: Vec<u32> = []
+    pub paths: Vec<Path> = []
+    pub free_paths: Vec<u32> = []
+    /// Pictures by node: 1 loading, 2 broken. Missing: loaded or never asked.
+    pub pic_state: Map<u32, u8> = Map.new()
+    /// Sizes of picture files already read, by path.
+    pub pic_sizes: Map<str, PicSize> = Map.new()
+    pub requests: Vec<Request> = []
+    pub next_request: u64 = 1
+    /// console output, one line each, with the level first: 0 log, 2 warn, 3 error.
+    pub log: Vec<str> = []
+    /// Composition variables as JSON, by composition id ("" for the root).
+    pub variables: Map<str, str> = Map.new()
+    /// CanvasRenderingContext2D.prototype, for new contexts.
+    pub ctx_proto: js.Value = js.Value.undefined()
+    /// The face of the last canvas font asked for: its font text and number.
+    /// The page itself asks for `visibility: visible` somewhere, so a hidden clip may have visible parts.
+    pub shows_inside: bool = false
+    pub font_key: str = "", pub font_face: u32 = NONE
+}
+
+pub fn Page.new(move d: Doc, folder: str) -> Page {
+    let p = Page { doc: d }
+    p.folder = folder.replace("\\", "/")
+    while p.folder.ends_with("/") { p.folder = p.folder[0..p.folder.len() - 1].clone() }
+    p
+}
+
+// ---------------------------------------------------------------- style and layout when asked
+
+/// Computed styles up to date.
+pub fn Page.ensure_style(mut p: Page) {
+    if p.doc.style_dirty || p.doc.style.len() < p.doc.nodes.len() { cascade(mut p.doc) }
+}
+
+/// Styles and boxes up to date.
+pub fn Page.ensure_layout(mut p: Page) {
+    p.ensure_style()
+    if p.doc.layout_dirty || p.doc.area.len() < p.doc.nodes.len() {
+        let w = p.doc.view_w
+        let h = p.doc.view_h
+        layout(mut p.doc, mut p.fonts, w, h)
+    }
+}
+
+/// Properties whose computed value depends on layout.
+priv fn wp_needs_layout(prop: str) -> bool {
+    prop == "width" || prop == "height" || prop == "top" || prop == "left" || prop == "right" || prop == "bottom"
+        || prop.starts_with("margin") || prop.starts_with("padding") || prop == "transform-origin" || prop == "perspective-origin"
+        || prop == "inset" || prop == "min-width" || prop == "min-height" || prop == "max-width" || prop == "max-height"
+        || prop == "transform" || prop == "flex-basis" || prop == "line-height"
+}
+
+/// getComputedStyle(el).getPropertyValue(prop).
+pub fn Page.computed(mut p: Page, n: u32, prop: str) -> str {
+    if p.doc.nodes[n.to_u64()].kind != .Element { return "" }
+    if wp_needs_layout(prop) { p.ensure_layout() } else { p.ensure_style() }
+    computed_text(p.doc, n, prop)
+}
+
+// ---------------------------------------------------------------- inline style
+
+priv fn wp_find(d: Doc, n: u32, name: str) -> u64 {
+    let l = d.nodes[n.to_u64()].inline
+    for i in 0..l.len() {
+        if l[i].name == name { return i }
+    }
+    l.len()
+}
+
+pub fn Page.style_get(p: Page, n: u32, name: str) -> str {
+    let i = wp_find(p.doc, n, name)
+    let l = p.doc.nodes[n.to_u64()].inline
+    if i < l.len() { l[i].value.clone() } else { "" }
+}
+
+pub fn Page.style_priority(p: Page, n: u32, name: str) -> str {
+    let i = wp_find(p.doc, n, name)
+    let node = p.doc.nodes[n.to_u64()]
+    if i < node.inline.len() && i < node.inline_important.len() && node.inline_important[i] { "important" } else { "" }
+}
+
+/// style.setProperty(name, value, priority). The value is kept as written, trimmed.
+pub fn Page.style_set(mut p: Page, n: u32, name: str, value: str, important: bool) {
+    let ni = n.to_u64()
+    let v = value.trim()
+    let i = wp_find(p.doc, n, name)
+    if i < p.doc.nodes[ni].inline.len() {
+        if p.doc.nodes[ni].inline[i].value == v && wp_imp(p.doc, n, i) == important { return }
+        p.doc.nodes[ni].inline[i].value = v.clone()
+    } else {
+        p.doc.nodes[ni].inline.push(Attr { name: name.clone(), value: v.clone() })
+    }
+    while p.doc.nodes[ni].inline_important.len() < p.doc.nodes[ni].inline.len() { p.doc.nodes[ni].inline_important.push(false) }
+    p.doc.nodes[ni].inline_important[i] = important
+    restyle(mut p.doc, n)
+}
+priv fn wp_imp(d: Doc, n: u32, i: u64) -> bool {
+    let l = d.nodes[n.to_u64()].inline_important
+    i < l.len() && l[i]
+}
+
+pub fn Page.style_remove(mut p: Page, n: u32, name: str) {
+    let ni = n.to_u64()
+    let i = wp_find(p.doc, n, name)
+    if i >= p.doc.nodes[ni].inline.len() { return }
+    let _ = try p.doc.nodes[ni].inline.remove(i)
+    if i < p.doc.nodes[ni].inline_important.len() { let _ = try p.doc.nodes[ni].inline_important.remove(i) }
+    restyle(mut p.doc, n)
+}
+
+/// style.cssText and the style attribute as Chrome writes them: "a: b; c: d !important;".
+pub fn Page.style_text(p: Page, n: u32) -> str {
+    let out = ""
+    let node = p.doc.nodes[n.to_u64()]
+    for i in 0..node.inline.len() {
+        if i > 0 { out.push(" ") }
+        out.push(node.inline[i].name)
+        out.push(": ")
+        out.push(node.inline[i].value)
+        if i < node.inline_important.len() && node.inline_important[i] { out.push(" !important") }
+        out.push(";")
+    }
+    out
+}
+
+/// getAttribute: the style attribute comes from the inline declarations, which scripts change.
+pub fn Page.attr(p: Page, n: u32, name: str) -> Option<str> {
+    if name == "style" && p.doc.nodes[n.to_u64()].inline.len() > 0 { return .Some(p.style_text(n)) }
+    p.doc.attr(n, name)
+}
+
+/// setAttribute, with what follows from it: a canvas changes size, a picture starts to load.
+pub fn Page.set_attr(mut p: Page, n: u32, name0: str, value: str) {
+    let name = lower(name0)
+    p.doc.set_attr(n, name, value)
+    let tag = p.doc.nodes[n.to_u64()].tag.clone()
+    if tag == "canvas" && (name == "width" || name == "height") { p.canvas_resized(n) }
+    if (tag == "img" || tag == "video") && (name == "src" || (tag == "video" && name == "poster")) { p.ask_picture(n, value) }
+}
+
+pub fn Page.remove_attr(mut p: Page, n: u32, name0: str) {
+    let name = lower(name0)
+    p.doc.remove_attr(n, name)
+    if p.doc.nodes[n.to_u64()].tag == "canvas" && (name == "width" || name == "height") { p.canvas_resized(n) }
+}
+
+// ---------------------------------------------------------------- files
+
+/// The path under the project of a URL in the page, or "" when it is not a local file.
+pub fn Page.local_path(p: Page, url: str) -> str { local_url_path(url) }
+
+/// A URL of the page as a path under the project folder: "" for data:, blob: and other hosts.
+pub fn local_url_path(url0: str) -> str {
+    let url = url0.trim()
+    if url.is_empty() || url.starts_with("data:") || url.starts_with("blob:") { return "" }
+    let u = url.clone()
+    for origin in ["http://localhost/", "https://localhost/"] {
+        if u.starts_with(origin) { u = u[origin.len() - 1..u.len()].clone() }
+    }
+    if u.contains("://") || u.starts_with("//") { return "" }
+    // no query or fragment
+    for cut in ["?", "#"] {
+        let at = u.find(cut) ?? u.len()
+        u = u[0..at].clone()
+    }
+    let rel = wp_decode(u)
+    while rel.starts_with("./") { rel = rel[2..rel.len()].clone() }
+    while rel.starts_with("/") { rel = rel[1..rel.len()].clone() }
+    std.path.normalize(rel)
+}
+
+priv fn wp_decode(s: str) -> str {
+    if !s.contains("%") { return s.clone() }
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '%' && i + 2 < s.len() + 0 && wp_hex(s.byte(i + 1)) < 16 && wp_hex(s.byte(i + 2)) < 16 {
+            b.push_byte((wp_hex(s.byte(i + 1)) * 16 + wp_hex(s.byte(i + 2))).to_u8())
+            i += 3
+        } else {
+            b.push_byte(c)
+            i += 1
+        }
+    }
+    b.to_str() ?? s.clone()
+}
+priv fn wp_hex(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_u64() } else if c >= 'A' && c <= 'F' { (c - 'A' + 10).to_u64() } else { 99 }
+}
+
+/// Queues a request; its number goes back to the script.
+pub fn Page.request(mut p: Page, kind: u8, url: str, node: u32) -> u64 {
+    let id = p.next_request
+    p.next_request += 1
+    let path = p.local_path(url)
+    if path.is_empty() && !url.trim().is_empty() && !url.starts_with("data:") { p.tables.note("a file that is not in the project: ${url}") }
+    if url.starts_with("data:") { p.tables.note("data: URLs") }
+    p.requests.push(Request { id, kind, url: url.clone(), path, node })
+    id
+}
+
+/// An element's picture starts to load.
+pub fn Page.ask_picture(mut p: Page, n: u32, url: str) {
+    if url.trim().is_empty() {
+        p.pic_state.insert(n, 2)
+        return
+    }
+    let path = p.local_path(url)
+    // a size known from before loads at once, as from the cache of a browser
+    if path.is_empty() {
+        p.pic_state.insert(n, 1)
+        let _ = p.request(1, url, n)
+        return
+    }
+    p.pic_state.insert(n, 1)
+    let _ = p.request(1, url, n)
+}
+
+/// The picture of an element: width, height and 0 ready, 1 loading, 2 broken.
+pub fn Page.picture(p: Page, n: u32) -> (f64, f64, u8) {
+    let st = p.pic_state.lookup(n) ?? 0
+    let node = p.doc.nodes[n.to_u64()]
+    (node.pic_w, node.pic_h, st)
+}
+
+/// A picture finished loading.
+pub fn Page.picture_done(mut p: Page, n: u32, size: Option<PicSize>) {
+    let ni = n.to_u64()
+    if size is .Some(s) {
+        let changed = p.doc.nodes[ni].pic_w != s.w || p.doc.nodes[ni].pic_h != s.h
+        p.doc.nodes[ni].pic_w = s.w
+        p.doc.nodes[ni].pic_h = s.h
+        let _ = p.pic_state.remove(n)
+        if changed { p.doc.layout_dirty = true }
+    } else {
+        p.pic_state.insert(n, 2)
+    }
+}
+
+// ---------------------------------------------------------------- canvases and paths
+
+/// The context of a canvas element, made on first use. Its number.
+pub fn Page.context(mut p: Page, n: u32, opaque: bool) -> u32 {
+    for i in 0..p.ctx_node.len() {
+        if p.ctx_node[i] == n { return i.to_u32() }
+    }
+    let (w, h) = wp_canvas_size(p.doc, n)
+    let c = Ctx.new(w, h)
+    c.opaque = opaque
+    p.ctxs.push(c)
+    p.ctx_node.push(n)
+    (p.ctxs.len() - 1).to_u32()
+}
+
+/// The canvas size from its attributes, 300 by 150 when missing or bad.
+priv fn wp_canvas_size(d: Doc, n: u32) -> (f64, f64) {
+    let w = wp_dim(d.attr_view(n, "width"), 300.0)
+    let h = wp_dim(d.attr_view(n, "height"), 150.0)
+    (w, h)
+}
+priv fn wp_dim(t: str, fallback: f64) -> f64 {
+    let s = t.trim()
+    let k: u64 = 0
+    while k < s.len() && s.byte(k) >= '0' && s.byte(k) <= '9' { k += 1 }
+    if k == 0 { return fallback }
+    (std.num.parse_u64(s[0..k].clone()) ?? 0).to_f64()
+}
+
+/// The canvas got a new width or height: its picture is cleared, as in a browser.
+pub fn Page.canvas_resized(mut p: Page, n: u32) {
+    let (w, h) = wp_canvas_size(p.doc, n)
+    p.doc.nodes[n.to_u64()].pic_w = w
+    p.doc.nodes[n.to_u64()].pic_h = h
+    p.doc.layout_dirty = true
+    for i in 0..p.ctx_node.len() {
+        if p.ctx_node[i] == n { p.ctxs[i].resize(w, h) }
+    }
+}
+
+/// The commands of a canvas element drawn so far, or none when no script drew on it.
+pub fn Page.canvas_commands(p: Page, n: u32) -> Option<view Vec<f32>> {
+    for i in 0..p.ctx_node.len() {
+        if p.ctx_node[i] == n { return .Some(p.ctxs[i].cmds) }
+    }
+    .None
+}
+
+/// A new Path2D; its number.
+pub fn Page.new_path(mut p: Page) -> u32 {
+    if p.free_paths.len() > 0 {
+        let i = p.free_paths.pop() ?? 0
+        p.paths[i.to_u64()] = Path {}
+        return i
+    }
+    p.paths.push(Path {})
+    (p.paths.len() - 1).to_u32()
+}
+
+/// A Path2D object was collected.
+pub fn Page.free_path(mut p: Page, i: u32) {
+    p.paths[i.to_u64()] = Path {}
+    p.free_paths.push(i)
+}
+
+// ---------------------------------------------------------------- boxes
+
+/// The matrix from the element's own box to the page: its transform and those of its ancestors.
+pub fn Page.matrix(mut p: Page, n: u32) -> Mat {
+    p.ensure_layout()
+    let m = IDENT
+    let at = n
+    while at != NONE {
+        let ai = at.to_u64()
+        if p.doc.nodes[ai].kind == .Element && ai < p.doc.style.len() {
+            let s = p.doc.style[ai]
+            if s.transform != "none" && ai < p.doc.area.len() {
+                let a = p.doc.area[ai]
+                let ox = wp_len(s.origin[0], a.w)
+                let oy = wp_len(s.origin[1], a.h)
+                let own = box_matrix(s.transform, a.x, a.y, a.w, a.h, ox, oy) catch {
+                    NotFlat { what } => {
+                        p.tables.note(what)
+                        IDENT
+                    }
+                }
+                m = own.mul(m)
+            }
+        }
+        at = p.doc.nodes[ai].parent
+    }
+    m
+}
+
+priv fn wp_len(l: Len, base: f64) -> f64 {
+    match l {
+        .Auto => base / 2.0,
+        .Px { v } => v,
+        .Pct { v } => base * v / 100.0,
+        .Calc { px, pct } => px + base * pct / 100.0,
+    }
+}
+
+/// getBoundingClientRect: x, y, width, height of the border box after transforms.
+pub fn Page.rect(mut p: Page, n: u32) -> (f64, f64, f64, f64) {
+    p.ensure_layout()
+    let ni = n.to_u64()
+    if ni >= p.doc.area.len() || !p.doc.area[ni].there { return (0.0, 0.0, 0.0, 0.0) }
+    let a = p.doc.area[ni]
+    let m = p.matrix(n)
+    if m == IDENT { return (a.x, a.y, a.w, a.h) }
+    wp_bounds(m, a.x, a.y, a.w, a.h)
+}
+
+priv fn wp_bounds(m: Mat, x: f64, y: f64, w: f64, h: f64) -> (f64, f64, f64, f64) {
+    let xs = [m.x(x, y), m.x(x + w, y), m.x(x, y + h), m.x(x + w, y + h)]
+    let ys = [m.y(x, y), m.y(x + w, y), m.y(x, y + h), m.y(x + w, y + h)]
+    let x0 = xs[0]
+    let x1 = xs[0]
+    let y0 = ys[0]
+    let y1 = ys[0]
+    for i in 1..4 {
+        x0 = std.f64.min(x0, xs[i])
+        x1 = std.f64.max(x1, xs[i])
+        y0 = std.f64.min(y0, ys[i])
+        y1 = std.f64.max(y1, ys[i])
+    }
+    (x0, y0, x1 - x0, y1 - y0)
+}
+
+/// offsetParent: the nearest positioned ancestor, else body; NONE for body, fixed and hidden elements.
+pub fn Page.offset_parent(mut p: Page, n: u32) -> u32 {
+    p.ensure_layout()
+    let ni = n.to_u64()
+    if ni >= p.doc.area.len() || !p.doc.area[ni].there { return NONE }
+    let tag = p.doc.nodes[ni].tag.clone()
+    if tag == "body" || tag == "html" { return NONE }
+    if p.doc.style[ni].position == .Fixed { return NONE }
+    let at = p.doc.parent_element(n)
+    while at != NONE {
+        let ai = at.to_u64()
+        let t = p.doc.nodes[ai].tag.clone()
+        if t == "body" { return at }
+        let s = p.doc.style[ai]
+        if s.position != .Static || s.transform != "none" { return at }
+        if (t == "td" || t == "th" || t == "table") && s.position == .Static { return at }
+        at = p.doc.parent_element(at)
+    }
+    NONE
+}
+
+/// offsetLeft, offsetTop, offsetWidth, offsetHeight and offsetParent.
+pub fn Page.offset(mut p: Page, n: u32) -> (f64, f64, f64, f64, u32) {
+    p.ensure_layout()
+    let ni = n.to_u64()
+    if ni >= p.doc.area.len() || !p.doc.area[ni].there { return (0.0, 0.0, 0.0, 0.0, NONE) }
+    let a = p.doc.area[ni]
+    let op = p.offset_parent(n)
+    let ox: f64 = 0.0
+    let oy: f64 = 0.0
+    if op != NONE && p.doc.nodes[op.to_u64()].tag != "body" {
+        let pa = p.doc.area[op.to_u64()]
+        let ps = p.doc.style[op.to_u64()]
+        ox = pa.x + ps.border.l
+        oy = pa.y + ps.border.t
+    }
+    let w = offset_width(p.doc, n)
+    let h = offset_height(p.doc, n)
+    (std.f64.round(a.x - ox), std.f64.round(a.y - oy), w, h, op)
+}
+
+/// clientWidth, clientHeight, clientLeft, clientTop.
+pub fn Page.client(mut p: Page, n: u32) -> (f64, f64, f64, f64) {
+    p.ensure_layout()
+    let ni = n.to_u64()
+    if ni >= p.doc.area.len() || !p.doc.area[ni].there { return (0.0, 0.0, 0.0, 0.0) }
+    // the root element reports the viewport
+    if n == p.doc.html() { return (p.doc.view_w, p.doc.view_h, 0.0, 0.0) }
+    let s = p.doc.style[ni]
+    (client_width(p.doc, n), client_height(p.doc, n), std.f64.floor(s.border.l), std.f64.floor(s.border.t))
+}
+
+/// scrollWidth, scrollHeight.
+pub fn Page.scroll(mut p: Page, n: u32) -> (f64, f64) {
+    p.ensure_layout()
+    let w = scroll_width(p.doc, n)
+    let ni = n.to_u64()
+    let h = if ni < p.doc.area.len() && p.doc.area[ni].there { client_height(p.doc, n) } else { 0.0 }
+    // scrollHeight: the lowest box below, measured like scrollWidth
+    let bottom = h
+    if ni < p.doc.area.len() && p.doc.area[ni].there {
+        let top = p.doc.area[ni].y + p.doc.style[ni].border.t
+        let k = p.doc.next_in(n, n)
+        while k != NONE {
+            let ki = k.to_u64()
+            if ki < p.doc.area.len() && p.doc.area[ki].there {
+                let ka = p.doc.area[ki]
+                bottom = std.f64.max(bottom, std.f64.round(ka.y + ka.h - top))
+            }
+            k = p.doc.next_in(k, n)
+        }
+    }
+    (w, bottom)
+}
+
+/// The boxes of the lines of a text node between two places in its text, for Range.getClientRects: x, y, w, h each.
+/// A part of a line counts as the whole line; that is noted.
+pub fn Page.text_rects(mut p: Page, n: u32, part: bool) -> Vec<f64> {
+    p.ensure_layout()
+    let out: Vec<f64> = []
+    if part { p.tables.note("Range.getClientRects over part of a text") }
+    let m = p.matrix(p.doc.nodes[n.to_u64()].parent)
+    for r in p.doc.runs {
+        if r.node != n { continue }
+        let (x, y, w, h) = if m == IDENT { (r.x, r.top, r.w, r.h) } else { wp_bounds(m, r.x, r.top, r.w, r.h) }
+        out.push(x)
+        out.push(y)
+        out.push(w)
+        out.push(h)
+    }
+    out
+}
+
+// ---------------------------------------------------------------- markup
+
+/// Elements without an end tag.
+pub fn is_void(tag: str) -> bool {
+    tag == "area" || tag == "base" || tag == "br" || tag == "col" || tag == "embed" || tag == "hr" || tag == "img" || tag == "input"
+        || tag == "link" || tag == "meta" || tag == "source" || tag == "track" || tag == "wbr"
+}
+
+priv fn wp_escape(mut out: str, s: str, attr: bool) {
+    let plain = true
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '&' || c == '<' || c == '>' || c == '"' || c == 0xc2 { plain = false }
+    }
+    if plain {
+        out.push(s)
+        return
+    }
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '&' { b.push_str("&amp;") }
+        else if c == 0xc2 && i + 1 < s.len() && s.byte(i + 1) == 0xa0 {
+            b.push_str("&nbsp;")
+            i += 1
+        }
+        else if c == '"' && attr { b.push_str("&quot;") }
+        else if (c == '<' || c == '>') && !attr { b.push_str(if c == '<' { "&lt;" } else { "&gt;" }) }
+        else { b.push_byte(c) }
+        i += 1
+    }
+    out.push(b.to_str() ?? "")
+}
+
+/// The markup of a node, as outerHTML.
+pub fn Page.outer_html(p: Page, n: u32) -> str {
+    let out = ""
+    wp_markup(p, n, mut out)
+    out
+}
+
+/// The markup of the children, as innerHTML.
+pub fn Page.inner_html(p: Page, n: u32) -> str {
+    let out = ""
+    let c = p.doc.nodes[n.to_u64()].first
+    while c != NONE {
+        wp_markup(p, c, mut out)
+        c = p.doc.nodes[c.to_u64()].next
+    }
+    out
+}
+
+priv fn wp_markup(p: Page, n: u32, mut out: str) {
+    let node = p.doc.nodes[n.to_u64()]
+    match node.kind {
+        .Text => {
+            let par = node.parent
+            let raw = par != NONE && wp_raw(p.doc.nodes[par.to_u64()].tag)
+            if raw { out.push(node.text) } else { wp_escape(mut out, node.text, false) }
+        },
+        .Comment => {
+            out.push("<!--")
+            out.push(node.text)
+            out.push("-->")
+        },
+        .Element => {
+            out.push("<")
+            out.push(node.tag)
+            let wrote_style = false
+            for a in node.attrs {
+                out.push(" ")
+                out.push(a.name)
+                out.push("=\"")
+                if a.name == "style" && node.inline.len() > 0 {
+                    wp_escape(mut out, p.style_text(n), true)
+                    wrote_style = true
+                } else {
+                    wp_escape(mut out, a.value, true)
+                }
+                out.push("\"")
+            }
+            if !wrote_style && node.inline.len() > 0 {
+                out.push(" style=\"")
+                wp_escape(mut out, p.style_text(n), true)
+                out.push("\"")
+            }
+            out.push(">")
+            if is_void(node.tag) { return }
+            let c = node.first
+            while c != NONE {
+                wp_markup(p, c, mut out)
+                c = p.doc.nodes[c.to_u64()].next
+            }
+            out.push("</")
+            out.push(node.tag)
+            out.push(">")
+        },
+        _ => {
+            let c = node.first
+            while c != NONE {
+                wp_markup(p, c, mut out)
+                c = p.doc.nodes[c.to_u64()].next
+            }
+        },
+    }
+}
+priv fn wp_raw(tag: str) -> bool { tag == "script" || tag == "style" || tag == "xmp" || tag == "iframe" || tag == "noembed" || tag == "noframes" || tag == "plaintext" }
+
+/// innerHTML = text.
+pub fn Page.set_inner_html(mut p: Page, n: u32, text: str) {
+    p.doc.remove_children(n)
+    append_html(mut p.doc, n, text)
+    p.after_markup(n)
+}
+
+/// insertAdjacentHTML.
+pub fn Page.insert_html(mut p: Page, n: u32, place: str, text: str) {
+    let f = p.doc.create_fragment()
+    append_html(mut p.doc, f, text)
+    let kids: Vec<u32> = []
+    let c = p.doc.nodes[f.to_u64()].first
+    while c != NONE {
+        kids.push(c)
+        c = p.doc.nodes[c.to_u64()].next
+    }
+    let parent = p.doc.nodes[n.to_u64()].parent
+    if place == "beforebegin" {
+        if parent != NONE { p.doc.insert_before(parent, f, n) }
+    } else if place == "afterbegin" {
+        let first = p.doc.nodes[n.to_u64()].first
+        p.doc.insert_before(n, f, first)
+    } else if place == "beforeend" {
+        p.doc.append(n, f)
+    } else if place == "afterend" {
+        if parent != NONE {
+            let nx = p.doc.nodes[n.to_u64()].next
+            p.doc.insert_before(parent, f, nx)
+        }
+    }
+    for k in kids { p.after_markup(k) }
+}
+
+/// Pictures and canvases in markup that a script added.
+pub fn Page.after_markup(mut p: Page, top: u32) {
+    let at = top
+    while at != NONE {
+        let node = p.doc.nodes[at.to_u64()]
+        if node.kind == .Element {
+            if node.tag == "img" {
+                let src = p.doc.attr(at, "src") ?? ""
+                if !src.is_empty() { p.ask_picture(at, src) }
+            } else if node.tag == "canvas" {
+                let (w, h) = wp_canvas_size(p.doc, at)
+                p.doc.nodes[at.to_u64()].pic_w = w
+                p.doc.nodes[at.to_u64()].pic_h = h
+            } else if node.tag == "script" {
+                p.tables.note("script elements added by a script")
+            }
+        }
+        at = p.doc.next_in(at, top)
+    }
+}
+
+/// Whether the element is in the SVG namespace: <svg> and what is inside it, except in <foreignObject>.
+pub fn Page.is_svg(p: Page, n: u32) -> bool {
+    let at = n
+    while at != NONE {
+        let t = p.doc.nodes[at.to_u64()].tag
+        if t == "svg" { return true }
+        if t == "foreignobject" || t == "foreignObject" { return false }
+        at = p.doc.nodes[at.to_u64()].parent
+    }
+    false
+}
+
+/// The order of two nodes in the document: below 0 when a comes first.
+pub fn Page.order(p: Page, a: u32, b: u32) -> i64 {
+    if a == b { return 0 }
+    // paths from the root
+    let pa: Vec<u32> = []
+    let at = a
+    while at != NONE {
+        pa.push(at)
+        at = p.doc.nodes[at.to_u64()].parent
+    }
+    let pb: Vec<u32> = []
+    at = b
+    while at != NONE {
+        pb.push(at)
+        at = p.doc.nodes[at.to_u64()].parent
+    }
+    let i = pa.len()
+    let j = pb.len()
+    if pa[i - 1] != pb[j - 1] { return if a < b { -1 } else { 1 } }
+    while i > 0 && j > 0 && pa[i - 1] == pb[j - 1] {
+        i -= 1
+        j -= 1
+    }
+    if i == 0 { return -1 } // a holds b
+    if j == 0 { return 1 }
+    // siblings under the same parent
+    let x = pa[i - 1]
+    let y = pb[j - 1]
+    let s = p.doc.nodes[x.to_u64()].next
+    while s != NONE {
+        if s == y { return -1 }
+        s = p.doc.nodes[s.to_u64()].next
+    }
+    1
+}
+
+/// A line of console output.
+pub fn Page.console(mut p: Page, level: u8, text: str) {
+    let l = "${level} "
+    l.push(text)
+    p.log.push(l)
+}

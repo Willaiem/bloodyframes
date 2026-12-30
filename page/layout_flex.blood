@@ -1,0 +1,542 @@
+namespace page
+
+// Flex layout, after CSS Flexible Box Layout 1 section 9, with Chrome's rounding: flexing in doubles rounded
+// to layout units, divisions of free space toward zero.
+
+/// A flex item: an element, or an anonymous block around a run of text children (node: the first text node).
+@derive(Copy)
+priv struct FItem { node: u32, anon: bool, k0: u32, nk: u32 }
+
+/// The in-flow flex items of a container, in order.
+priv fn flex_items(l: Lay, d: Doc, n: u32) -> Vec<FItem> {
+    let ni = n.to_u64()
+    let nk = l.nkid[ni]
+    let out: Vec<FItem> = []
+    let i: u32 = 0
+    while i < nk {
+        let k = kid(l, n, i)
+        if is_oof(d, k) {
+            i += 1
+            continue
+        }
+        if d.nodes[k.to_u64()].kind == .Text {
+            let j = i
+            let blank = true
+            while j < nk && d.nodes[kid(l, n, j).to_u64()].kind == .Text {
+                if !is_blank_text(l, d, kid(l, n, j)) { blank = false }
+                j += 1
+            }
+            if !blank { out.push(FItem { node: k, anon: true, k0: l.kid0[ni] + i, nk: j - i }) }
+            i = j
+            continue
+        }
+        out.push(FItem { node: k, anon: false, k0: 0, nk: 0 })
+        i += 1
+    }
+    out
+}
+
+/// Working data of one flex item. Main and cross sizes are content box sizes unless named outer or border.
+@derive(Copy)
+priv struct Fi {
+    it: FItem
+    ms: i64 // main margin at the start
+    me: i64
+    cs: i64 // cross margin at the start
+    ce: i64
+    ams: bool // auto margins
+    ame: bool
+    acs: bool
+    ace: bool
+    bpm: i64 // border and padding along the main axis
+    bpc: i64
+    base: i64
+    hyp: i64
+    mn: i64
+    mx: i64 // UNSET: none
+    grow: f64
+    shrink: f64
+    target: i64
+    frozen: bool
+    viol: i64
+    cross: i64 // border box cross size
+    asc: i64 // from the cross start of the margin box to the baseline
+    align: Align
+    cauto: bool // cross size is auto
+    pm: i64
+    pc: i64
+}
+
+/// Lays out a flex container's items inside its content box (cw wide; ch high or UNSET, with min_ch and max_ch
+/// limits for an auto height). Returns the content height.
+priv fn lay_flex(mut l: Lay, mut d: Doc, mut f: Fonts, n: u32, e: Edges, cw: i64, ch: i64, min_ch: i64, max_ch: i64) -> i64 {
+    let ni = n.to_u64()
+    let s = d.style[ni]
+    let row = s.row
+    let x0 = e.bl + e.pl
+    let y0 = e.bt + e.pt
+    for i in 0..l.nkid[ni] {
+        let k = kid(l, n, i)
+        if is_oof(d, k) {
+            let ki = k.to_u64()
+            l.sx[ki] = x0
+            l.sy[ki] = y0
+            l.sref[ki] = n
+            add_oof(mut l, k)
+        }
+    }
+    let list = flex_items(l, d, n)
+    let gm = if row { lu(s.gap_col) } else { lu(s.gap_row) }
+    let gc = if row { lu(s.gap_row) } else { lu(s.gap_col) }
+    let main_def = if row { cw } else { ch }
+    let items: Vec<Fi> = []
+    for it in list { items.push(setup_item(mut l, mut d, mut f, n, it, row, cw, ch, main_def)) }
+    let cnt = items.len()
+    // the main size of the container
+    let main = main_def
+    if main == UNSET {
+        let sum: i64 = 0
+        for i in 0..cnt { sum += outer_hyp(items[i]) }
+        if cnt > 1 { sum += gm * (cnt - 1).to_i64() }
+        main = clamp_lu(sum, min_ch, max_ch)
+    }
+    // lines
+    let starts: Vec<u64> = []
+    if cnt > 0 { starts.push(0) }
+    if s.flex_wrap {
+        let used: i64 = 0
+        for i in 0..cnt {
+            let o = outer_hyp(items[i])
+            let st0 = starts[starts.len() - 1]
+            if i > st0 && used + gm + o > main {
+                starts.push(i)
+                used = o
+            } else {
+                used = if i == st0 { o } else { used + gm + o }
+            }
+        }
+    }
+    let nl = starts.len()
+    starts.push(cnt)
+    for li in 0..nl { resolve_line(mut items, starts[li], starts[li + 1], main, gm) }
+    // cross sizes
+    for i in 0..cnt {
+        let fi = items[i]
+        let cross = cross_layout(mut l, mut d, mut f, n, fi, row, cw, ch, main_def, UNSET)
+        items[i].cross = cross
+        let k = fi.it.node.to_u64()
+        let b = l.base[k]
+        items[i].asc = fi.cs + (if b == UNSET { cross } else { b })
+    }
+    let cross_def = if row { ch } else { cw }
+    let lc: Vec<i64> = Vec.filled(nl, 0)
+    let lasc: Vec<i64> = Vec.filled(nl, 0)
+    for li in 0..nl {
+        let mo: i64 = 0
+        let ma: i64 = 0
+        let md: i64 = 0
+        for i in starts[li]..starts[li + 1] {
+            let fi = items[i]
+            let outer = fi.cross + fi.cs + fi.ce
+            if fi.align == .Baseline && row && !fi.acs && !fi.ace {
+                ma = std.num.max(ma, fi.asc)
+                md = std.num.max(md, outer - fi.asc)
+            } else {
+                mo = std.num.max(mo, outer)
+            }
+        }
+        lasc[li] = ma
+        lc[li] = std.num.max(mo, ma + md)
+    }
+    if !s.flex_wrap && nl == 1 {
+        if cross_def != UNSET { lc[0] = cross_def } else if row { lc[0] = clamp_lu(lc[0], min_ch, max_ch) }
+    }
+    // the cross size of the container and align-content
+    let sum_c: i64 = 0
+    for li in 0..nl { sum_c += lc[li] }
+    if nl > 1 { sum_c += gc * (nl - 1).to_i64() }
+    let cross_total = if cross_def != UNSET { cross_def } else if row { clamp_lu(sum_c, min_ch, max_ch) } else { sum_c }
+    let c_off: i64 = 0
+    let c_between = gc
+    if s.flex_wrap && nl > 0 {
+        let free = cross_total - sum_c
+        let nlv = nl.to_i64()
+        match s.lines {
+            .Normal => {
+                if free > 0 {
+                    let add = free / nlv
+                    for li in 0..nl { lc[li] = lc[li] + add }
+                }
+            },
+            .Start => {},
+            .End => c_off = free,
+            .Center => c_off = free / 2,
+            .Between => if free > 0 && nl > 1 { c_between = gc + free / (nlv - 1) },
+            .Around => if free > 0 {
+                let sp = free / nlv
+                c_between = gc + sp
+                c_off = sp / 2
+            } else { c_off = free / 2 },
+            .Evenly => if free > 0 {
+                let sp = free / (nlv + 1)
+                c_between = gc + sp
+                c_off = sp
+            } else { c_off = free / 2 },
+        }
+    }
+    // stretch
+    for li in 0..nl {
+        for i in starts[li]..starts[li + 1] {
+            let fi = items[i]
+            if fi.align != .Stretch || !fi.cauto || fi.acs || fi.ace { continue }
+            let want = stretch_size(d, fi, row, lc[li], cw, ch)
+            if want != fi.cross || (row && cross_def != UNSET) || !row {
+                let c2 = cross_layout(mut l, mut d, mut f, n, fi, row, cw, ch, main_def, want)
+                items[i].cross = c2
+            }
+        }
+    }
+    // places
+    let line_pos = c_off
+    let first_base: i64 = UNSET
+    let last_base: i64 = UNSET
+    for li in 0..nl {
+        let a = starts[li]
+        let b = starts[li + 1]
+        let k = (b - a).to_i64()
+        let used: i64 = 0
+        let nauto: i64 = 0
+        for i in a..b {
+            let fi = items[i]
+            used += fi.target + fi.bpm + fi.ms + fi.me
+            if fi.ams { nauto += 1 }
+            if fi.ame { nauto += 1 }
+        }
+        if k > 1 { used += gm * (k - 1) }
+        let free = main - used
+        let auto_m: i64 = 0
+        if nauto > 0 {
+            if free > 0 { auto_m = free / nauto }
+            free = 0
+        }
+        let off: i64 = 0
+        let between: i64 = 0
+        match s.content {
+            .Normal => {},
+            .Start => {},
+            .End => off = free,
+            .Center => off = free / 2,
+            .Between => if free > 0 && k > 1 { between = free / (k - 1) },
+            .Around => if free > 0 {
+                between = free / k
+                off = between / 2
+            } else { off = free / 2 },
+            .Evenly => if free > 0 {
+                between = free / (k + 1)
+                off = between
+            } else { off = free / 2 },
+        }
+        let pos = off
+        for i in a..b {
+            let fi = items[i]
+            pos += fi.ms + (if fi.ams { auto_m } else { 0 })
+            items[i].pm = pos
+            pos += fi.target + fi.bpm + fi.me + (if fi.ame { auto_m } else { 0 }) + gm + between
+            // cross
+            let outer = fi.cross + fi.cs + fi.ce
+            let room = lc[li] - outer
+            let co = if fi.acs || fi.ace {
+                if fi.acs && fi.ace { std.num.max(room, 0) / 2 } else if fi.acs { std.num.max(room, 0) } else { 0 }
+            } else {
+                match fi.align {
+                    .End => room,
+                    .Center => room / 2,
+                    .Baseline => if row { lasc[li] - fi.asc } else { 0 },
+                    _ => 0,
+                }
+            }
+            items[i].pc = line_pos + co + fi.cs
+        }
+        // baselines of the container
+        let pick = a
+        for i in a..b {
+            if items[i].align == .Baseline && row {
+                pick = i
+                break
+            }
+        }
+        if b > a {
+            let fi = items[pick]
+            let kb = l.base[fi.it.node.to_u64()]
+            let bb = if row { y0 + fi.pc + (if kb == UNSET { fi.cross } else { kb }) } else { UNSET }
+            if li == 0 { first_base = bb }
+            last_base = bb
+        }
+        line_pos += lc[li] + c_between
+    }
+    for i in 0..cnt {
+        let fi = items[i]
+        let k = fi.it.node.to_u64()
+        let size = fi.target + fi.bpm
+        let pm = if s.reverse { main - fi.pm - size } else { fi.pm }
+        if row {
+            l.x[k] = x0 + pm
+            l.y[k] = y0 + fi.pc
+        } else {
+            l.x[k] = x0 + fi.pc
+            l.y[k] = y0 + pm
+        }
+        l.rf[k] = n
+        if !fi.it.anon { rel_offset(mut l, d, fi.it.node, cw, ch) }
+    }
+    if !row && cnt > 0 {
+        // column: the first item's baseline
+        let fi = items[0]
+        let k = fi.it.node.to_u64()
+        let kb = l.base[k]
+        first_base = l.y[k] + (if kb == UNSET { l.h[k] } else { kb })
+        let fl = items[cnt - 1]
+        let kl = fl.it.node.to_u64()
+        let lb = l.lbase[kl]
+        last_base = l.y[kl] + (if lb == UNSET { l.h[kl] } else { lb })
+    }
+    l.base[ni] = first_base
+    l.lbase[ni] = last_base
+    if row { cross_total } else { main }
+}
+
+priv fn outer_hyp(fi: Fi) -> i64 { fi.hyp + fi.bpm + fi.ms + fi.me }
+
+/// Margins, sizes, flex base size and hypothetical main size of an item.
+priv fn setup_item(mut l: Lay, mut d: Doc, mut f: Fonts, n: u32, it: FItem, row: bool, cw: i64, ch: i64, main_def: i64) -> Fi {
+    let cs = d.style[n.to_u64()]
+    let fi = Fi {
+        it, ms: 0, me: 0, cs: 0, ce: 0, ams: false, ame: false, acs: false, ace: false, bpm: 0, bpc: 0,
+        base: 0, hyp: 0, mn: 0, mx: UNSET, grow: 0.0, shrink: 1.0, target: 0, frozen: false, viol: 0,
+        cross: 0, asc: 0, align: norm_align(cs.items), cauto: true, pm: 0, pc: 0,
+    }
+    if it.anon {
+        let r = inline_intrinsic(mut l, mut d, mut f, n, it.k0, it.nk)
+        if row {
+            fi.base = r.1
+            fi.mn = r.0
+        } else {
+            let h = anon_layout(mut l, mut d, mut f, n, it, cw, UNSET)
+            fi.base = h
+            fi.mn = h
+        }
+        fi.hyp = fi.base
+        return fi
+    }
+    let k = it.node
+    let ks = d.style[k.to_u64()]
+    let ke = edges(ks, cw)
+    let mt = len_of(ks.mt, cw)
+    let mr = len_of(ks.mr, cw)
+    let mb = len_of(ks.mb, cw)
+    let ml = len_of(ks.ml, cw)
+    if row {
+        fi.ms = if ml == UNSET { 0 } else { ml }
+        fi.me = if mr == UNSET { 0 } else { mr }
+        fi.cs = if mt == UNSET { 0 } else { mt }
+        fi.ce = if mb == UNSET { 0 } else { mb }
+        fi.ams = is_auto(ks.ml)
+        fi.ame = is_auto(ks.mr)
+        fi.acs = is_auto(ks.mt)
+        fi.ace = is_auto(ks.mb)
+        fi.bpm = ew(ke)
+        fi.bpc = eh(ke)
+        fi.cauto = height_prop(ks, ks.h, ch, ke) == UNSET
+    } else {
+        fi.ms = if mt == UNSET { 0 } else { mt }
+        fi.me = if mb == UNSET { 0 } else { mb }
+        fi.cs = if ml == UNSET { 0 } else { ml }
+        fi.ce = if mr == UNSET { 0 } else { mr }
+        fi.ams = is_auto(ks.mt)
+        fi.ame = is_auto(ks.mb)
+        fi.acs = is_auto(ks.ml)
+        fi.ace = is_auto(ks.mr)
+        fi.bpm = eh(ke)
+        fi.bpc = ew(ke)
+        fi.cauto = width_prop(ks, ks.w, cw, ke) == UNSET
+    }
+    fi.align = if ks.self_ is .Some(a) { if a == .Normal { norm_align(cs.items) } else { a } } else { norm_align(cs.items) }
+    fi.grow = ks.grow
+    fi.shrink = ks.shrink
+    // limits of the main size, content box
+    let (lo, hi) = if row { wlimits(ks, cw, ke) } else { hlimits(ks, ch, ke) }
+    fi.mx = if hi == UNSET { UNSET } else { std.num.max(hi - fi.bpm, 0) }
+    let main_prop = if row { width_prop(ks, ks.w, cw, ke) } else { height_prop(ks, ks.h, ch, ke) }
+    // flex base size
+    let b = match ks.basis {
+        .Px { v } => to_content(ks, lu(v), fi.bpm),
+        .Pct { v } => if main_def == UNSET { UNSET } else { to_content(ks, pct_of(main_def, v), fi.bpm) },
+        _ => UNSET,
+    }
+    if b == UNSET && main_prop != UNSET { b = main_prop - fi.bpm }
+    let content_h: i64 = UNSET
+    if b == UNSET {
+        if row {
+            b = intrinsic(mut l, mut d, mut f, k).1 - fi.bpm
+        } else {
+            content_h = column_content(mut l, mut d, mut f, n, fi, ks, ke, cw, ch)
+            b = content_h
+        }
+    }
+    fi.base = std.num.max(b, 0)
+    // the automatic minimum size
+    let min_auto = if row { is_auto(ks.min_w) } else { is_auto(ks.min_h) }
+    if min_auto && !scrolls(ks) {
+        let cont = if row { intrinsic(mut l, mut d, mut f, k).0 - fi.bpm } else {
+            if content_h == UNSET { content_h = column_content(mut l, mut d, mut f, n, fi, ks, ke, cw, ch) }
+            content_h
+        }
+        if is_replaced(d, k) && main_prop == UNSET {
+            // the natural size, through the ratio when the cross size is given
+            cont = (if row { replaced_size(d, k, ks, cw, ch, ke, UNSET, UNSET).0 } else { replaced_size(d, k, ks, cw, ch, ke, UNSET, UNSET).1 }) - fi.bpm
+        }
+        if fi.mx != UNSET { cont = std.num.min(cont, fi.mx) }
+        fi.mn = if main_prop != UNSET { std.num.min(main_prop - fi.bpm, cont) } else { cont }
+    } else {
+        fi.mn = std.num.max(lo - fi.bpm, 0)
+    }
+    fi.mn = std.num.max(fi.mn, 0)
+    fi.hyp = clamp_lu(fi.base, fi.mn, fi.mx)
+    fi
+}
+
+priv fn norm_align(a: Align) -> Align { if a == .Normal { .Stretch } else { a } }
+
+priv fn to_content(s: Computed, v: i64, bp: i64) -> i64 { if s.border_box { std.num.max(v - bp, 0) } else { v } }
+
+/// Height of the content of a column item laid out at its cross size.
+priv fn column_content(mut l: Lay, mut d: Doc, mut f: Fonts, n: u32, fi: Fi, ks: Computed, ke: Edges, cw: i64, ch: i64) -> i64 {
+    let w = column_width(mut l, mut d, mut f, fi, cw, UNSET)
+    lay_box(mut l, mut d, mut f, fi.it.node, Cons { cbw: cw, cbh: UNSET, fixed_w: w, bfc: true })
+    l.h[fi.it.node.to_u64()] - fi.bpm
+}
+
+/// The border box width of an item in a column container.
+priv fn column_width(mut l: Lay, mut d: Doc, mut f: Fonts, fi: Fi, cw: i64, stretched: i64) -> i64 {
+    if stretched != UNSET { return stretched }
+    let k = fi.it.node
+    let ks = d.style[k.to_u64()]
+    let ke = edges(ks, cw)
+    let (lo, hi) = wlimits(ks, cw, ke)
+    let sw = width_prop(ks, ks.w, cw, ke)
+    if sw != UNSET { return clamp_lu(sw, lo, hi) }
+    if fi.align == .Stretch && !fi.acs && !fi.ace { return std.num.max(clamp_lu(cw - fi.cs - fi.ce, lo, hi), ew(ke)) }
+    let (mn, mx) = intrinsic(mut l, mut d, mut f, k)
+    std.num.max(clamp_lu(std.num.min(std.num.max(mn, cw - fi.cs - fi.ce), mx), lo, hi), ew(ke))
+}
+
+/// The cross size an item stretches to in a line `lc` thick.
+priv fn stretch_size(d: Doc, fi: Fi, row: bool, lc: i64, cw: i64, ch: i64) -> i64 {
+    let want = lc - fi.cs - fi.ce
+    if fi.it.anon { return std.num.max(want, 0) }
+    let ks = d.style[fi.it.node.to_u64()]
+    let ke = edges(ks, cw)
+    let (lo, hi) = if row { hlimits(ks, ch, ke) } else { wlimits(ks, cw, ke) }
+    std.num.max(clamp_lu(want, lo, hi), fi.bpc)
+}
+
+/// Lays out an item at its main size; `cross` the border box cross size when stretched. Returns the cross size.
+priv fn cross_layout(mut l: Lay, mut d: Doc, mut f: Fonts, n: u32, fi: Fi, row: bool, cw: i64, ch: i64, main_def: i64, cross: i64) -> i64 {
+    let k = fi.it.node
+    let ki = k.to_u64()
+    if fi.it.anon {
+        if row {
+            anon_layout(mut l, mut d, mut f, n, fi.it, fi.target, cross)
+            return l.h[ki]
+        }
+        let w = if cross == UNSET { cw } else { cross }
+        anon_layout(mut l, mut d, mut f, n, fi.it, w, fi.target)
+        return l.w[ki]
+    }
+    if row {
+        lay_box(mut l, mut d, mut f, k, Cons { cbw: cw, cbh: ch, fixed_w: fi.target + fi.bpm, fixed_h: cross, bfc: true, stretch_h: cross != UNSET })
+        return l.h[ki]
+    }
+    let w = column_width(mut l, mut d, mut f, fi, cw, cross)
+    lay_box(mut l, mut d, mut f, k, Cons { cbw: cw, cbh: ch, fixed_w: w, fixed_h: fi.target + fi.bpm, bfc: true, stretch_h: main_def != UNSET })
+    l.w[ki]
+}
+
+/// Lays out an anonymous item (text) at width w; height h or its content height. Returns the content height.
+priv fn anon_layout(mut l: Lay, mut d: Doc, mut f: Fonts, n: u32, it: FItem, w: i64, h: i64) -> i64 {
+    let oi = it.node.to_u64()
+    l.rgen[oi] += 1
+    l.base[oi] = UNSET
+    l.lbase[oi] = UNSET
+    l.mt[oi] = 0
+    l.mb[oi] = 0
+    l.ml[oi] = 0
+    l.mr[oi] = 0
+    let hh = lay_inline(mut l, mut d, mut f, it.node, n, it.k0, it.nk, 0, 0, w, UNSET)
+    l.w[oi] = w
+    l.h[oi] = if h == UNSET { hh } else { h }
+    hh
+}
+
+/// Resolves the flexible lengths of items a..b in a line `main` long (CSS Flexbox 9.7).
+priv fn resolve_line(mut items: Vec<Fi>, a: u64, b: u64, main: i64, gm: i64) {
+    let k = (b - a).to_i64()
+    let gaps = if k > 1 { gm * (k - 1) } else { 0 }
+    let sum_hyp = gaps
+    for i in a..b { sum_hyp += outer_hyp(items[i]) }
+    let grow = sum_hyp < main
+    for i in a..b {
+        let fi = items[i]
+        let factor = if grow { fi.grow } else { fi.shrink }
+        items[i].target = fi.hyp
+        items[i].frozen = factor == 0.0 || (grow && fi.base > fi.hyp) || (!grow && fi.base < fi.hyp)
+    }
+    let initial = main - gaps
+    for i in a..b {
+        let fi = items[i]
+        initial -= (if fi.frozen { fi.target } else { fi.base }) + fi.bpm + fi.ms + fi.me
+    }
+    loop {
+        let open = false
+        for i in a..b { if !items[i].frozen { open = true } }
+        if !open { break }
+        let rem = main - gaps
+        let sum_f: f64 = 0.0
+        let sum_s: f64 = 0.0
+        for i in a..b {
+            let fi = items[i]
+            rem -= (if fi.frozen { fi.target } else { fi.base }) + fi.bpm + fi.ms + fi.me
+            if !fi.frozen {
+                sum_f += if grow { fi.grow } else { fi.shrink }
+                sum_s += fi.shrink * fi.base.to_f64()
+            }
+        }
+        if sum_f > 0.0 && sum_f < 1.0 {
+            let frac = (initial.to_f64() * sum_f).to_i64()
+            if abs_i(frac) < abs_i(rem) { rem = frac }
+        }
+        let total: i64 = 0
+        for i in a..b {
+            let fi = items[i]
+            if fi.frozen { continue }
+            let extra: f64 = 0.0
+            if rem > 0 && grow && sum_f > 0.0 {
+                extra = rem.to_f64() * fi.grow / sum_f
+            } else if rem < 0 && !grow && sum_s > 0.0 && fi.shrink > 0.0 {
+                extra = rem.to_f64() * fi.shrink * fi.base.to_f64() / sum_s
+            }
+            let t = fi.base + std.f64.round(extra).to_i64()
+            let c = std.num.max(clamp_lu(t, fi.mn, fi.mx), 0)
+            items[i].target = c
+            items[i].viol = c - t
+            total += c - t
+        }
+        for i in a..b {
+            let fi = items[i]
+            if fi.frozen { continue }
+            if total == 0 || (total > 0 && fi.viol > 0) || (total < 0 && fi.viol < 0) { items[i].frozen = true }
+        }
+    }
+}
+
+priv fn abs_i(v: i64) -> i64 { if v < 0 { -v } else { v } }

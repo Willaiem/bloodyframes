@@ -1,0 +1,824 @@
+namespace page
+
+// Canvas 2D: the state of a context and the drawing commands it writes (docs/web-engine.md, "Drawing commands").
+
+/// Strings, images and paths that commands name by number, shared by all canvases and the page, and what could not be drawn.
+pub struct Tables {
+    pub strings: Vec<str> = []
+    pub images: Vec<str> = []
+    pub paths: Vec<Vec<f32>> = []
+    /// Counts frames, for paths drawn in more than one.
+    pub frame: u64 = 0
+    /// Things a script used that are not drawn, by name, each once.
+    pub unsupported: Vec<str> = []
+    priv string_ids: Map<str, u32> = Map.new()
+    priv image_ids: Map<str, u32> = Map.new()
+    priv noted: Set<str> = Set.new()
+}
+
+pub fn Tables.string(mut t: Tables, s: str) -> u32 {
+    if t.string_ids.get_view(s) is .Some(i) { return i }
+    let i = t.strings.len().to_u32()
+    t.strings.push(s.clone())
+    t.string_ids.insert(s.clone(), i)
+    i
+}
+pub fn Tables.image(mut t: Tables, src: str) -> u32 {
+    if t.image_ids.get_view(src) is .Some(i) { return i }
+    let i = t.images.len().to_u32()
+    t.images.push(src.clone())
+    t.image_ids.insert(src.clone(), i)
+    i
+}
+/// Reports something unsupported, once.
+pub fn Tables.note(mut t: Tables, what: str) {
+    if t.noted.contains(what) { return }
+    t.noted.insert(what.clone())
+    t.unsupported.push(what.clone())
+}
+
+/// A fill or stroke style: a colour, or something the commands cannot express.
+@derive(Copy, Eq) pub enum Paint { Color(Rgba), Gradient, Pattern }
+
+pub struct CtxState {
+    pub m: Mat = IDENT
+    pub alpha: f64 = 1.0
+    pub fill: Paint = .Color(BLACK)
+    pub stroke: Paint = .Color(BLACK)
+    /// The style as a script reads it back.
+    pub fill_text: str = "#000000", pub stroke_text: str = "#000000"
+    pub line_width: f64 = 1.0
+    pub cap: u8 = 0, pub join: u8 = 0 // 0 butt 1 round 2 square; 0 miter 1 round 2 bevel
+    pub miter: f64 = 10.0
+    pub dash: Vec<f64> = [], pub dash_offset: f64 = 0.0
+    pub font: str = "10px sans-serif"
+    pub size: f64 = 10.0, pub weight: f64 = 400.0, pub italic: bool = false, pub small_caps: bool = false
+    pub family: str = "sans-serif"
+    pub align: u8 = 0 // 0 start 1 end 2 left 3 right 4 center
+    pub baseline: u8 = 3 // 0 top 1 hanging 2 middle 3 alphabetic 4 ideographic 5 bottom
+    pub rtl: bool = false
+    pub spacing: f64 = 0.0, pub spacing_text: str = "0px"
+    pub word_spacing_text: str = "0px"
+    pub shadow: Rgba = CLEAR, pub shadow_text: str = "rgba(0, 0, 0, 0)"
+    pub shadow_blur: f64 = 0.0, pub shadow_x: f64 = 0.0, pub shadow_y: f64 = 0.0
+    pub composite: str = "source-over"
+    pub filter: str = "none"
+    pub smoothing: bool = true, pub smoothing_quality: str = "low"
+    pub font_kerning: str = "auto", pub font_stretch: str = "normal", pub font_variant_caps: str = "normal", pub text_rendering: str = "auto"
+    /// Clips in effect.
+    pub clips: u32 = 0
+}
+
+/// A canvas and its 2D context. `cmds` holds what was drawn since the canvas was last covered or cleared;
+/// commands use the numbers of the shared Tables.
+pub struct Ctx {
+    pub w: f64 = 300.0, pub h: f64 = 150.0
+    pub cmds: Vec<f32> = []
+    /// Number of the face of `s.font` in Fonts, set before a text is drawn.
+    pub face: u32 = 0
+    pub s: CtxState = CtxState {}
+    pub stack: Vec<CtxState> = []
+    /// The current path. Its points are in the coordinates of `base`, the transform when it was begun.
+    pub path: Path = Path {}
+    pub base: Mat = IDENT
+    /// getContext("2d", {alpha: false})
+    pub opaque: bool = false
+    /// Changes each time the commands change, so the page knows when to draw again.
+    pub version: u64 = 0
+}
+
+pub fn Ctx.new(w: f64, h: f64) -> Ctx { Ctx { w, h } }
+
+/// Setting the canvas width or height: everything is cleared and the state reset.
+pub fn Ctx.resize(mut c: Ctx, w: f64, h: f64) {
+    c.w = w
+    c.h = h
+    c.cmds.clear()
+    c.s = CtxState {}
+    c.stack.clear()
+    c.path.clear()
+    c.base = IDENT
+    c.version += 1
+}
+
+// ---------- state ----------
+
+pub fn Ctx.save(mut c: Ctx) {
+    c.stack.push(c.s.clone())
+    c.cmds.push(5.0)
+}
+pub fn Ctx.restore(mut c: Ctx) {
+    if c.stack.is_empty() { return }
+    let s = c.stack.pop() catch { _ => return }
+    c.s = s
+    c.cmds.push(6.0)
+    cv_moved(mut c)
+}
+pub fn Ctx.reset(mut c: Ctx) {
+    let w = c.w
+    let h = c.h
+    c.resize(w, h)
+}
+
+/// The transform changed: points added to the path from now on are mapped back to its base.
+priv fn cv_moved(mut c: Ctx) {
+    if c.path.v.is_empty() {
+        c.base = c.s.m
+        c.path.m = IDENT
+        c.path.mapped = false
+        return
+    }
+    if c.s.m == c.base {
+        c.path.m = IDENT
+        c.path.mapped = false
+        return
+    }
+    let inv = c.base.invert() ?? IDENT
+    c.path.m = inv.mul(c.s.m)
+    c.path.mapped = true
+}
+priv fn cv_ok6(a: f64, b: f64, cc: f64, d: f64, e: f64, f: f64) -> bool {
+    cv_ok(a) && cv_ok(b) && cv_ok(cc) && cv_ok(d) && cv_ok(e) && cv_ok(f)
+}
+pub fn Ctx.set_transform(mut c: Ctx, a: f64, b: f64, cc: f64, d: f64, e: f64, f: f64) {
+    if !cv_ok6(a, b, cc, d, e, f) { return }
+    c.s.m = Mat { a, b, c: cc, d, e, f }
+    cv_moved(mut c)
+}
+pub fn Ctx.transform(mut c: Ctx, a: f64, b: f64, cc: f64, d: f64, e: f64, f: f64) {
+    if !cv_ok6(a, b, cc, d, e, f) { return }
+    c.s.m = c.s.m.mul(Mat { a, b, c: cc, d, e, f })
+    cv_moved(mut c)
+}
+pub fn Ctx.translate(mut c: Ctx, x: f64, y: f64) {
+    if !cv_ok(x) || !cv_ok(y) { return }
+    c.s.m = c.s.m.translate(x, y)
+    cv_moved(mut c)
+}
+pub fn Ctx.scale(mut c: Ctx, x: f64, y: f64) {
+    if !cv_ok(x) || !cv_ok(y) { return }
+    c.s.m = c.s.m.scale(x, y)
+    cv_moved(mut c)
+}
+pub fn Ctx.rotate(mut c: Ctx, a: f64) {
+    if !cv_ok(a) { return }
+    c.s.m = c.s.m.rotate(a)
+    cv_moved(mut c)
+}
+
+pub fn Ctx.begin_path(mut c: Ctx) {
+    c.path.clear()
+    c.base = c.s.m
+    c.path.m = IDENT
+    c.path.mapped = false
+}
+
+// ---------- styles ----------
+
+pub fn Ctx.set_fill_style(mut c: Ctx, text: str) {
+    if canvas_color(text) is .Some(col) {
+        c.s.fill = .Color(col)
+        c.s.fill_text = canvas_color_text(col)
+    }
+}
+pub fn Ctx.set_stroke_style(mut c: Ctx, text: str) {
+    if canvas_color(text) is .Some(col) {
+        c.s.stroke = .Color(col)
+        c.s.stroke_text = canvas_color_text(col)
+    }
+}
+pub fn Ctx.set_shadow_color(mut c: Ctx, text: str) {
+    if canvas_color(text) is .Some(col) {
+        c.s.shadow = col
+        c.s.shadow_text = canvas_color_text(col)
+    }
+}
+pub fn Ctx.set_line_width(mut c: Ctx, v: f64) { if cv_ok(v) && v > 0.0 { c.s.line_width = v } }
+pub fn Ctx.set_alpha(mut c: Ctx, v: f64) { if cv_ok(v) && v >= 0.0 && v <= 1.0 { c.s.alpha = v } }
+pub fn Ctx.set_miter(mut c: Ctx, v: f64) { if cv_ok(v) && v > 0.0 { c.s.miter = v } }
+pub fn Ctx.set_shadow_blur(mut c: Ctx, v: f64) { if cv_ok(v) && v >= 0.0 { c.s.shadow_blur = v } }
+pub fn Ctx.set_shadow_x(mut c: Ctx, v: f64) { if cv_ok(v) { c.s.shadow_x = v } }
+pub fn Ctx.set_shadow_y(mut c: Ctx, v: f64) { if cv_ok(v) { c.s.shadow_y = v } }
+pub fn Ctx.set_dash_offset(mut c: Ctx, v: f64) { if cv_ok(v) { c.s.dash_offset = v } }
+pub fn Ctx.set_line_cap(mut c: Ctx, v: str) {
+    if v == "butt" { c.s.cap = 0 } else if v == "round" { c.s.cap = 1 } else if v == "square" { c.s.cap = 2 }
+}
+pub fn Ctx.set_line_join(mut c: Ctx, v: str) {
+    if v == "miter" { c.s.join = 0 } else if v == "round" { c.s.join = 1 } else if v == "bevel" { c.s.join = 2 }
+}
+pub fn Ctx.line_cap_text(c: Ctx) -> str { if c.s.cap == 1 { "round" } else if c.s.cap == 2 { "square" } else { "butt" } }
+pub fn Ctx.line_join_text(c: Ctx) -> str { if c.s.join == 1 { "round" } else if c.s.join == 2 { "bevel" } else { "miter" } }
+pub fn Ctx.set_text_align(mut c: Ctx, v: str) {
+    if v == "start" { c.s.align = 0 } else if v == "end" { c.s.align = 1 } else if v == "left" { c.s.align = 2 } else if v == "right" { c.s.align = 3 } else if v == "center" { c.s.align = 4 }
+}
+pub fn Ctx.set_text_baseline(mut c: Ctx, v: str) {
+    if v == "top" { c.s.baseline = 0 } else if v == "hanging" { c.s.baseline = 1 } else if v == "middle" { c.s.baseline = 2 } else if v == "alphabetic" { c.s.baseline = 3 } else if v == "ideographic" { c.s.baseline = 4 } else if v == "bottom" { c.s.baseline = 5 }
+}
+pub fn Ctx.text_align_text(c: Ctx) -> str {
+    let a = c.s.align
+    if a == 0 { "start" } else if a == 1 { "end" } else if a == 2 { "left" } else if a == 3 { "right" } else { "center" }
+}
+pub fn Ctx.text_baseline_text(c: Ctx) -> str {
+    let b = c.s.baseline
+    if b == 0 { "top" } else if b == 1 { "hanging" } else if b == 2 { "middle" } else if b == 3 { "alphabetic" } else if b == 4 { "ideographic" } else { "bottom" }
+}
+pub fn Ctx.set_direction(mut c: Ctx, v: str) {
+    if v == "rtl" { c.s.rtl = true } else if v == "ltr" || v == "inherit" { c.s.rtl = false }
+}
+/// Dashes; a list with a negative entry is ignored, an odd one doubled, as the spec says.
+pub fn Ctx.set_line_dash(mut c: Ctx, d: Vec<f64>) {
+    for x in d { if !cv_ok(x) || x < 0.0 { return } }
+    let out: Vec<f64> = []
+    for x in d { out.push(x) }
+    if d.len() % 2 == 1 { for x in d { out.push(x) } }
+    c.s.dash = out
+}
+/// letterSpacing as CSS length text: px, em (of the font size), or 0.
+pub fn Ctx.set_letter_spacing(mut c: Ctx, v: str) {
+    let t = v.trim()
+    let px = cv_css_px(t, c.s.size) catch { _ => return }
+    c.s.spacing = px
+    c.s.spacing_text = t
+}
+pub fn Ctx.set_composite(mut c: Ctx, v: str) {
+    let ok = " source-over source-in source-out source-atop destination-over destination-in destination-out destination-atop lighter copy xor multiply screen overlay darken lighten color-dodge color-burn hard-light soft-light difference exclusion hue saturation color luminosity "
+    if !v.contains(" ") && ok.contains(" $v ") { c.s.composite = v.clone() }
+}
+
+/// A CSS length in px: px, em, rem (16px), pt, pc, in, %, or a bare 0.
+pub fn cv_css_px(t: str, em: f64) -> f64 fails { std.Malformed } {
+    let units: [str; 7] = ["px", "rem", "em", "pt", "pc", "in", "%"]
+    let per: [f64; 7] = [1.0, 16.0, em, 4.0 / 3.0, 16.0, 96.0, em / 100.0]
+    for k in 0..7 {
+        if t.ends_with(units[k]) {
+            let v = std.num.parse_f64(t[0..t.len() - units[k].len()])?
+            return v * per[k]
+        }
+    }
+    let v = std.num.parse_f64(t)?
+    if v != 0.0 { fail std.Malformed { at: 0 } }
+    0.0
+}
+
+/// The font shorthand: [style] [variant] [weight] [stretch] size[/line-height] families. Invalid text is ignored.
+/// `parent` is the font size that em and % refer to.
+pub fn Ctx.set_font(mut c: Ctx, text: str, parent: f64) {
+    let t = text.trim()
+    let words: Vec<str> = []
+    for w in t.split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+    let italic = false
+    let caps = false
+    let weight: f64 = 400.0
+    let i: u64 = 0
+    let size: f64 = -1.0
+    while i < words.len() {
+        let w = std.text.ascii_lower_str(words[i])
+        i += 1
+        if w == "normal" { continue }
+        if w == "italic" || w == "oblique" { italic = true; continue }
+        if w == "small-caps" { caps = true; continue }
+        if w == "bold" || w == "bolder" { weight = 700.0; continue }
+        if w == "lighter" { weight = 100.0; continue }
+        if w.ends_with("condensed") || w.ends_with("expanded") { continue }
+        if std.text.is_ascii_digit(w.byte(0)) && !w.contains("/") {
+            let num = std.num.parse_f64(w) catch { _ => -1.0 }
+            if num >= 1.0 && num <= 1000.0 { weight = num; continue }
+        }
+        // the size, maybe with a line height
+        let slash = w.find("/") catch { _ => w.len() }
+        let sz: str = w[0..slash].clone()
+        if sz == "xx-small" { size = 9.0 } else if sz == "x-small" { size = 10.0 } else if sz == "small" { size = 13.0 }
+        else if sz == "medium" { size = 16.0 } else if sz == "large" { size = 18.0 } else if sz == "x-large" { size = 24.0 }
+        else if sz == "xx-large" { size = 32.0 } else if sz == "xxx-large" { size = 48.0 } else if sz == "larger" { size = parent * 1.2 }
+        else if sz == "smaller" { size = parent / 1.2 }
+        else { size = cv_css_px(sz, parent) catch { _ => -1.0 } }
+        if slash == w.len() - 1 && i < words.len() { i += 1 } // "20px/ 1.2"
+        break
+    }
+    if size < 0.0 || i >= words.len() { return }
+    let fam = ""
+    for k in i..words.len() {
+        if !fam.is_empty() { fam.push(" ") }
+        fam.push(words[k])
+    }
+    c.s.size = size
+    c.s.weight = weight
+    c.s.italic = italic
+    c.s.small_caps = caps
+    c.s.family = fam.clone()
+    // as Chrome gives it back: style, variant, weight when not normal, size, families
+    let out = ""
+    if italic { out.push("italic ") }
+    if caps { out.push("small-caps ") }
+    if weight != 400.0 {
+        cv_push_num(mut out, weight)
+        out.push(" ")
+    }
+    cv_push_num(mut out, size)
+    out.push("px ")
+    out.push(fam)
+    c.s.font = out
+    // letterSpacing in em follows the font size
+    if c.s.spacing_text.ends_with("em") {
+        let st = c.s.spacing_text.clone()
+        c.set_letter_spacing(st)
+    }
+}
+
+/// The families of the current font, in order, without quotes.
+pub fn Ctx.families(c: Ctx) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in c.s.family.split(",") {
+        let t = f.trim()
+        let n = t.len()
+        if n >= 2 && (t.byte(0) == '"' || t.byte(0) == '\'') { out.push(t[1..n - 1].clone()) } else if n > 0 { out.push(t.clone()) }
+    }
+    out
+}
+
+// ---------- writing commands ----------
+
+priv fn cv_f(mut o: Vec<f32>, x: f64) { o.push(x.to_f32()) }
+priv fn cv_mat(mut o: Vec<f32>, m: Mat) {
+    o.push(m.a.to_f32())
+    o.push(m.b.to_f32())
+    o.push(m.c.to_f32())
+    o.push(m.d.to_f32())
+    o.push(m.e.to_f32())
+    o.push(m.f.to_f32())
+}
+priv fn cv_color(mut o: Vec<f32>, c: Rgba, alpha: f64) {
+    o.push(c.r.to_f32())
+    o.push(c.g.to_f32())
+    o.push(c.b.to_f32())
+    o.push((c.a * alpha).to_f32())
+}
+/// A path by number when it is in the table, else inline. A Path2D drawn in a second frame goes into the table.
+priv fn cv_path_ref(mut o: Vec<f32>, mut t: Tables, mut p: Path, keep: bool) {
+    if keep {
+        if p.id < 0 && p.first != NEVER && p.first != t.frame {
+            p.id = t.paths.len().to_i64()
+            t.paths.push(p.v.clone())
+        }
+        if p.first == NEVER { p.first = t.frame }
+        if p.id >= 0 {
+            o.push(p.id.to_f32())
+            return
+        }
+    }
+    o.push(-1.0)
+    o.push(p.v.len().to_f32())
+    cv_extend(mut o, p.v)
+}
+/// An inline path from verbs.
+priv fn cv_inline(mut o: Vec<f32>, v: [f32]) {
+    o.push(-1.0)
+    o.push(v.len().to_f32())
+    cv_extend(mut o, v)
+}
+
+/// The colour a paint gives, or .None (and a note) when it is not a colour.
+priv fn cv_paint(mut t: Tables, p: Paint) -> Option<Rgba> {
+    match p {
+        .Color(c) => .Some(c)
+        .Gradient => {
+            t.note("canvas gradient (createLinearGradient, createRadialGradient, createConicGradient)")
+            .None
+        }
+        .Pattern => {
+            t.note("canvas pattern (createPattern)")
+            .None
+        }
+    }
+}
+priv fn cv_checks(c: Ctx, mut t: Tables) {
+    if c.s.composite != "source-over" { t.note("globalCompositeOperation ${c.s.composite}") }
+    if c.s.filter != "none" { t.note("canvas filter") }
+}
+/// Shadows are drawn when their colour shows and they are blurred or moved.
+priv fn cv_shadowed(c: Ctx) -> bool { c.s.shadow.a > 0.0 && (c.s.shadow_blur > 0.0 || c.s.shadow_x != 0.0 || c.s.shadow_y != 0.0) }
+priv fn cv_shadow_mat(c: Ctx, m: Mat) -> Mat { Mat { e: m.e + c.s.shadow_x, f: m.f + c.s.shadow_y, ..m } }
+
+/// One fill of path p (its points in the coordinates of m), with its shadow first.
+priv fn cv_fill(mut c: Ctx, mut t: Tables, mut p: Path, m: Mat, evenodd: bool, keep: bool) {
+    if p.v.is_empty() { return }
+    let .Some(col) = cv_paint(mut t, c.s.fill) else { return }
+    cv_checks(c, mut t)
+    let eo = if evenodd { 1.0 } else { 0.0 }
+    if cv_shadowed(c) {
+        // the shadow comes from what is drawn, so it carries the paint's alpha
+        c.cmds.push(1.0)
+        cv_f(mut c.cmds, eo)
+        cv_mat(mut c.cmds, cv_shadow_mat(c, m))
+        cv_color(mut c.cmds, c.s.shadow, c.s.alpha * col.a)
+        cv_f(mut c.cmds, c.s.shadow_blur / 2.0)
+        cv_path_ref(mut c.cmds, mut t, mut p, keep)
+    }
+    c.cmds.push(1.0)
+    cv_f(mut c.cmds, eo)
+    cv_mat(mut c.cmds, m)
+    cv_color(mut c.cmds, col, c.s.alpha)
+    c.cmds.push(0.0)
+    cv_path_ref(mut c.cmds, mut t, mut p, keep)
+    c.version += 1
+}
+priv fn cv_stroke_head(mut c: Ctx) {
+    c.cmds.push(2.0)
+    cv_f(mut c.cmds, c.s.line_width)
+    c.cmds.push(c.s.cap.to_f32())
+    c.cmds.push(c.s.join.to_f32())
+    c.cmds.push(c.s.dash.len().to_f32())
+    for d in c.s.dash { c.cmds.push(d.to_f32()) }
+}
+priv fn cv_stroke(mut c: Ctx, mut t: Tables, mut p: Path, m: Mat, keep: bool) {
+    if p.v.is_empty() { return }
+    let .Some(col) = cv_paint(mut t, c.s.stroke) else { return }
+    cv_checks(c, mut t)
+    if c.s.dash_offset != 0.0 && !c.s.dash.is_empty() { t.note("lineDashOffset") }
+    if c.s.join == 0 && c.s.miter != 10.0 { t.note("miterLimit other than 10") }
+    if cv_shadowed(c) {
+        cv_stroke_head(mut c)
+        cv_mat(mut c.cmds, cv_shadow_mat(c, m))
+        cv_color(mut c.cmds, c.s.shadow, c.s.alpha * col.a)
+        cv_f(mut c.cmds, c.s.shadow_blur / 2.0)
+        cv_path_ref(mut c.cmds, mut t, mut p, keep)
+    }
+    cv_stroke_head(mut c)
+    cv_mat(mut c.cmds, m)
+    cv_color(mut c.cmds, col, c.s.alpha)
+    c.cmds.push(0.0)
+    cv_path_ref(mut c.cmds, mut t, mut p, keep)
+    c.version += 1
+}
+
+pub fn Ctx.fill(mut c: Ctx, mut t: Tables, evenodd: bool) {
+    let p = std.mem.replace(mut c.path, Path {})
+    let m = c.base
+    cv_fill(mut c, mut t, mut p, m, evenodd, false)
+    c.path = p
+}
+pub fn Ctx.fill_path(mut c: Ctx, mut t: Tables, mut p: Path, evenodd: bool) {
+    let m = c.s.m
+    cv_fill(mut c, mut t, mut p, m, evenodd, true)
+}
+pub fn Ctx.stroke(mut c: Ctx, mut t: Tables) {
+    let p = std.mem.replace(mut c.path, Path {})
+    if c.s.m == c.base {
+        let m = c.base
+        cv_stroke(mut c, mut t, mut p, m, false)
+    } else {
+        // the path was built under another transform: bring it to the current one, where the line width is measured
+        let q = Path {}
+        q.add_verbs(p.v, (c.s.m.invert() ?? IDENT).mul(c.base))
+        let m = c.s.m
+        cv_stroke(mut c, mut t, mut q, m, false)
+    }
+    c.path = p
+}
+pub fn Ctx.stroke_path(mut c: Ctx, mut t: Tables, mut p: Path) {
+    let m = c.s.m
+    cv_stroke(mut c, mut t, mut p, m, true)
+}
+priv fn cv_clip(mut c: Ctx, mut t: Tables, mut p: Path, m: Mat, evenodd: bool, keep: bool) {
+    c.cmds.push(7.0)
+    c.cmds.push(if evenodd { 1.0 } else { 0.0 })
+    c.cmds.push(0.0)
+    cv_mat(mut c.cmds, m)
+    if p.v.is_empty() {
+        // an empty clip hides everything
+        cv_inline(mut c.cmds, [4.0, 0.0, 0.0, 0.0, 0.0])
+    } else {
+        cv_path_ref(mut c.cmds, mut t, mut p, keep)
+    }
+    c.s.clips += 1
+    c.version += 1
+}
+pub fn Ctx.clip(mut c: Ctx, mut t: Tables, evenodd: bool) {
+    let p = std.mem.replace(mut c.path, Path {})
+    let m = c.base
+    cv_clip(mut c, mut t, mut p, m, evenodd, false)
+    c.path = p
+}
+pub fn Ctx.clip_path(mut c: Ctx, mut t: Tables, mut p: Path, evenodd: bool) {
+    let m = c.s.m
+    cv_clip(mut c, mut t, mut p, m, evenodd, true)
+}
+
+/// Does the rectangle, under the current transform, cover the whole canvas, with no clip?
+priv fn cv_covers(c: Ctx, x: f64, y: f64, w: f64, h: f64) -> bool {
+    if c.s.clips > 0 || !c.s.m.is_axis() { return false }
+    let x0 = c.s.m.x(x, y)
+    let y0 = c.s.m.y(x, y)
+    let x1 = c.s.m.x(x + w, y + h)
+    let y1 = c.s.m.y(x + w, y + h)
+    std.f64.min(x0, x1) <= 0.0 && std.f64.min(y0, y1) <= 0.0 && std.f64.max(x0, x1) >= c.w && std.f64.max(y0, y1) >= c.h
+}
+/// Starts a new list of commands: only the saves still open stay.
+priv fn cv_restart(mut c: Ctx) {
+    c.cmds.clear()
+    for _ in 0..c.stack.len() { c.cmds.push(5.0) }
+}
+
+pub fn Ctx.fill_rect(mut c: Ctx, mut t: Tables, x: f64, y: f64, w: f64, h: f64) {
+    if !cv_ok(x) || !cv_ok(y) || !cv_ok(w) || !cv_ok(h) || w == 0.0 || h == 0.0 { return }
+    if c.s.fill is .Color(col) {
+        if col.a >= 1.0 && c.s.alpha >= 1.0 && c.s.composite == "source-over" && c.s.filter == "none" && cv_covers(c, x, y, w, h) { cv_restart(mut c) }
+    }
+    let p = Path {}
+    p.v.push(4.0)
+    cv_f(mut p.v, x)
+    cv_f(mut p.v, y)
+    cv_f(mut p.v, w)
+    cv_f(mut p.v, h)
+    let m = c.s.m
+    cv_fill(mut c, mut t, mut p, m, false, false)
+}
+pub fn Ctx.stroke_rect(mut c: Ctx, mut t: Tables, x: f64, y: f64, w: f64, h: f64) {
+    if !cv_ok(x) || !cv_ok(y) || !cv_ok(w) || !cv_ok(h) { return }
+    let p = Path {}
+    p.v.push(4.0)
+    cv_f(mut p.v, x)
+    cv_f(mut p.v, y)
+    cv_f(mut p.v, w)
+    cv_f(mut p.v, h)
+    let m = c.s.m
+    cv_stroke(mut c, mut t, mut p, m, false)
+}
+pub fn Ctx.clear_rect(mut c: Ctx, mut t: Tables, x: f64, y: f64, w: f64, h: f64) {
+    if !cv_ok(x) || !cv_ok(y) || !cv_ok(w) || !cv_ok(h) || w == 0.0 || h == 0.0 { return }
+    if cv_covers(c, x, y, w, h) {
+        cv_restart(mut c)
+        if c.opaque {
+            // an opaque canvas clears to black
+            c.cmds.push(1.0)
+            c.cmds.push(0.0)
+            cv_mat(mut c.cmds, IDENT)
+            cv_color(mut c.cmds, BLACK, 1.0)
+            c.cmds.push(0.0)
+            cv_inline(mut c.cmds, [4.0, 0.0, 0.0, c.w.to_f32(), c.h.to_f32()])
+        }
+        c.version += 1
+        return
+    }
+    if c.cmds.len() > c.stack.len() { t.note("clearRect over part of a canvas") }
+}
+
+// ---------- text ----------
+
+/// How far the baseline of drawn text lies below the y given, by textBaseline. ascent and descent are of the font at its size, both positive.
+pub fn Ctx.baseline_shift(c: Ctx, ascent: f64, descent: f64) -> f64 {
+    let b = c.s.baseline
+    if b == 0 { ascent } else if b == 1 { ascent * 0.8 } else if b == 2 { (ascent - descent) / 2.0 } else if b == 4 || b == 5 { 0.0 - descent } else { 0.0 }
+}
+/// Align as the text command writes it: 0 left, 1 centre, 2 right.
+priv fn cv_align(c: Ctx) -> f32 {
+    let a = c.s.align
+    if a == 4 { return 1.0 }
+    let right = a == 3 || (a == 1 && !c.s.rtl) || (a == 0 && c.s.rtl)
+    if right { 2.0 } else { 0.0 }
+}
+/// Tabs and line breaks are drawn as spaces.
+priv fn cv_text(s: str) -> str {
+    if !s.contains("\n") && !s.contains("\t") && !s.contains("\r") { return s.clone() }
+    s.replace("\r\n", " ").replace("\n", " ").replace("\t", " ").replace("\r", " ")
+}
+priv fn cv_text_cmd(mut c: Ctx, id: u32, x: f64, y: f64, m: Mat, col: Rgba, alpha: f64, line: f64, blur: f64) {
+    c.cmds.push(3.0)
+    c.cmds.push(id.to_f32())
+    cv_f(mut c.cmds, x)
+    cv_f(mut c.cmds, y)
+    c.cmds.push(cv_align(c))
+    cv_f(mut c.cmds, c.s.size)
+    cv_f(mut c.cmds, c.s.weight + 1024.0 * c.face.to_f64())
+    cv_f(mut c.cmds, c.s.spacing)
+    c.cmds.push(0.0) // fontVariantNumeric does nothing on a canvas
+    cv_mat(mut c.cmds, m)
+    cv_color(mut c.cmds, col, alpha)
+    cv_f(mut c.cmds, line)
+    cv_f(mut c.cmds, blur)
+}
+/// fillText and strokeText. `shift` is baseline_shift; `squeeze` below 1 narrows the text to a maxWidth (maxWidth / width, measured by the caller).
+pub fn Ctx.text(mut c: Ctx, mut t: Tables, text: str, x: f64, y0: f64, shift: f64, squeeze: f64, stroke: bool) {
+    if !cv_ok(x) || !cv_ok(y0) || text.is_empty() { return }
+    let .Some(col) = cv_paint(mut t, if stroke { c.s.stroke } else { c.s.fill }) else { return }
+    cv_checks(c, mut t)
+    if c.s.italic { t.note("italic canvas text") }
+    if c.s.small_caps { t.note("small-caps canvas text") }
+    if c.s.rtl { t.note("canvas direction rtl") }
+    let y = y0 + shift
+    let m = if squeeze < 1.0 { c.s.m.translate(x, y).scale(squeeze, 1.0).translate(0.0 - x, 0.0 - y) } else { c.s.m }
+    let id = t.string(cv_text(text))
+    let line = if stroke { c.s.line_width } else { 0.0 }
+    if cv_shadowed(c) {
+        let sm = cv_shadow_mat(c, m)
+        let sh = c.s.shadow
+        let a = c.s.alpha * col.a
+        let b = c.s.shadow_blur / 2.0
+        cv_text_cmd(mut c, id, x, y, sm, sh, a, line, b)
+    }
+    let a = c.s.alpha
+    cv_text_cmd(mut c, id, x, y, m, col, a, line, 0.0)
+    c.version += 1
+}
+
+// ---------- images ----------
+
+/// drawImage of a picture of iw by ih; `src` is its path under the project. sw and sh 0: the whole picture.
+pub fn Ctx.draw_image(mut c: Ctx, mut t: Tables, src: str, iw: f64, ih: f64, sx0: f64, sy0: f64, sw0: f64, sh0: f64, dx0: f64, dy0: f64, dw0: f64, dh0: f64) {
+    if !cv_ok6(sx0, sy0, sw0, sh0, dx0, dy0) || !cv_ok(dw0) || !cv_ok(dh0) { return }
+    if iw <= 0.0 || ih <= 0.0 { return }
+    let whole = sw0 == 0.0 && sh0 == 0.0
+    let sx = if whole { 0.0 } else { sx0 }
+    let sy = if whole { 0.0 } else { sy0 }
+    let sw = if whole { iw } else { sw0 }
+    let sh = if whole { ih } else { sh0 }
+    // the spec normalizes negative sizes, then clips the source to the picture and the destination with it
+    if sw < 0.0 {
+        sx += sw
+        sw = 0.0 - sw
+    }
+    if sh < 0.0 {
+        sy += sh
+        sh = 0.0 - sh
+    }
+    let dx = dx0
+    let dy = dy0
+    let dw = dw0
+    let dh = dh0
+    if dw < 0.0 {
+        dx += dw
+        dw = 0.0 - dw
+    }
+    if dh < 0.0 {
+        dy += dh
+        dh = 0.0 - dh
+    }
+    if sw == 0.0 || sh == 0.0 || dw == 0.0 || dh == 0.0 { return }
+    let kx = dw / sw
+    let ky = dh / sh
+    if sx < 0.0 {
+        dx -= sx * kx
+        dw += sx * kx
+        sw += sx
+        sx = 0.0
+    }
+    if sy < 0.0 {
+        dy -= sy * ky
+        dh += sy * ky
+        sh += sy
+        sy = 0.0
+    }
+    if sx + sw > iw {
+        dw -= (sx + sw - iw) * kx
+        sw = iw - sx
+    }
+    if sy + sh > ih {
+        dh -= (sy + sh - ih) * ky
+        sh = ih - sy
+    }
+    if sw <= 0.0 || sh <= 0.0 { return }
+    cv_checks(c, mut t)
+    if cv_shadowed(c) { t.note("shadow on drawImage") }
+    let full = sx == 0.0 && sy == 0.0 && sw == iw && sh == ih
+    c.cmds.push(4.0)
+    c.cmds.push(t.image(src).to_f32())
+    if full {
+        c.cmds.push(0.0)
+        c.cmds.push(0.0)
+        c.cmds.push(0.0)
+        c.cmds.push(0.0)
+    } else {
+        cv_f(mut c.cmds, sx)
+        cv_f(mut c.cmds, sy)
+        cv_f(mut c.cmds, sw)
+        cv_f(mut c.cmds, sh)
+    }
+    cv_f(mut c.cmds, dx)
+    cv_f(mut c.cmds, dy)
+    cv_f(mut c.cmds, dw)
+    cv_f(mut c.cmds, dh)
+    cv_f(mut c.cmds, c.s.alpha)
+    cv_mat(mut c.cmds, c.s.m)
+    c.version += 1
+}
+
+/// drawImage of another canvas: its commands in a layer with globalAlpha, clipped to the part picked. `cmds` and `depth` (saves left open) are the other canvas's.
+pub fn Ctx.draw_canvas(mut c: Ctx, mut t: Tables, cmds: [f32], depth: u64, cw: f64, ch: f64, sx0: f64, sy0: f64, sw0: f64, sh0: f64, dx: f64, dy: f64, dw: f64, dh: f64) {
+    if !cv_ok6(sx0, sy0, sw0, sh0, dx, dy) || !cv_ok(dw) || !cv_ok(dh) || cw <= 0.0 || ch <= 0.0 { return }
+    let whole = sw0 == 0.0 && sh0 == 0.0
+    let sx = if whole { 0.0 } else { sx0 }
+    let sy = if whole { 0.0 } else { sy0 }
+    let sw = if whole { cw } else { sw0 }
+    let sh = if whole { ch } else { sh0 }
+    if sw == 0.0 || sh == 0.0 || dw == 0.0 || dh == 0.0 { return }
+    cv_checks(c, mut t)
+    if cv_shadowed(c) { t.note("shadow on drawImage") }
+    let m = c.s.m.translate(dx, dy).scale(dw / sw, dh / sh).translate(0.0 - sx, 0.0 - sy)
+    c.cmds.push(8.0)
+    cv_f(mut c.cmds, c.s.alpha)
+    let x0 = std.f64.max(sx, 0.0)
+    let y0 = std.f64.max(sy, 0.0)
+    let x1 = std.f64.min(sx + sw, cw)
+    let y1 = std.f64.min(sy + sh, ch)
+    c.cmds.push(7.0)
+    c.cmds.push(0.0)
+    c.cmds.push(0.0)
+    cv_mat(mut c.cmds, m)
+    cv_inline(mut c.cmds, [4.0, x0.to_f32(), y0.to_f32(), (x1 - x0).to_f32(), (y1 - y0).to_f32()])
+    map_commands(cmds, m, 1.0, mut c.cmds)
+    for _ in 0..depth { c.cmds.push(6.0) }
+    c.cmds.push(6.0)
+    c.version += 1
+}
+
+/// Appends commands with every matrix put after m (m applies last) and every alpha times `alpha`. Blur grows with the scale of m.
+pub fn map_commands(src: [f32], m: Mat, alpha: f64, mut out: Vec<f32>) {
+    if m == IDENT && alpha == 1.0 {
+        cv_extend(mut out, src)
+        return
+    }
+    let k = m.scale_of()
+    let i: u64 = 0
+    let n = src.len()
+    while i < n {
+        let op = src[i].to_u64()
+        if op == 0 { break }
+        if op == 1 {
+            cv_extend(mut out, src[i..i + 2])
+            cv_map_mat(src, i + 2, m, mut out)
+            cv_map_color(src, i + 8, alpha, mut out)
+            cv_f(mut out, src[i + 12].to_f64() * k)
+            i = cv_copy_path(src, i + 13, mut out)
+        } else if op == 2 {
+            let nd = src[i + 4].to_u64()
+            let e = i + 5 + nd
+            cv_extend(mut out, src[i..e])
+            cv_map_mat(src, e, m, mut out)
+            cv_map_color(src, e + 6, alpha, mut out)
+            cv_f(mut out, src[e + 10].to_f64() * k)
+            i = cv_copy_path(src, e + 11, mut out)
+        } else if op == 3 {
+            cv_extend(mut out, src[i..i + 9])
+            cv_map_mat(src, i + 9, m, mut out)
+            cv_map_color(src, i + 15, alpha, mut out)
+            out.push(src[i + 19])
+            cv_f(mut out, src[i + 20].to_f64() * k)
+            i += 21
+        } else if op == 4 {
+            cv_extend(mut out, src[i..i + 10])
+            cv_f(mut out, src[i + 10].to_f64() * alpha)
+            cv_map_mat(src, i + 11, m, mut out)
+            i += 17
+        } else if op == 7 {
+            cv_extend(mut out, src[i..i + 3])
+            cv_map_mat(src, i + 3, m, mut out)
+            i = cv_copy_path(src, i + 9, mut out)
+        } else if op == 8 {
+            out.push(8.0)
+            cv_f(mut out, src[i + 1].to_f64() * alpha)
+            i += 2
+        } else {
+            out.push(src[i])
+            i += 1
+        }
+    }
+}
+priv fn cv_map_mat(src: [f32], at: u64, m: Mat, mut out: Vec<f32>) {
+    let n = Mat { a: src[at].to_f64(), b: src[at + 1].to_f64(), c: src[at + 2].to_f64(), d: src[at + 3].to_f64(), e: src[at + 4].to_f64(), f: src[at + 5].to_f64() }
+    cv_mat(mut out, m.mul(n))
+}
+priv fn cv_map_color(src: [f32], at: u64, alpha: f64, mut out: Vec<f32>) {
+    cv_extend(mut out, src[at..at + 3])
+    cv_f(mut out, src[at + 3].to_f64() * alpha)
+}
+/// Copies a path reference at `at`; gives the place after it.
+priv fn cv_copy_path(src: [f32], at: u64, mut out: Vec<f32>) -> u64 {
+    if src[at] >= 0.0 {
+        out.push(src[at])
+        return at + 1
+    }
+    let n = src[at + 1].to_u64()
+    cv_extend(mut out, src[at..at + 2 + n])
+    at + 2 + n
+}
+
+/// The commands of the canvas, closed: the saves a script left open are restored at the end.
+pub fn Ctx.emit(c: Ctx, m: Mat, alpha: f64, mut out: Vec<f32>) {
+    if m == IDENT && alpha == 1.0 { out.append_copy(c.cmds) } else { map_commands(c.cmds, m, alpha, mut out) }
+    for _ in 0..c.stack.len() { out.push(6.0) }
+}
+
+/// Appends a slice of floats.
+pub fn cv_extend(mut out: Vec<f32>, src: [f32]) {
+    out.reserve(src.len())
+    for x in src { out.push(x) }
+}
+
+/// A number as JavaScript prints it, for the usual range: no ".0" on whole numbers.
+pub fn cv_push_num(mut s: str, x: f64) {
+    if x == std.f64.floor(x) && std.f64.abs(x) < 1e15 {
+        std.text.push_i64(mut s, x.to_i64())
+        return
+    }
+    std.text.push_f64_shortest(mut s, x)
+}

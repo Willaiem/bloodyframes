@@ -1,0 +1,1243 @@
+namespace page
+
+// HTML to a tree: a tokenizer and a forgiving tree builder after the HTML standard, simplified where pages do not need more
+// (no adoption agency for misnested formatting tags, no foster parenting of table text).
+
+/// Reads a whole HTML document. <html>, <head> and <body> are always there afterwards.
+pub fn parse_html(text: str) -> Doc {
+    let d = Doc.new()
+    let b = HBuild {}
+    h_run(mut d, mut b, text)
+    h_ensure_body(mut d, mut b)
+    d.style_dirty = true
+    d.layout_dirty = true
+    d
+}
+
+/// Reads HTML as children of `parent`, at the end, as `innerHTML +=` or insertAdjacentHTML("beforeend") do.
+pub fn append_html(mut d: Doc, parent: u32, text: str) {
+    let tag = d.nodes[parent.to_u64()].tag.clone()
+    if tag == "style" || tag == "script" || tag == "textarea" || tag == "title" || tag == "xmp" || tag == "noscript" {
+        let t = if tag == "textarea" || tag == "title" { h_decode(text, false) } else { text.clone() }
+        h_text(mut d, parent, t)
+        return
+    }
+    let b = HBuild { fragment: true, body: parent, html: parent, head: parent }
+    b.stack.push(parent)
+    b.foreign.push(h_is_foreign_tag(tag))
+    h_run(mut d, mut b, text)
+    d.style_dirty = true
+    d.layout_dirty = true
+}
+
+/// Replaces the children of `parent` with the HTML, as innerHTML = does.
+pub fn set_inner_html(mut d: Doc, parent: u32, text: str) {
+    d.remove_children(parent)
+    append_html(mut d, parent, text)
+}
+
+/// The markup of the children of a node, as innerHTML gives it.
+pub fn inner_html(d: Doc, n: u32) -> str {
+    let out = ""
+    let c = d.nodes[n.to_u64()].first
+    while c != NONE {
+        h_serialize(d, c, mut out)
+        c = d.nodes[c.to_u64()].next
+    }
+    out
+}
+
+/// The markup of a node and its children, as outerHTML gives it.
+pub fn outer_html(d: Doc, n: u32) -> str {
+    let out = ""
+    h_serialize(d, n, mut out)
+    out
+}
+
+priv fn h_serialize(d: Doc, n: u32, mut out: str) {
+    let node = d.nodes[n.to_u64()]
+    match node.kind {
+        .Text => {
+            let p = node.parent
+            let raw = p != NONE && h_is_raw(d.nodes[p.to_u64()].tag)
+            if raw { out.push(node.text) } else { out.push(h_escape(node.text, false)) }
+        }
+        .Comment => {
+            out.push("<!--")
+            out.push(node.text)
+            out.push("-->")
+        }
+        .Element => {
+            out.push("<")
+            out.push(node.tag)
+            for a in node.attrs {
+                out.push(" ")
+                out.push(a.name)
+                out.push("=\"")
+                out.push(h_escape(a.value, true))
+                out.push("\"")
+            }
+            out.push(">")
+            if h_void(node.tag) { return }
+            let c = node.first
+            while c != NONE {
+                h_serialize(d, c, mut out)
+                c = d.nodes[c.to_u64()].next
+            }
+            out.push("</")
+            out.push(node.tag)
+            out.push(">")
+        }
+        _ => {
+            let c = node.first
+            while c != NONE {
+                h_serialize(d, c, mut out)
+                c = d.nodes[c.to_u64()].next
+            }
+        }
+    }
+}
+
+priv fn h_is_raw(tag: str) -> bool { tag == "style" || tag == "script" || tag == "xmp" || tag == "iframe" || tag == "noembed" || tag == "noframes" || tag == "plaintext" || tag == "noscript" }
+
+priv fn h_escape(s: str, attr: bool) -> str {
+    let need = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '&' || c == '<' || c == '>' || (attr && c == '"') || c == 0xc2 { need = true }
+    }
+    if !need { return s.clone() }
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '&' { out.push("&amp;") } else if c == '<' && !attr { out.push("&lt;") } else if c == '>' && !attr { out.push("&gt;") } else if c == '"' && attr { out.push("&quot;") } else if c == 0xc2 && i + 1 < s.len() && s.byte(i + 1) == 0xa0 {
+            out.push("&nbsp;")
+            i += 1
+        } else {
+            let e = i + 1
+            while e < s.len() && (s.byte(e) & 0xc0) == 0x80 { e += 1 }
+            out.push(s[i..e])
+            i = e
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+/// The state of the tree builder.
+pub struct HBuild {
+    pub stack: Vec<u32> = [] // open elements, the current one last
+    pub foreign: Vec<bool> = [] // by place in stack: inside <svg> or <math>
+    pub html: u32 = NONE
+    pub head: u32 = NONE
+    pub body: u32 = NONE
+    pub in_head: bool = false // inserting into <head> before <body>
+    pub fragment: bool = false
+}
+
+priv fn h_void(tag: str) -> bool {
+    tag == "area" || tag == "base" || tag == "br" || tag == "col" || tag == "embed" || tag == "hr" || tag == "img" || tag == "input" || tag == "link" || tag == "meta" || tag == "param" || tag == "source" || tag == "track" || tag == "wbr" || tag == "keygen" || tag == "basefont" || tag == "bgsound" || tag == "frame"
+}
+
+priv fn h_head_tag(tag: str) -> bool {
+    tag == "base" || tag == "basefont" || tag == "bgsound" || tag == "link" || tag == "meta" || tag == "style" || tag == "script" || tag == "title" || tag == "noscript" || tag == "template" || tag == "noframes"
+}
+
+priv fn h_closes_p(tag: str) -> bool {
+    tag == "address" || tag == "article" || tag == "aside" || tag == "blockquote" || tag == "center" || tag == "details" || tag == "dialog" || tag == "dir" || tag == "div" || tag == "dl" || tag == "fieldset" || tag == "figcaption" || tag == "figure" || tag == "footer" || tag == "header" || tag == "hgroup" || tag == "main" || tag == "menu" || tag == "nav" || tag == "ol" || tag == "p" || tag == "search" || tag == "section" || tag == "summary" || tag == "ul" || tag == "h1" || tag == "h2" || tag == "h3" || tag == "h4" || tag == "h5" || tag == "h6" || tag == "pre" || tag == "listing" || tag == "form" || tag == "table" || tag == "hr" || tag == "xmp" || tag == "plaintext" || tag == "li" || tag == "dd" || tag == "dt"
+}
+
+priv fn h_heading(tag: str) -> bool { tag.len() == 2 && tag.byte(0) == 'h' && tag.byte(1) >= '1' && tag.byte(1) <= '6' }
+
+priv fn h_special(tag: str) -> bool {
+    h_closes_p(tag) || h_void(tag) || tag == "applet" || tag == "body" || tag == "button" || tag == "caption" || tag == "colgroup" || tag == "frameset" || tag == "head" || tag == "html" || tag == "iframe" || tag == "marquee" || tag == "noembed" || tag == "noframes" || tag == "noscript" || tag == "object" || tag == "script" || tag == "select" || tag == "style" || tag == "tbody" || tag == "td" || tag == "template" || tag == "textarea" || tag == "tfoot" || tag == "th" || tag == "thead" || tag == "title" || tag == "tr"
+}
+
+priv fn h_scope_edge(tag: str) -> bool {
+    tag == "html" || tag == "table" || tag == "td" || tag == "th" || tag == "template" || tag == "caption" || tag == "applet" || tag == "marquee" || tag == "object"
+}
+
+priv fn h_is_foreign_tag(tag: str) -> bool { tag == "svg" || tag == "math" }
+
+priv fn h_cur(b: HBuild) -> u32 { if b.stack.is_empty() { NONE } else { b.stack[b.stack.len() - 1] } }
+
+priv fn h_cur_tag(d: Doc, b: HBuild) -> str {
+    let c = h_cur(b)
+    if c == NONE { "" } else { d.nodes[c.to_u64()].tag.clone() }
+}
+
+priv fn h_pop(mut b: HBuild) {
+    let _ = try b.stack.pop()
+    let _ = try b.foreign.pop()
+}
+
+/// Pops up to and including the last open `tag`; false when it is not open within the limit.
+priv fn h_pop_to(d: Doc, mut b: HBuild, tag: str, button_scope: bool) -> bool {
+    let k = b.stack.len()
+    while k > 0 {
+        k -= 1
+        let t = d.nodes[b.stack[k].to_u64()].tag
+        if t == tag {
+            while b.stack.len() > k { h_pop(mut b) }
+            return true
+        }
+        if h_scope_edge(t) || (button_scope && t == "button") || b.foreign[k] { return false }
+    }
+    false
+}
+
+priv fn h_in_scope(d: Doc, b: HBuild, tag: str, button_scope: bool) -> bool {
+    let k = b.stack.len()
+    while k > 0 {
+        k -= 1
+        let t = d.nodes[b.stack[k].to_u64()].tag
+        if t == tag { return true }
+        if h_scope_edge(t) || (button_scope && t == "button") { return false }
+    }
+    false
+}
+
+priv fn h_ensure_html(mut d: Doc, mut b: HBuild) {
+    if b.html != NONE { return }
+    let h = d.create_element("html")
+    d.append(d.root, h)
+    b.html = h
+    b.stack.clear()
+    b.foreign.clear()
+    b.stack.push(h)
+    b.foreign.push(false)
+}
+
+priv fn h_ensure_head(mut d: Doc, mut b: HBuild) {
+    if b.head != NONE { return }
+    h_ensure_html(mut d, mut b)
+    let h = d.create_element("head")
+    d.append(b.html, h)
+    b.head = h
+}
+
+priv fn h_ensure_body(mut d: Doc, mut b: HBuild) {
+    if b.body != NONE { return }
+    h_ensure_head(mut d, mut b)
+    let h = d.create_element("body")
+    d.append(b.html, h)
+    b.body = h
+    b.in_head = false
+    while b.stack.len() > 1 { h_pop(mut b) }
+    b.stack.push(h)
+    b.foreign.push(false)
+}
+
+/// Where new nodes go now.
+priv fn h_target(mut d: Doc, mut b: HBuild) -> u32 {
+    if b.fragment { return h_cur(b) }
+    if b.body == NONE {
+        if b.in_head { return h_cur(b) }
+        h_ensure_body(mut d, mut b)
+    }
+    h_cur(b)
+}
+
+/// Adds text at the end of `parent`, joined to a text node there.
+priv fn h_text(mut d: Doc, parent: u32, text: str) {
+    if text.is_empty() { return }
+    let l = d.nodes[parent.to_u64()].last
+    if l != NONE && d.nodes[l.to_u64()].kind == .Text {
+        d.nodes[l.to_u64()].text.push(text)
+        return
+    }
+    let t = d.create_text(text)
+    d.append(parent, t)
+}
+
+priv fn h_all_space(s: str) -> bool {
+    for i in 0..s.len() {
+        if !is_space(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn h_on_text(mut d: Doc, mut b: HBuild, text: str) {
+    if text.is_empty() { return }
+    if !b.fragment && b.body == NONE && b.in_head && h_open(d, b, "template") {
+        h_text(mut d, h_cur(b), text)
+        return
+    }
+    if !b.fragment && b.body == NONE {
+        if h_all_space(text) {
+            if b.in_head { h_text(mut d, h_cur(b), text) }
+            return
+        }
+        if b.in_head {
+            // text closes the head
+            while b.stack.len() > 1 { h_pop(mut b) }
+            b.in_head = false
+        }
+        // leading white space before the body is dropped
+        let i: u64 = 0
+        while i < text.len() && is_space(text.byte(i)) { i += 1 }
+        h_ensure_body(mut d, mut b)
+        h_text(mut d, h_cur(b), text[i..].clone())
+        return
+    }
+    let t = h_target(mut d, mut b)
+    h_text(mut d, t, text)
+}
+
+priv fn h_on_comment(mut d: Doc, mut b: HBuild, text: str) {
+    let parent = if b.stack.is_empty() { d.root } else { h_cur(b) }
+    let c = d.create_comment(text)
+    d.append(parent, c)
+}
+
+/// A start tag. Returns the element, or NONE when the tag made none.
+priv fn h_on_start(mut d: Doc, mut b: HBuild, tag0: str, attrs: Vec<Attr>, self_closing: bool) -> u32 {
+    let tag = if tag0 == "image" { "img" } else { tag0.clone() }
+    let foreign_now = !b.foreign.is_empty() && b.foreign[b.foreign.len() - 1] && h_cur_tag(d, b) != "foreignobject" && h_cur_tag(d, b) != "foreignObject"
+    if foreign_now {
+        // tags that leave foreign content
+        let leave = tag == "b" || tag == "big" || tag == "blockquote" || tag == "body" || tag == "br" || tag == "center" || tag == "code" || tag == "dd" || tag == "div" || tag == "dl" || tag == "dt" || tag == "em" || tag == "embed" || h_heading(tag) || tag == "head" || tag == "hr" || tag == "i" || tag == "img" || tag == "li" || tag == "listing" || tag == "menu" || tag == "meta" || tag == "nobr" || tag == "ol" || tag == "p" || tag == "pre" || tag == "ruby" || tag == "s" || tag == "small" || tag == "span" || tag == "strong" || tag == "strike" || tag == "sub" || tag == "sup" || tag == "table" || tag == "tt" || tag == "u" || tag == "ul" || tag == "var"
+        if leave && !b.fragment {
+            while !b.foreign.is_empty() && b.foreign[b.foreign.len() - 1] { h_pop(mut b) }
+        } else {
+            let e = d.create_element("x")
+            d.nodes[e.to_u64()].tag = h_svg_tag(tag)
+            for a in attrs { d.nodes[e.to_u64()].attrs.push(Attr { name: h_svg_attr(a.name), value: a.value.clone() }) }
+            h_apply_style_attr(mut d, e)
+            let parent = h_cur(b)
+            d.append(parent, e)
+            if !self_closing {
+                b.stack.push(e)
+                b.foreign.push(true)
+            }
+            return e
+        }
+    }
+    if !b.fragment {
+        if tag == "html" {
+            h_ensure_html(mut d, mut b)
+            h_merge_attrs(mut d, b.html, attrs)
+            return NONE
+        }
+        if tag == "head" {
+            if b.head == NONE && b.body == NONE {
+                h_ensure_head(mut d, mut b)
+                h_merge_attrs(mut d, b.head, attrs)
+                b.stack.push(b.head)
+                b.foreign.push(false)
+                b.in_head = true
+            }
+            return NONE
+        }
+        if tag == "body" {
+            if b.body == NONE {
+                if b.in_head {
+                    while b.stack.len() > 1 { h_pop(mut b) }
+                    b.in_head = false
+                }
+                h_ensure_body(mut d, mut b)
+            }
+            h_merge_attrs(mut d, b.body, attrs)
+            return NONE
+        }
+        if b.body == NONE && b.in_head && h_open(d, b, "template") {
+            // inside a <template> in the head: children stay there
+        } else if b.body == NONE && h_head_tag(tag) {
+            h_ensure_head(mut d, mut b)
+            if !b.in_head {
+                b.stack.push(b.head)
+                b.foreign.push(false)
+                b.in_head = true
+            }
+        } else if b.body == NONE {
+            if b.in_head {
+                while b.stack.len() > 1 { h_pop(mut b) }
+                b.in_head = false
+            }
+            h_ensure_body(mut d, mut b)
+        }
+    }
+    // implied end tags
+    if h_closes_p(tag) && h_in_scope(d, b, "p", true) {
+        let _ = h_pop_to(d, mut b, "p", true)
+    }
+    if h_heading(tag) && h_heading(h_cur_tag(d, b)) { h_pop(mut b) }
+    if tag == "li" || tag == "dd" || tag == "dt" {
+        let k = b.stack.len()
+        while k > 0 {
+            k -= 1
+            let t = d.nodes[b.stack[k].to_u64()].tag.clone()
+            let hit = if tag == "li" { t == "li" } else { t == "dd" || t == "dt" }
+            if hit {
+                while b.stack.len() > k { h_pop(mut b) }
+                break
+            }
+            if h_special(t) && t != "address" && t != "div" && t != "p" { break }
+        }
+    }
+    if tag == "option" && h_cur_tag(d, b) == "option" { h_pop(mut b) }
+    if tag == "optgroup" {
+        if h_cur_tag(d, b) == "option" { h_pop(mut b) }
+        if h_cur_tag(d, b) == "optgroup" { h_pop(mut b) }
+    }
+    if (tag == "rb" || tag == "rp" || tag == "rt" || tag == "rtc") {
+        let ct = h_cur_tag(d, b)
+        if ct == "rb" || ct == "rp" || ct == "rt" || (ct == "rtc" && tag != "rt") { h_pop(mut b) }
+    }
+    if tag == "a" && h_in_scope(d, b, "a", false) { let _ = h_pop_to(d, mut b, "a", false) }
+    if tag == "nobr" && h_in_scope(d, b, "nobr", false) { let _ = h_pop_to(d, mut b, "nobr", false) }
+    if tag == "button" && h_in_scope(d, b, "button", false) { let _ = h_pop_to(d, mut b, "button", false) }
+    // tables: cells close cells, rows close rows, and the implied tbody and tr are made
+    if tag == "td" || tag == "th" {
+        if h_in_table_scope(d, b, "td") { let _ = h_pop_to(d, mut b, "td", false) } else if h_in_table_scope(d, b, "th") { let _ = h_pop_to(d, mut b, "th", false) }
+        let ct = h_cur_tag(d, b)
+        if ct == "table" || ct == "tbody" || ct == "thead" || ct == "tfoot" {
+            if ct == "table" { h_open_implied(mut d, mut b, "tbody") }
+            h_open_implied(mut d, mut b, "tr")
+        }
+    }
+    if tag == "tr" {
+        if h_in_table_scope(d, b, "tr") { let _ = h_pop_to(d, mut b, "tr", false) }
+        if h_cur_tag(d, b) == "table" { h_open_implied(mut d, mut b, "tbody") }
+    }
+    if tag == "tbody" || tag == "thead" || tag == "tfoot" {
+        for t in ["tbody", "thead", "tfoot"] {
+            if h_in_table_scope(d, b, t) { let _ = h_pop_to(d, mut b, t, false) }
+        }
+    }
+    if tag == "table" && h_cur_tag(d, b) == "table" { h_pop(mut b) }
+    let e = d.create_element(tag)
+    let svg_attrs = tag == "svg"
+    for a in attrs { d.nodes[e.to_u64()].attrs.push(Attr { name: if svg_attrs { h_svg_attr(a.name) } else { a.name.clone() }, value: a.value.clone() }) }
+    h_apply_style_attr(mut d, e)
+    let parent = h_cur(b)
+    if parent == NONE {
+        d.append(d.root, e)
+    } else {
+        d.append(parent, e)
+    }
+    let svg = h_is_foreign_tag(tag)
+    if h_void(tag) || (svg && self_closing) { return e }
+    b.stack.push(e)
+    b.foreign.push(svg)
+    e
+}
+
+/// Whether an element with the tag is open.
+priv fn h_open(d: Doc, b: HBuild, tag: str) -> bool {
+    for n in b.stack {
+        if d.nodes[n.to_u64()].tag == tag { return true }
+    }
+    false
+}
+
+priv fn h_in_table_scope(d: Doc, b: HBuild, tag: str) -> bool {
+    let k = b.stack.len()
+    while k > 0 {
+        k -= 1
+        let t = d.nodes[b.stack[k].to_u64()].tag
+        if t == tag { return true }
+        if t == "table" || t == "html" || t == "template" { return false }
+    }
+    false
+}
+
+priv fn h_open_implied(mut d: Doc, mut b: HBuild, tag: str) {
+    let e = d.create_element(tag)
+    d.append(h_cur(b), e)
+    b.stack.push(e)
+    b.foreign.push(false)
+}
+
+priv fn h_merge_attrs(mut d: Doc, n: u32, attrs: Vec<Attr>) {
+    for a in attrs {
+        if !d.has_attr(n, a.name) { d.nodes[n.to_u64()].attrs.push(Attr { name: a.name.clone(), value: a.value.clone() }) }
+    }
+    h_apply_style_attr(mut d, n)
+}
+
+/// Reads the style attribute of a new element into its inline declarations.
+priv fn h_apply_style_attr(mut d: Doc, n: u32) {
+    if !d.has_attr(n, "style") { return }
+    let ds = parse_decls(d.attr_view(n, "style").to_owned())
+    let i = n.to_u64()
+    d.nodes[i].inline = []
+    d.nodes[i].inline_important = []
+    for x in ds {
+        d.nodes[i].inline.push(Attr { name: x.name.clone(), value: x.value.clone() })
+        d.nodes[i].inline_important.push(x.important)
+    }
+}
+
+priv fn h_on_end(mut d: Doc, mut b: HBuild, tag: str) {
+    if !b.fragment {
+        if tag == "head" {
+            if b.in_head {
+                while b.stack.len() > 1 { h_pop(mut b) }
+                b.in_head = false
+            }
+            return
+        }
+        if tag == "body" || tag == "html" { return }
+        if b.body == NONE && !b.in_head {
+            if tag == "br" {
+                h_ensure_body(mut d, mut b)
+            } else {
+                return
+            }
+        }
+    }
+    if tag == "br" {
+        let _ = h_on_start(mut d, mut b, "br", [], false)
+        return
+    }
+    if tag == "p" && !h_in_scope(d, b, "p", true) {
+        let _ = h_on_start(mut d, mut b, "p", [], false)
+        let _ = h_pop_to(d, mut b, "p", true)
+        return
+    }
+    // foreign elements end by name in any case
+    let k = b.stack.len()
+    let special = h_special(tag)
+    let lt = lower(tag)
+    while k > 0 {
+        k -= 1
+        let n = b.stack[k]
+        if b.fragment && k == 0 { return }
+        let t = d.nodes[n.to_u64()].tag.clone()
+        if t == tag || (b.foreign[k] && lower(t) == lt) || (h_heading(tag) && h_heading(t)) {
+            while b.stack.len() > k { h_pop(mut b) }
+            return
+        }
+        if b.foreign[k] { continue }
+        if !special && h_special(t) { return }
+        if h_scope_edge(t) && !(tag == "table" || tag == "template") { return }
+    }
+}
+
+/// Runs the tokenizer over the text and feeds the builder.
+priv fn h_run(mut d: Doc, mut b: HBuild, s: str) {
+    let n = s.len()
+    let i: u64 = 0
+    let text_start: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c != '<' {
+            i += 1
+            continue
+        }
+        let c1 = if i + 1 < n { s.byte(i + 1) } else { 0 }
+        let is_tag = h_alpha(c1) || c1 == '!' || c1 == '?' || (c1 == '/' && i + 2 < n && (h_alpha(s.byte(i + 2)) || s.byte(i + 2) == '>'))
+        if !is_tag {
+            i += 1
+            continue
+        }
+        // flush text
+        if i > text_start { h_on_text(mut d, mut b, h_decode(s[text_start..i].clone(), false)) }
+        if c1 == '!' {
+            if s[i..].starts_with("<!--") {
+                let start = i + 4
+                // "<!-->" and "<!--->" are empty comments
+                let e = if s[start..].starts_with(">") { start } else if s[start..].starts_with("->") { start + 1 } else { s.find_from("-->", start) ?? n }
+                let body_end = std.num.min(e, n)
+                let close = if e >= n { n } else if s[e..].starts_with("-->") { e + 3 } else { e + 1 }
+                if e == start && s[start..].starts_with(">") { h_on_comment(mut d, mut b, "") } else { h_on_comment(mut d, mut b, s[start..body_end].clone()) }
+                i = std.num.min(close, n)
+            } else {
+                let e = s.find_from(">", i) ?? n
+                let inner = s[i + 2..std.num.min(e, n)].clone()
+                if !lower(inner).starts_with("doctype") {
+                    if inner.starts_with("[CDATA[") && !b.foreign.is_empty() && b.foreign[b.foreign.len() - 1] {
+                        let ce = s.find_from("]]>", i) ?? n
+                        h_on_text(mut d, mut b, s[i + 9..std.num.min(ce, n)].clone())
+                        i = std.num.min(ce + 3, n)
+                        text_start = i
+                        continue
+                    }
+                    h_on_comment(mut d, mut b, inner)
+                }
+                i = std.num.min(e + 1, n)
+            }
+            text_start = i
+            continue
+        }
+        if c1 == '?' {
+            let e = s.find_from(">", i) ?? n
+            h_on_comment(mut d, mut b, s[i + 1..std.num.min(e, n)].clone())
+            i = std.num.min(e + 1, n)
+            text_start = i
+            continue
+        }
+        if c1 == '/' {
+            if s.byte(i + 2) == '>' {
+                i += 3
+                text_start = i
+                continue
+            }
+            let j = i + 2
+            while j < n && !is_space(s.byte(j)) && s.byte(j) != '/' && s.byte(j) != '>' { j += 1 }
+            let name = lower(s[i + 2..j].clone())
+            let e = h_tag_end(s, j)
+            h_on_end(mut d, mut b, name)
+            i = e
+            text_start = i
+            continue
+        }
+        // a start tag
+        let j = i + 1
+        while j < n && !is_space(s.byte(j)) && s.byte(j) != '/' && s.byte(j) != '>' { j += 1 }
+        let name = lower(s[i + 1..j].clone())
+        let attrs: Vec<Attr> = []
+        let (e, self_closing) = h_attrs(s, j, mut attrs)
+        let el = h_on_start(mut d, mut b, name, attrs, self_closing)
+        i = e
+        text_start = i
+        // raw text and escapable raw text
+        let foreign = !b.foreign.is_empty() && b.foreign[b.foreign.len() - 1]
+        if el != NONE && !foreign && !self_closing {
+            let raw = name == "script" || name == "style" || name == "xmp" || name == "iframe" || name == "noembed" || name == "noframes" || name == "noscript"
+            let rc = name == "textarea" || name == "title"
+            if name == "plaintext" {
+                h_text(mut d, el, s[i..].clone())
+                return
+            }
+            if raw || rc {
+                let close = h_find_close(s, i, name)
+                let body = s[i..close].clone()
+                let t = if rc { h_decode(body, false) } else { body }
+                // a newline right after <textarea> is dropped
+                let t2 = if name == "textarea" && t.starts_with("\n") { t[1..].clone() } else { t }
+                h_text(mut d, el, t2)
+                let ce = if close < n { h_tag_end(s, close + 2 + name.len()) } else { n }
+                h_on_end(mut d, mut b, name)
+                i = ce
+                text_start = i
+            }
+        }
+    }
+    if n > text_start { h_on_text(mut d, mut b, h_decode(s[text_start..].clone(), false)) }
+}
+
+priv fn h_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// After the `>` that ends a tag whose name ended at i (attributes skipped, quotes respected).
+priv fn h_tag_end(s: str, i: u64) -> u64 {
+    let j = i
+    let q: u8 = 0
+    while j < s.len() {
+        let c = s.byte(j)
+        if q != 0 {
+            if c == q { q = 0 }
+        } else if c == '>' {
+            return j + 1
+        }
+        j += 1
+    }
+    s.len()
+}
+
+/// Where `</name` starts (case not minded), or the end of the text.
+priv fn h_find_close(s: str, from: u64, name: str) -> u64 {
+    let j = from
+    let n = s.len()
+    while j + 1 < n {
+        let k = s.find_from("</", j) ?? n
+        if k >= n { return n }
+        let e = k + 2 + name.len()
+        if e <= n && lower(s[k + 2..e].clone()) == name {
+            let c = if e < n { s.byte(e) } else { '>' }
+            if is_space(c) || c == '/' || c == '>' { return k }
+        }
+        j = k + 2
+    }
+    n
+}
+
+/// Attributes from i up to the end of the tag. Returns the position after `>` and whether the tag ended with `/>`.
+priv fn h_attrs(s: str, i0: u64, mut out: Vec<Attr>) -> (u64, bool) {
+    let n = s.len()
+    let i = i0
+    loop {
+        while i < n && (is_space(s.byte(i)) || (s.byte(i) == '/' && i + 1 < n && s.byte(i + 1) != '>')) { i += 1 }
+        if i >= n { return (n, false) }
+        if s.byte(i) == '>' { return (i + 1, false) }
+        if s.byte(i) == '/' { return (std.num.min(i + 2, n), true) }
+        // name: up to space, /, >, = (a leading = is part of the name)
+        let st = i
+        i += 1
+        while i < n && !is_space(s.byte(i)) && s.byte(i) != '/' && s.byte(i) != '>' && s.byte(i) != '=' { i += 1 }
+        let name = lower(s[st..i].clone())
+        while i < n && is_space(s.byte(i)) { i += 1 }
+        let value = ""
+        if i < n && s.byte(i) == '=' {
+            i += 1
+            while i < n && is_space(s.byte(i)) { i += 1 }
+            if i < n && (s.byte(i) == '"' || s.byte(i) == '\'') {
+                let q = s.byte(i)
+                let e = i + 1
+                while e < n && s.byte(e) != q { e += 1 }
+                value = h_decode(s[i + 1..e].clone(), true)
+                i = std.num.min(e + 1, n)
+            } else {
+                let e = i
+                while e < n && !is_space(s.byte(e)) && s.byte(e) != '>' { e += 1 }
+                value = h_decode(s[i..e].clone(), true)
+                i = e
+            }
+        }
+        let dup = false
+        for a in out {
+            if a.name == name { dup = true }
+        }
+        if !dup { out.push(Attr { name, value }) }
+    }
+}
+
+/// Character references read. In attributes a name without `;` before `=` or a letter is left as it is.
+pub fn h_decode(s: str, attr: bool) -> str {
+    let amp = s.find("&") ?? std.u64.MAX
+    if amp == std.u64.MAX { return s.clone() }
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c != '&' {
+            b.push_byte(c)
+            i += 1
+            continue
+        }
+        let j = i + 1
+        if j < n && s.byte(j) == '#' {
+            let k = j + 1
+            let hex = k < n && (s.byte(k) == 'x' || s.byte(k) == 'X')
+            if hex { k += 1 }
+            let st = k
+            let v: u64 = 0
+            while k < n {
+                let ch = s.byte(k)
+                let dv: u64 = if ch >= '0' && ch <= '9' { (ch - '0').to_u64() } else if hex && ch >= 'a' && ch <= 'f' { (ch - 'a').to_u64() + 10 } else if hex && ch >= 'A' && ch <= 'F' { (ch - 'A').to_u64() + 10 } else { 99 }
+                if dv == 99 { break }
+                if v < 0x110000 { v = v * (if hex { 16u64 } else { 10u64 }) + dv }
+                k += 1
+            }
+            if k == st {
+                b.push_byte('&')
+                i += 1
+                continue
+            }
+            if k < n && s.byte(k) == ';' { k += 1 }
+            push_utf8(mut b, h_char_fix(v))
+            i = k
+            continue
+        }
+        // a named reference: the longest name in the table
+        let k = j
+        while k < n && k < j + 32 && (h_alpha(s.byte(k)) || (s.byte(k) >= '0' && s.byte(k) <= '9')) { k += 1 }
+        let semi = k < n && s.byte(k) == ';'
+        let found = false
+        if k > j {
+            let name = s[j..k].clone()
+            let cp = h_entity(name)
+            if cp != 0 && (semi || h_legacy_entity(name)) {
+                let next = if semi { 0 } else if k < n { s.byte(k) } else { 0 }
+                if !(attr && !semi && (next == '=' || h_alpha(next) || (next >= '0' && next <= '9'))) {
+                    push_utf8(mut b, cp)
+                    i = if semi { k + 1 } else { k }
+                    found = true
+                }
+            }
+        }
+        if !found {
+            b.push_byte('&')
+            i += 1
+        }
+    }
+    b.to_str() ?? s.clone()
+}
+
+/// Numeric references: 0 and surrogates to U+FFFD, the C1 range as windows-1252.
+priv fn h_char_fix(v: u64) -> u32 {
+    if v == 0 || v > 0x10ffff || (v >= 0xd800 && v <= 0xdfff) { return 0xfffd }
+    if v >= 0x80 && v <= 0x9f {
+        let t: [u32; 32] = [0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0x8d, 0x17d, 0x8f, 0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178]
+        return t[v - 0x80]
+    }
+    v.to_u32()
+}
+
+/// Names that work without `;` (the most common of the legacy ones).
+priv fn h_legacy_entity(n: str) -> bool {
+    n == "amp" || n == "lt" || n == "gt" || n == "quot" || n == "nbsp" || n == "copy" || n == "reg" || n == "AMP" || n == "LT" || n == "GT" || n == "QUOT" || n == "COPY" || n == "REG" || n == "deg" || n == "middot" || n == "times" || n == "divide" || n == "plusmn" || n == "sect" || n == "para" || n == "laquo" || n == "raquo" || n == "frac12" || n == "frac14" || n == "frac34" || n == "sup2" || n == "sup3" || n == "micro" || n == "eacute" || n == "aacute" || n == "iacute" || n == "oacute" || n == "uacute" || n == "auml" || n == "ouml" || n == "uuml" || n == "szlig"
+}
+
+/// Named character references, as code points; 0 when the name is not known.
+pub fn h_entity(n: str) -> u32 {
+    match n {
+        "amp" => 38
+        "AMP" => 38
+        "lt" => 60
+        "LT" => 60
+        "gt" => 62
+        "GT" => 62
+        "quot" => 34
+        "QUOT" => 34
+        "apos" => 39
+        "nbsp" => 160
+        "iexcl" => 161
+        "cent" => 162
+        "pound" => 163
+        "curren" => 164
+        "yen" => 165
+        "brvbar" => 166
+        "sect" => 167
+        "uml" => 168
+        "copy" => 169
+        "COPY" => 169
+        "ordf" => 170
+        "laquo" => 171
+        "not" => 172
+        "shy" => 173
+        "reg" => 174
+        "REG" => 174
+        "macr" => 175
+        "deg" => 176
+        "plusmn" => 177
+        "sup2" => 178
+        "sup3" => 179
+        "acute" => 180
+        "micro" => 181
+        "para" => 182
+        "middot" => 183
+        "cedil" => 184
+        "sup1" => 185
+        "ordm" => 186
+        "raquo" => 187
+        "frac14" => 188
+        "frac12" => 189
+        "half" => 189
+        "frac34" => 190
+        "iquest" => 191
+        "Agrave" => 192
+        "Aacute" => 193
+        "Acirc" => 194
+        "Atilde" => 195
+        "Auml" => 196
+        "Aring" => 197
+        "AElig" => 198
+        "Ccedil" => 199
+        "Egrave" => 200
+        "Eacute" => 201
+        "Ecirc" => 202
+        "Euml" => 203
+        "Igrave" => 204
+        "Iacute" => 205
+        "Icirc" => 206
+        "Iuml" => 207
+        "ETH" => 208
+        "Ntilde" => 209
+        "Ograve" => 210
+        "Oacute" => 211
+        "Ocirc" => 212
+        "Otilde" => 213
+        "Ouml" => 214
+        "times" => 215
+        "Oslash" => 216
+        "Ugrave" => 217
+        "Uacute" => 218
+        "Ucirc" => 219
+        "Uuml" => 220
+        "Yacute" => 221
+        "THORN" => 222
+        "szlig" => 223
+        "agrave" => 224
+        "aacute" => 225
+        "acirc" => 226
+        "atilde" => 227
+        "auml" => 228
+        "aring" => 229
+        "aelig" => 230
+        "ccedil" => 231
+        "egrave" => 232
+        "eacute" => 233
+        "ecirc" => 234
+        "euml" => 235
+        "igrave" => 236
+        "iacute" => 237
+        "icirc" => 238
+        "iuml" => 239
+        "eth" => 240
+        "ntilde" => 241
+        "ograve" => 242
+        "oacute" => 243
+        "ocirc" => 244
+        "otilde" => 245
+        "ouml" => 246
+        "divide" => 247
+        "oslash" => 248
+        "ugrave" => 249
+        "uacute" => 250
+        "ucirc" => 251
+        "uuml" => 252
+        "yacute" => 253
+        "thorn" => 254
+        "yuml" => 255
+        "Ccaron" => 268
+        "ccaron" => 269
+        "Dcaron" => 270
+        "dcaron" => 271
+        "Ecaron" => 282
+        "ecaron" => 283
+        "Ncaron" => 327
+        "ncaron" => 328
+        "Rcaron" => 344
+        "rcaron" => 345
+        "Scaron" => 352
+        "scaron" => 353
+        "Tcaron" => 356
+        "tcaron" => 357
+        "Uring" => 366
+        "uring" => 367
+        "Zcaron" => 381
+        "zcaron" => 382
+        "Lstrok" => 321
+        "lstrok" => 322
+        "OElig" => 338
+        "oelig" => 339
+        "Yuml" => 376
+        "fnof" => 402
+        "circ" => 710
+        "tilde" => 732
+        "Alpha" => 913
+        "Beta" => 914
+        "Gamma" => 915
+        "Delta" => 916
+        "Epsilon" => 917
+        "Zeta" => 918
+        "Eta" => 919
+        "Theta" => 920
+        "Iota" => 921
+        "Kappa" => 922
+        "Lambda" => 923
+        "Mu" => 924
+        "Nu" => 925
+        "Xi" => 926
+        "Omicron" => 927
+        "Pi" => 928
+        "Rho" => 929
+        "Sigma" => 931
+        "Tau" => 932
+        "Upsilon" => 933
+        "Phi" => 934
+        "Chi" => 935
+        "Psi" => 936
+        "Omega" => 937
+        "alpha" => 945
+        "beta" => 946
+        "gamma" => 947
+        "delta" => 948
+        "epsilon" => 949
+        "zeta" => 950
+        "eta" => 951
+        "theta" => 952
+        "iota" => 953
+        "kappa" => 954
+        "lambda" => 955
+        "mu" => 956
+        "nu" => 957
+        "xi" => 958
+        "omicron" => 959
+        "pi" => 960
+        "rho" => 961
+        "sigmaf" => 962
+        "sigma" => 963
+        "tau" => 964
+        "upsilon" => 965
+        "phi" => 966
+        "chi" => 967
+        "psi" => 968
+        "omega" => 969
+        "thetasym" => 977
+        "upsih" => 978
+        "piv" => 982
+        "ensp" => 8194
+        "emsp" => 8195
+        "thinsp" => 8201
+        "hairsp" => 8202
+        "zwnj" => 8204
+        "zwj" => 8205
+        "lrm" => 8206
+        "rlm" => 8207
+        "hyphen" => 8208
+        "dash" => 8208
+        "ndash" => 8211
+        "mdash" => 8212
+        "horbar" => 8213
+        "lsquo" => 8216
+        "rsquo" => 8217
+        "rsquor" => 8217
+        "sbquo" => 8218
+        "ldquo" => 8220
+        "rdquo" => 8221
+        "bdquo" => 8222
+        "dagger" => 8224
+        "Dagger" => 8225
+        "bull" => 8226
+        "bullet" => 8226
+        "hellip" => 8230
+        "mldr" => 8230
+        "permil" => 8240
+        "prime" => 8242
+        "Prime" => 8243
+        "lsaquo" => 8249
+        "rsaquo" => 8250
+        "oline" => 8254
+        "frasl" => 8260
+        "euro" => 8364
+        "image" => 8465
+        "weierp" => 8472
+        "real" => 8476
+        "trade" => 8482
+        "TRADE" => 8482
+        "alefsym" => 8501
+        "larr" => 8592
+        "uarr" => 8593
+        "rarr" => 8594
+        "darr" => 8595
+        "harr" => 8596
+        "crarr" => 8629
+        "lArr" => 8656
+        "uArr" => 8657
+        "rArr" => 8658
+        "dArr" => 8659
+        "hArr" => 8660
+        "forall" => 8704
+        "part" => 8706
+        "exist" => 8707
+        "empty" => 8709
+        "nabla" => 8711
+        "isin" => 8712
+        "notin" => 8713
+        "ni" => 8715
+        "prod" => 8719
+        "sum" => 8721
+        "minus" => 8722
+        "lowast" => 8727
+        "radic" => 8730
+        "prop" => 8733
+        "infin" => 8734
+        "ang" => 8736
+        "and" => 8743
+        "or" => 8744
+        "cap" => 8745
+        "cup" => 8746
+        "int" => 8747
+        "there4" => 8756
+        "sim" => 8764
+        "cong" => 8773
+        "asymp" => 8776
+        "ne" => 8800
+        "equiv" => 8801
+        "le" => 8804
+        "ge" => 8805
+        "sub" => 8834
+        "sup" => 8835
+        "nsub" => 8836
+        "sube" => 8838
+        "supe" => 8839
+        "oplus" => 8853
+        "otimes" => 8855
+        "perp" => 8869
+        "sdot" => 8901
+        "lceil" => 8968
+        "rceil" => 8969
+        "lfloor" => 8970
+        "rfloor" => 8971
+        "lang" => 10216
+        "rang" => 10217
+        "loz" => 9674
+        "spades" => 9824
+        "clubs" => 9827
+        "hearts" => 9829
+        "diams" => 9830
+        "check" => 10003
+        "cross" => 10007
+        "star" => 9734
+        "starf" => 9733
+        "phone" => 9742
+        "female" => 9792
+        "male" => 9794
+        "sharp" => 9839
+        "flat" => 9837
+        "natural" => 9838
+        "Tab" => 9
+        "NewLine" => 10
+        "excl" => 33
+        "num" => 35
+        "dollar" => 36
+        "percnt" => 37
+        "lpar" => 40
+        "rpar" => 41
+        "ast" => 42
+        "plus" => 43
+        "comma" => 44
+        "period" => 46
+        "sol" => 47
+        "colon" => 58
+        "semi" => 59
+        "equals" => 61
+        "quest" => 63
+        "commat" => 64
+        "lsqb" => 91
+        "lbrack" => 91
+        "bsol" => 92
+        "rsqb" => 93
+        "rbrack" => 93
+        "Hat" => 94
+        "lowbar" => 95
+        "grave" => 96
+        "lcub" => 123
+        "lbrace" => 123
+        "verbar" => 124
+        "vert" => 124
+        "rcub" => 125
+        "rbrace" => 125
+        "nbhy" => 8209
+        "numsp" => 8199
+        "puncsp" => 8200
+        "MediumSpace" => 8287
+        "NoBreak" => 8288
+        "ZeroWidthSpace" => 8203
+        "centerdot" => 183
+        "rightarrow" => 8594
+        "leftarrow" => 8592
+        "uparrow" => 8593
+        "downarrow" => 8595
+        "RightArrow" => 8594
+        "LeftArrow" => 8592
+        "srarr" => 8594
+        "slarr" => 8592
+        "approx" => 8776
+        "leq" => 8804
+        "geq" => 8805
+        "infty" => 8734
+        "ohm" => 937
+        "angst" => 197
+        "planck" => 8463
+        "incare" => 8453
+        "numero" => 8470
+        "copysr" => 8471
+        _ => 0
+    }
+}
+
+/// SVG tag names that have capitals.
+priv fn h_svg_tag(t: str) -> str {
+    match t {
+        "altglyph" => "altGlyph"
+        "altglyphdef" => "altGlyphDef"
+        "altglyphitem" => "altGlyphItem"
+        "animatecolor" => "animateColor"
+        "animatemotion" => "animateMotion"
+        "animatetransform" => "animateTransform"
+        "clippath" => "clipPath"
+        "feblend" => "feBlend"
+        "fecolormatrix" => "feColorMatrix"
+        "fecomponenttransfer" => "feComponentTransfer"
+        "fecomposite" => "feComposite"
+        "feconvolvematrix" => "feConvolveMatrix"
+        "fediffuselighting" => "feDiffuseLighting"
+        "fedisplacementmap" => "feDisplacementMap"
+        "fedistantlight" => "feDistantLight"
+        "fedropshadow" => "feDropShadow"
+        "feflood" => "feFlood"
+        "fefunca" => "feFuncA"
+        "fefuncb" => "feFuncB"
+        "fefuncg" => "feFuncG"
+        "fefuncr" => "feFuncR"
+        "fegaussianblur" => "feGaussianBlur"
+        "feimage" => "feImage"
+        "femerge" => "feMerge"
+        "femergenode" => "feMergeNode"
+        "femorphology" => "feMorphology"
+        "feoffset" => "feOffset"
+        "fepointlight" => "fePointLight"
+        "fespecularlighting" => "feSpecularLighting"
+        "fespotlight" => "feSpotLight"
+        "fetile" => "feTile"
+        "feturbulence" => "feTurbulence"
+        "foreignobject" => "foreignObject"
+        "glyphref" => "glyphRef"
+        "lineargradient" => "linearGradient"
+        "radialgradient" => "radialGradient"
+        "textpath" => "textPath"
+        _ => t.clone()
+    }
+}
+
+/// SVG attribute names that have capitals.
+priv fn h_svg_attr(a: str) -> str {
+    match a {
+        "attributename" => "attributeName"
+        "attributetype" => "attributeType"
+        "basefrequency" => "baseFrequency"
+        "baseprofile" => "baseProfile"
+        "calcmode" => "calcMode"
+        "clippathunits" => "clipPathUnits"
+        "diffuseconstant" => "diffuseConstant"
+        "edgemode" => "edgeMode"
+        "filterunits" => "filterUnits"
+        "glyphref" => "glyphRef"
+        "gradienttransform" => "gradientTransform"
+        "gradientunits" => "gradientUnits"
+        "kernelmatrix" => "kernelMatrix"
+        "kernelunitlength" => "kernelUnitLength"
+        "keypoints" => "keyPoints"
+        "keysplines" => "keySplines"
+        "keytimes" => "keyTimes"
+        "lengthadjust" => "lengthAdjust"
+        "limitingconeangle" => "limitingConeAngle"
+        "markerheight" => "markerHeight"
+        "markerunits" => "markerUnits"
+        "markerwidth" => "markerWidth"
+        "maskcontentunits" => "maskContentUnits"
+        "maskunits" => "maskUnits"
+        "numoctaves" => "numOctaves"
+        "pathlength" => "pathLength"
+        "patterncontentunits" => "patternContentUnits"
+        "patterntransform" => "patternTransform"
+        "patternunits" => "patternUnits"
+        "pointsatx" => "pointsAtX"
+        "pointsaty" => "pointsAtY"
+        "pointsatz" => "pointsAtZ"
+        "preservealpha" => "preserveAlpha"
+        "preserveaspectratio" => "preserveAspectRatio"
+        "primitiveunits" => "primitiveUnits"
+        "refx" => "refX"
+        "refy" => "refY"
+        "repeatcount" => "repeatCount"
+        "repeatdur" => "repeatDur"
+        "requiredextensions" => "requiredExtensions"
+        "requiredfeatures" => "requiredFeatures"
+        "specularconstant" => "specularConstant"
+        "specularexponent" => "specularExponent"
+        "spreadmethod" => "spreadMethod"
+        "startoffset" => "startOffset"
+        "stddeviation" => "stdDeviation"
+        "stitchtiles" => "stitchTiles"
+        "surfacescale" => "surfaceScale"
+        "systemlanguage" => "systemLanguage"
+        "tablevalues" => "tableValues"
+        "targetx" => "targetX"
+        "targety" => "targetY"
+        "textlength" => "textLength"
+        "viewbox" => "viewBox"
+        "viewtarget" => "viewTarget"
+        "xchannelselector" => "xChannelSelector"
+        "ychannelselector" => "yChannelSelector"
+        "zoomandpan" => "zoomAndPan"
+        _ => a.clone()
+    }
+}

@@ -1,0 +1,200 @@
+namespace page.record
+
+// record.exe <project folder> <out folder> [first second] [last second] [threads]
+// Runs a HyperFrames project and writes the drawing commands of every frame: scene.json (fps, size, sound, and [worker, position, length]
+// of each frame), w<n>.f32 (commands) and w<n>.json (tables) per thread. A frame with the commands of the one before points to the same place.
+// Build: blood build page.record.main -o out/record.exe
+
+priv const CHUNK: u64 = 240 // frames a thread takes at a time
+
+@derive(Copy) priv struct At { frame: u64, pos: u64, len: u64 }
+priv struct Part { at: Vec<At>, seek: u64, paint: u64, ok: bool, notes: Vec<str>, errors: Vec<str> }
+
+priv fn quoted(mut b: std.bytes.Bytes, s: str) { std.json.push_str_with(mut b, s, std.json.PutStrOptions {}) }
+priv fn list(mut b: std.bytes.Bytes, name: str, v: Vec<str>) {
+    b.push_str("\"${name}\":[")
+    for i in 0..v.len() {
+        if i > 0 { b.push_byte(',') }
+        quoted(mut b, v[i])
+    }
+    b.push_str("]")
+}
+
+/// Records chunks until none is left, with a page of its own.
+priv fn work(k: u64, folder: str, out: str, f0: u64, f1: u64, next: std.sync.Atomic<u64>) -> Part needs { std.sys.Fs } {
+    let r = Part { at: [], seek: 0, paint: 0, ok: false, notes: [], errors: [] }
+    let w = page.open(folder) catch { page.OpenError { what } => {
+        r.errors.push(what)
+        return r
+    } }
+    let file = std.sys.Fs.open("${out}/w${k}.f32", .Truncate) catch { _ => {
+        r.errors.push("cannot write ${out}/w${k}.f32")
+        return r
+    } }
+    let painter = page.Painter.new()
+    let cmds: Vec<f32> = []
+    let before: Vec<f32> = []
+    let raw = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let good = true
+    loop {
+        let c = f0 + next.fetch_add(1, .Relaxed) * CHUNK
+        if c >= f1 { break }
+        before.clear()
+        for f in c..std.num.min(c + CHUNK, f1) {
+            let s0 = std.perf.now_ns()
+            w.seek(f.to_f64() / w.fps)
+            let s1 = std.perf.now_ns()
+            cmds.clear()
+            page.paint(mut painter, mut w.vm.host, mut cmds)
+            r.seek += s1 - s0
+            r.paint += std.perf.now_ns() - s1
+            if same(cmds, before) {
+                r.at.push(At { frame: f, pos: pos - cmds.len(), len: cmds.len() })
+                continue
+            }
+            r.at.push(At { frame: f, pos, len: cmds.len() })
+            pos += cmds.len()
+            for x in cmds { raw.push_u32_le(x.to_bits()) }
+            let t = std.mem.take(mut before)
+            before = std.mem.take(mut cmds)
+            cmds = t
+            if raw.len() > 4000000 {
+                std.sys.Fs.write_all(file, raw.view_of()) catch { _ => { good = false } }
+                raw.clear()
+            }
+        }
+    }
+    std.sys.Fs.write_all(file, raw.view_of()) catch { _ => { good = false } }
+    std.sys.Fs.close(move file) catch { _ => { good = false } }
+    let t = std.bytes.Bytes.new()
+    t.push_str("{")
+    list(mut t, "strings", w.vm.host.tables.strings)
+    t.push_str(",")
+    list(mut t, "images", w.vm.host.tables.images)
+    t.push_str(",")
+    let files: Vec<str> = []
+    for q in w.vm.host.fonts.faces { files.push(q.file.clone()) }
+    list(mut t, "fonts", files)
+    t.push_str(",\"paths\":[")
+    for i in 0..w.vm.host.tables.paths.len() {
+        if i > 0 { t.push_byte(',') }
+        t.push_byte('[')
+        let q = w.vm.host.tables.paths[i]
+        for j in 0..q.len() {
+            if j > 0 { t.push_byte(',') }
+            t.push_str("${q[j].to_f64()}")
+        }
+        t.push_byte(']')
+    }
+    t.push_str("]}")
+    std.sys.Fs.write("${out}/w${k}.json", std.bytes.Bytes.into_vec(move t)) catch { _ => { good = false } }
+    if !good { r.errors.push("cannot write to ${out}") }
+    r.ok = good
+    r.notes = w.unsupported()
+    for x in w.errors { r.errors.push("script: ${x}") }
+    r
+}
+
+priv fn same(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() || a.len() == 0 { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if a.len() < 2 {
+            std.sys.Stdio.eprintln("record.exe <project folder> <out folder> [first second] [last second] [threads]")
+            return 2
+        }
+        let folder = a[0].clone()
+        let out = a[1].clone()
+        std.sys.Fs.make_dir_all(out)?
+        let t0 = std.perf.now_ns()
+        // the size, length and sound of the film
+        let w = page.open(folder) catch { page.OpenError { what } => {
+            std.sys.Stdio.eprintln(what)
+            return 1
+        } }
+        let first = if a.len() > 2 { std.num.parse_f64(a[2])? } else { 0.0 }
+        let last = if a.len() > 3 { std.num.parse_f64(a[3])? } else { w.length }
+        let threads: u64 = if a.len() > 4 { std.num.parse_u64(a[4])? } else { 1 }
+        let f0 = std.f64.round(first * w.fps).to_u64()
+        let f1 = std.f64.round(std.f64.min(last, w.length) * w.fps).to_u64()
+        if f1 <= f0 {
+            std.sys.Stdio.eprintln("no frames between ${first} and ${last} s")
+            return 1
+        }
+        let next = std.sync.Atomic.new(0u64)
+        let ids: Vec<u64> = []
+        for k in 0..threads { ids.push(k) }
+        let parts = provide { std.tasks.PoolTasks } {
+            std.tasks.par_map_dynamic(ids, 1) { k => work(k, folder, out, f0, f1, next) }
+        }
+        let n = f1 - f0
+        let where: Vec<[u64; 3]> = Vec.filled<[u64; 3]>(n, [0, 0, 0])
+        let seek: u64 = 0
+        let paint: u64 = 0
+        let ok = true
+        let said: Vec<str> = []
+        for k in 0..parts.len() {
+            for x in parts[k].at { where[x.frame - f0] = [k, x.pos, x.len] }
+            seek += parts[k].seek
+            paint += parts[k].paint
+            ok = ok && parts[k].ok
+            for x in parts[k].notes { if !said.contains("NOT SUPPORTED ${x}") { said.push("NOT SUPPORTED ${x}") } }
+            for x in parts[k].errors { if !said.contains("ERROR ${x}") { said.push("ERROR ${x}") } }
+        }
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"frames\":${n},\"workers\":${threads},\"first\":${f0},\"fps\":${w.fps},\"width\":${w.width},\"height\":${w.height},\"audio\":[")
+        for i in 0..w.media.len() {
+            let m = w.media[i]
+            if i > 0 { b.push_byte(',') }
+            b.push_str("{\"video\":${m.video},\"src\":")
+            quoted(mut b, m.src)
+            b.push_str(",\"start\":${m.start},\"duration\":${m.duration},\"from\":${m.media_start},\"rate\":${m.rate},\"volume\":${m.volume},\"fade_in\":${m.fade_in},\"fade_out\":${m.fade_out},\"muted\":${m.muted}}")
+        }
+        b.push_str("],\"index\":[")
+        for i in 0..n {
+            if i > 0 { b.push_byte(',') }
+            b.push_str("[${where[i][0]},${where[i][1]},${where[i][2]}]")
+        }
+        b.push_str("]}")
+        std.sys.Fs.write("${out}/scene.json", std.bytes.Bytes.into_vec(move b))?
+        // the sound as ffmpeg inputs and a filter that mixes them; no files when the film is silent
+        let inputs = ""
+        let mix = ""
+        let heard: u64 = 0
+        let from = first
+        for m in w.media {
+            if m.muted || m.volume <= 0.0 || m.src.is_empty() { continue }
+            let late = std.f64.max(0.0, from - m.start)
+            if m.duration >= 0.0 && late >= m.duration || m.start >= last { continue }
+            inputs.push("${folder}/${m.src}\n")
+            mix.push("[${heard}:a]atrim=start=${m.media_start}")
+            if m.duration >= 0.0 { mix.push(":duration=${m.duration * m.rate}") }
+            mix.push(",asetpts=PTS-STARTPTS")
+            if m.rate != 1.0 { mix.push(",atempo=${m.rate}") }
+            mix.push(",volume=${m.volume}")
+            if m.fade_in > 0.0 { mix.push(",afade=t=in:d=${m.fade_in}") }
+            if m.fade_out > 0.0 && m.duration > 0.0 { mix.push(",afade=t=out:st=${m.duration - m.fade_out}:d=${m.fade_out}") }
+            if late > 0.0 { mix.push(",atrim=start=${late},asetpts=PTS-STARTPTS") }
+            mix.push(",aformat=sample_rates=48000:channel_layouts=stereo,adelay=${std.f64.round(std.f64.max(0.0, m.start - from) * 1000.0).to_u64()}:all=1[a${heard}];\n")
+            heard += 1
+        }
+        if heard > 0 {
+            for i in 0..heard { mix.push("[a${i}]") }
+            let long = n.to_f64() / w.fps
+            mix.push("amix=inputs=${heard}:normalize=0:duration=longest,apad=whole_dur=${long},atrim=duration=${long}[a]\n")
+            std.sys.write_text("${out}/inputs.txt", inputs)?
+            std.sys.write_text("${out}/mix.txt", mix)?
+        }
+        for x in said { std.sys.Stdio.eprintln(x) }
+        std.sys.Stdio.eprintln("PAGE ${n} frames in ${(std.perf.now_ns() - t0) / 1000000} ms, seek ${seek / n / 1000} us, paint ${paint / n / 1000} us a frame")
+        if ok { 0 } else { 1 }
+    }
+}

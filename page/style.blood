@@ -1,0 +1,76 @@
+namespace page
+
+// The computed style of an element. page/cascade.blood fills it, page/layout.blood and page/paint.blood read it.
+// Lengths are CSS pixels. A new CSS property gets a field here, a default, and a parser in page/values.blood.
+
+@derive(Copy, Eq) pub enum Len { Auto, Px { v: f64 }, Pct { v: f64 }, Calc { px: f64, pct: f64 } } // Pct: 100.0 is all of it. Calc: px + pct% of the reference
+@derive(Copy, Eq) pub struct Rgba { pub r: f64, pub g: f64, pub b: f64, pub a: f64 } // 0 to 1, not premultiplied
+@derive(Copy, Eq) pub struct Sides { pub t: f64, pub r: f64, pub b: f64, pub l: f64 }
+@derive(Copy, Eq) pub enum Display { None, Contents, Block, Inline, InlineBlock, Flex, InlineFlex }
+@derive(Copy, Eq) pub enum Position { Static, Relative, Absolute, Fixed }
+@derive(Copy, Eq) pub enum Align { Normal, Stretch, Start, End, Center, Baseline }
+@derive(Copy, Eq) pub enum Justify { Normal, Start, End, Center, Between, Around, Evenly }
+@derive(Copy, Eq) pub enum TextAlign { Start, Left, Right, Center, Justify }
+@derive(Copy, Eq) pub enum Wrap { Normal, Nowrap, Balance, Pretty }
+@derive(Copy, Eq) pub enum Space { Normal, Nowrap, Pre, PreWrap, PreLine }
+@derive(Copy, Eq) pub enum VAlign { Baseline, Top, Middle, Bottom, Sub, Super, Px { v: f64 } }
+@derive(Copy, Eq) pub enum Fit { Fill, Contain, Cover, None, ScaleDown }
+@derive(Copy, Eq) pub enum Line { None, Solid, Other } // border and outline style
+/// The style of a border or outline line, as written.
+@derive(Copy, Eq) pub enum LineStyle { None, Hidden, Dotted, Dashed, Solid, Double, Groove, Ridge, Inset, Outset, Auto }
+@derive(Copy, Eq) pub enum Overflow { Visible, Hidden, Clip, Scroll, Auto }
+@derive(Copy, Eq) pub enum Height { Normal, Px { v: f64 }, Times { v: f64 } } // line-height
+@derive(Copy, Eq) pub struct Shadow { pub x: f64, pub y: f64, pub blur: f64, pub spread: f64, pub color: Rgba, pub inset: bool }
+@derive(Copy, Eq) pub struct GradStop { pub at: Len, pub color: Rgba } // Auto: no place given
+@derive(Eq) pub enum Back { None, Linear { angle: f64, stops: Vec<GradStop> }, Url { src: str } } // angle in degrees, 0 is to the top, clockwise
+/// inset(t r b l round radius)
+@derive(Copy, Eq) pub struct Inset { pub t: Len, pub r: Len, pub b: Len, pub l: Len, pub round: f64 }
+
+pub struct Computed {
+    pub display: Display = .Inline
+    pub position: Position = .Static
+    pub visible: bool = true
+    pub opacity: f64 = 1.0
+    pub z: Option<i64> = .None
+    pub border_box: bool = false
+    pub w: Len = .Auto, pub h: Len = .Auto
+    pub min_w: Len = .Auto, pub min_h: Len = .Auto
+    pub max_w: Len = .Auto, pub max_h: Len = .Auto // Auto: no limit
+    pub top: Len = .Auto, pub right: Len = .Auto, pub bottom: Len = .Auto, pub left: Len = .Auto
+    pub mt: Len = .Px { v: 0.0 }, pub mr: Len = .Px { v: 0.0 }, pub mb: Len = .Px { v: 0.0 }, pub ml: Len = .Px { v: 0.0 }
+    pub pt: Len = .Px { v: 0.0 }, pub pr: Len = .Px { v: 0.0 }, pub pb: Len = .Px { v: 0.0 }, pub pl: Len = .Px { v: 0.0 }
+    pub border: Sides = Sides { t: 0.0, r: 0.0, b: 0.0, l: 0.0 } // 0 where the style is none
+    pub border_color: [Rgba; 4] = [BLACK, BLACK, BLACK, BLACK] // top, right, bottom, left
+    pub radius: [Len; 4] = [.Px { v: 0.0 }, .Px { v: 0.0 }, .Px { v: 0.0 }, .Px { v: 0.0 }] // top left, clockwise
+    pub outline: Line = .None, pub outline_w: f64 = 3.0, pub outline_color: Rgba = BLACK, pub outline_offset: f64 = 0.0
+    pub color: Rgba = BLACK
+    pub back_color: Rgba = CLEAR
+    pub back: Back = .None
+    pub box_shadow: Vec<Shadow> = []
+    pub text_shadow: Vec<Shadow> = [] // inherited
+    pub clips_x: bool = false, pub clips_y: bool = false // overflow is not visible
+    pub family: Vec<str> = [], pub size: f64 = 16.0, pub weight: f64 = 400.0, pub italic: bool = false
+    pub line: Height = .Normal, pub spacing: f64 = 0.0, pub tabular: bool = false
+    pub align: TextAlign = .Start, pub wrap: Wrap = .Normal, pub space: Space = .Normal, pub ellipsis: bool = false, pub valign: VAlign = .Baseline
+    pub row: bool = true, pub reverse: bool = false, pub flex_wrap: bool = false
+    pub items: Align = .Normal, pub self_: Option<Align> = .None, pub content: Justify = .Normal, pub lines: Justify = .Normal // align-items, align-self, justify-content, align-content
+    pub gap_row: f64 = 0.0, pub gap_col: f64 = 0.0
+    pub grow: f64 = 0.0, pub shrink: f64 = 1.0, pub basis: Len = .Auto
+    pub fit: Fit = .Fill
+    pub transform: str = "none", pub origin: [Len; 2] = [.Pct { v: 50.0 }, .Pct { v: 50.0 }] // transform as written, see page/matrix.blood
+    pub clip: Option<Inset> = .None
+    /// overflow-x and overflow-y, as computed (clips_x and clips_y say whether they are not visible)
+    pub overflow_x: Overflow = .Visible, pub overflow_y: Overflow = .Visible
+    /// border style per side, top, right, bottom, left; `border` is 0 where it is none or hidden
+    pub border_style: [LineStyle; 4] = [.None, .None, .None, .None]
+    /// outline-style as written; `outline` says None, Solid or Other
+    pub outline_style: LineStyle = .None
+    /// row-gap and column-gap are `normal` (0 in flex layout)
+    pub gap_row_normal: bool = true, pub gap_col_normal: bool = true
+    /// The CSS text of display when `display` cannot say it (grid, table, list-item...), else "".
+    pub display_text: str = ""
+    /// A linear gradient to a corner: 0 none, 1 top right, 2 bottom right, 3 bottom left, 4 top left. The angle then depends on the box.
+    pub back_corner: u8 = 0
+}
+pub const BLACK: Rgba = Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+pub const CLEAR: Rgba = Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }

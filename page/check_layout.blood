@@ -1,0 +1,385 @@
+namespace page.check_layout
+
+// check_layout.exe <film folder> [gold folder] [composition]
+// Lays out the film's compositions as the gold maker loaded them and compares every box and line with Chrome's
+// (.ref/gold/<composition>.json). Prints the largest differences and the time of one layout.
+// Build: blood build page.check_layout.main -o .ref/layout/check.exe
+
+struct GLine { x: f64, y: f64, h: f64, r: f64, t: str }
+struct GText { child: u64, lines: Vec<GLine> }
+struct GEl {
+    st: Map<str, str>
+    parent: i64
+    tag: str
+    id: str
+    cls: str
+    rect: [f64; 4]
+    off_h: f64
+    scroll_w: f64
+    client_w: f64
+    font_size: str
+    texts: Vec<GText>
+}
+
+/// One difference worth printing.
+struct Diff { what: str, size: f64 }
+
+fn num(v: std.json.Value) -> f64 {
+    if v.as_f64() is .Some(x) { x } else { 0.0 }
+}
+
+fn read_gold(path: str) -> Vec<GEl> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text(path)?
+    let v = std.json.Value.parse(text)?
+    let out: Vec<GEl> = []
+    for i in 0..v.len() {
+        let .Some(e) = v.at_view(i) else { continue }
+        let rect: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+        if e.get_view("rect") is .Some(r) {
+            for k in 0..4 { if r.at_view(k) is .Some(x) { rect[k] = num(x) } }
+        }
+        let texts: Vec<GText> = []
+        if e.get_view("text") is .Some(ts) {
+            for j in 0..ts.len() {
+                let .Some(t) = ts.at_view(j) else { continue }
+                let lines: Vec<GLine> = []
+                if t.get_view("lines") is .Some(ls) {
+                    for q in 0..ls.len() {
+                        let .Some(ln) = ls.at_view(q) else { continue }
+                        lines.push(GLine {
+                            x: num(ln.get_view("x") ?? std.json.Value.Null), y: num(ln.get_view("y") ?? std.json.Value.Null),
+                            h: num(ln.get_view("h") ?? std.json.Value.Null), r: num(ln.get_view("r") ?? std.json.Value.Null),
+                            t: (ln.get_view("t") ?? std.json.Value.Null).as_str() ?? "",
+                        })
+                    }
+                }
+                texts.push(GText { child: (t.get_view("child") ?? std.json.Value.Null).as_u64() ?? 0, lines })
+            }
+        }
+        let st = e.get_view("style") ?? std.json.Value.Null
+        let sm: Map<str, str> = Map.new()
+        if st is .Object { keys, values } {
+            for k in 0..keys.len() { sm.insert(keys[k].clone(), values[k].as_str() ?? "") }
+        }
+        out.push(GEl {
+            st: sm,
+            parent: (e.get_view("parent") ?? std.json.Value.Null).as_i64() ?? -1,
+            tag: (e.get_view("tag") ?? std.json.Value.Null).as_str() ?? "",
+            id: (e.get_view("id") ?? std.json.Value.Null).as_str() ?? "",
+            cls: (e.get_view("cls") ?? std.json.Value.Null).as_str() ?? "",
+            rect,
+            off_h: num(e.get_view("offsetHeight") ?? std.json.Value.Null),
+            scroll_w: num(e.get_view("scrollWidth") ?? std.json.Value.Null),
+            client_w: num(e.get_view("clientWidth") ?? std.json.Value.Null),
+            font_size: (st.get_view("fontSize") ?? std.json.Value.Null).as_str() ?? "",
+            texts,
+        })
+    }
+    out
+}
+
+/// The page as the gold maker built it.
+fn page_text(comp: str) -> str {
+    let body = comp.replace("<template>", "").replace("</template>", "")
+    let s = "<!doctype html><html lang=\"en\"><head><style>html,body{margin:0}</style></head><body>"
+    s.push(body)
+    s.push("</body></html>")
+    s
+}
+
+/// Elements under `top` in document order, `top` first.
+fn elements(d: page.Doc, top: u32) -> Vec<u32> {
+    let out: Vec<u32> = [top]
+    let n = d.next_in(top, top)
+    while n != page.NONE {
+        if d.nodes[n.to_u64()].kind == .Element { out.push(n) }
+        n = d.next_in(n, top)
+    }
+    out
+}
+
+fn child_at(d: page.Doc, n: u32, k: u64) -> u32 {
+    let c = d.nodes[n.to_u64()].first
+    let i: u64 = 0
+    while c != page.NONE {
+        if i == k { return c }
+        i += 1
+        c = d.nodes[c.to_u64()].next
+    }
+    page.NONE
+}
+
+fn f2(v: f64) -> str {
+    let r = std.f64.round(v * 10000.0) / 10000.0
+    "$r"
+}
+
+fn name(g: GEl) -> str {
+    let s = g.tag.clone()
+    if g.id.len() > 0 { s.push("#${g.id}") }
+    if g.cls.len() > 0 { s.push(".${g.cls.replace(" ", ".")}") }
+    s
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.json.Bad, font.Error } {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        let film = if a.len() > 0 { a[0].clone() } else { ".ref/film/czechia-motorways" }
+        let gold = if a.len() > 1 { a[1].clone() } else { ".ref/gold" }
+        let only = if a.len() > 2 { a[2].clone() } else { "" }
+        let fonts = page.Fonts.new()
+        let face = font.load(std.sys.Fs.read("$film/assets/fonts/Overpass.ttf")?)?
+        fonts.add("Overpass", face)
+        if a.len() > 3 && a[3] == "text" { return text_mode(film, gold, only, mut fonts)? }
+        let names = ["intro", "map", "outro", "p01", "p02", "p03", "p04", "p05", "p06", "p07", "p08", "p09"]
+        let all_boxes: u64 = 0
+        let bad_boxes: u64 = 0
+        let all_lines: u64 = 0
+        let bad_lines: u64 = 0
+        let bad_chars: u64 = 0
+        let worst: Vec<Diff> = []
+        let total_ns: u64 = 0
+        let max_ns: u64 = 0
+        for nm in names {
+            if only.len() > 0 && only != nm { continue }
+            let comp = std.sys.Fs.read_text("$film/compositions/$nm.html")?
+            let g = read_gold("$gold/$nm.json")?
+            let d = page.parse_html(page_text(comp))
+            page.check_style.clear_tween_targets(mut d)
+            page.cascade(mut d)
+            page.layout(mut d, mut fonts, 1920.0, 1080.0)
+            // time: warm, then the best of 20 (or of 2000 with "bench", for profiling)
+            let reps: u64 = if a.len() > 3 && a[3] == "bench" { 2000 } else { 20 }
+            let best: u64 = std.u64.MAX
+            for rep in 0..reps {
+                let t0 = std.sys.Clock.now()
+                page.layout(mut d, mut fonts, 1920.0, 1080.0)
+                let t1 = std.sys.Clock.now()
+                best = std.num.min(best, t1 - t0)
+            }
+            total_ns += best
+            max_ns = std.num.max(max_ns, best)
+            let root = d.by_id("root")
+            if root == page.NONE {
+                std.sys.Stdio.eprintln("$nm: no #root")
+                continue
+            }
+            let els = elements(d, root)
+            if els.len() != g.len() { std.sys.Stdio.eprintln("$nm: ${els.len()} elements, gold has ${g.len()}") }
+            let n = std.num.min(els.len(), g.len())
+            let fbox: f64 = 0.0
+            let fbad: u64 = 0
+            let fline: f64 = 0.0
+            let flbad: u64 = 0
+            let fchar: u64 = 0
+            for i in 0..n {
+                let e = els[i]
+                let ge = g[i]
+                let ar = d.area[e.to_u64()]
+                let dx = std.f64.max(std.f64.max(abs(ar.x - ge.rect[0]), abs(ar.y - ge.rect[1])), std.f64.max(abs(ar.w - ge.rect[2]), abs(ar.h - ge.rect[3])))
+                all_boxes += 1
+                if !ar.there && (ge.rect[2] != 0.0 || ge.rect[3] != 0.0) {
+                    worst.push(Diff { what: "$nm ${name(ge)}: no box, gold ${f2(ge.rect[0])} ${f2(ge.rect[1])} ${f2(ge.rect[2])} ${f2(ge.rect[3])}", size: 9999.0 })
+                    bad_boxes += 1
+                    fbad += 1
+                    continue
+                }
+                if dx > 0.02 {
+                    bad_boxes += 1
+                    fbad += 1
+                    worst.push(Diff { what: "$nm #$i ${name(ge)}: ${f2(ar.x)} ${f2(ar.y)} ${f2(ar.w)} ${f2(ar.h)} gold ${f2(ge.rect[0])} ${f2(ge.rect[1])} ${f2(ge.rect[2])} ${f2(ge.rect[3])}", size: dx })
+                }
+                fbox = std.f64.max(fbox, dx)
+                // offsetHeight, scrollWidth, clientWidth
+                let oh = page.offset_height(d, e)
+                if oh != ge.off_h { worst.push(Diff { what: "$nm #$i ${name(ge)}: offsetHeight $oh gold ${ge.off_h}", size: abs(oh - ge.off_h) }) }
+                let cw = page.client_width(d, e)
+                if cw != ge.client_w { worst.push(Diff { what: "$nm #$i ${name(ge)}: clientWidth $cw gold ${ge.client_w}", size: abs(cw - ge.client_w) }) }
+                let sw = page.scroll_width(d, e)
+                if sw != ge.scroll_w { worst.push(Diff { what: "$nm #$i ${name(ge)}: scrollWidth $sw gold ${ge.scroll_w}", size: abs(sw - ge.scroll_w) }) }
+                // lines of text
+                for gt in ge.texts {
+                    let tn = child_at(d, e, gt.child)
+                    let mine: Vec<page.Run> = []
+                    for r in d.runs { if r.node == tn && r.text.len() > 0 { mine.push(page.Run { node: r.node, text: r.text.clone(), x: r.x, baseline: r.baseline, w: r.w, top: r.top, h: r.h }) } }
+                    all_lines += gt.lines.len()
+                    if mine.len() != gt.lines.len() {
+                        bad_lines += gt.lines.len()
+                        flbad += gt.lines.len()
+                        let ours: Vec<str> = []
+                        for r in mine { ours.push(r.text.clone()) }
+                        let theirs: Vec<str> = []
+                        for gl in gt.lines { theirs.push(gl.t.clone()) }
+                        worst.push(Diff { what: "$nm #$i ${name(ge)}: ${mine.len()} lines [${std.text.join(ours, " | ")}], gold ${gt.lines.len()} [${std.text.join(theirs, " | ")}]", size: 5000.0 })
+                        continue
+                    }
+                    for q in 0..mine.len() {
+                        let r = mine[q]
+                        let gl = gt.lines[q]
+                        if r.text != gl.t {
+                            bad_chars += 1
+                            fchar += 1
+                            worst.push(Diff { what: "$nm #$i ${name(ge)} line $q: '${r.text}' gold '${gl.t}'", size: 1000.0 })
+                        }
+                        let ld = std.f64.max(std.f64.max(abs(r.x - gl.x), abs(r.top - gl.y)), std.f64.max(abs(r.h - gl.h), abs(r.x + r.w - gl.r)))
+                        fline = std.f64.max(fline, ld)
+                        if ld > 0.02 {
+                            bad_lines += 1
+                            flbad += 1
+                            worst.push(Diff { what: "$nm #$i ${name(ge)} line $q '${gl.t}': ${f2(r.x)} ${f2(r.top)} ${f2(r.h)} ${f2(r.x + r.w)} gold ${f2(gl.x)} ${f2(gl.y)} ${f2(gl.h)} ${f2(gl.r)}", size: ld })
+                        }
+                    }
+                }
+            }
+            // layout_part on every absolutely positioned element must give the same boxes and lines
+            let before_area = d.area.clone()
+            let before_runs = d.runs.len()
+            let part_ns: u64 = 0
+            let parts: u64 = 0
+            let part_bad: u64 = 0
+            for e in els {
+                let pos = d.style[e.to_u64()].position
+                if pos != .Absolute { continue }
+                let t0 = std.sys.Clock.now()
+                page.layout_part(mut d, mut fonts, e)
+                part_ns += std.sys.Clock.now() - t0
+                parts += 1
+                for q in 0..d.area.len() {
+                    let x = d.area[q]
+                    let y = before_area[q]
+                    if x.there != y.there || abs(x.x - y.x) > 0.0001 || abs(x.y - y.y) > 0.0001 || abs(x.w - y.w) > 0.0001 || abs(x.h - y.h) > 0.0001 { part_bad += 1 }
+                }
+                if d.runs.len() != before_runs { part_bad += 1 }
+            }
+            if parts > 0 { std.sys.Stdio.eprintln("  layout_part: $parts elements, $part_bad differences, ${f2(part_ns.to_f64() / parts.to_f64() / 1000.0)} us each") }
+            let us = best.to_f64() / 1000.0
+            std.sys.Stdio.eprintln("$nm: ${n} boxes, worst ${f2(fbox)} px, $fbad over 0.02; lines worst ${f2(fline)} px, $flbad off, $fchar with other characters; layout ${f2(us)} us")
+            for u in d.unsupported { std.sys.Stdio.eprintln("  unsupported: ${u.name} ${u.value}") }
+        }
+        worst.sort_by { a, b => if b.size < a.size { Ordering.Less } else if b.size > a.size { Ordering.Greater } else { Ordering.Equal } }
+        let shown: u64 = 0
+        for w in worst {
+            if shown >= 60 { break }
+            std.sys.Stdio.eprintln("  ${f2(w.size)}  ${w.what}")
+            shown += 1
+        }
+        std.sys.Stdio.eprintln("boxes $bad_boxes of $all_boxes off; lines $bad_lines of $all_lines off, $bad_chars with other characters; layout ${f2(total_ns.to_f64() / 1000.0)} us all, ${f2(max_ns.to_f64() / 1000.0)} us the slowest")
+        0
+    }
+}
+
+fn abs(v: f64) -> f64 { if v < 0.0 { -v } else { v } }
+
+fn pxv(s: str) -> f64 {
+    let t = s.replace("px", "")
+    std.num.parse_f64(t.trim()) ?? 0.0
+}
+
+fn sget(g: GEl, k: str) -> str { g.st.lookup(k) ?? "" }
+
+/// Text only: every gold element whose content is one text node gets a block of its own with the gold's font,
+/// width and wrapping; its lines are compared relative to the content box.
+fn text_mode(film: str, gold: str, only: str, mut fonts: page.Fonts) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let names = ["intro", "map", "outro", "p01", "p02", "p03", "p04", "p05", "p06", "p07", "p08", "p09"]
+    let total: u64 = 0
+    let bad: u64 = 0
+    let worst: Vec<Diff> = []
+    for nm in names {
+        if only.len() > 0 && only != nm { continue }
+        let g = read_gold("$gold/$nm.json")?
+        let kids: Vec<u64> = Vec.filled(g.len(), 0)
+        for ge in g { if ge.parent >= 0 { kids[ge.parent.to_u64()] += 1 } }
+        for i in 0..g.len() {
+            let ge = g[i]
+            if kids[i] != 0 || ge.texts.len() != 1 { continue }
+            let disp = sget(ge, "display")
+            if disp != "block" && disp != "flex" { continue }
+            let gt = ge.texts[0]
+            if gt.lines.len() == 0 { continue }
+            // the text, as near to the source as the lines tell
+            let text = ""
+            for q in 0..gt.lines.len() {
+                let t = gt.lines[q].t
+                if q > 0 && !text.ends_with("-") { text.push(" ") }
+                text.push(t)
+            }
+            let d = page.Doc.new()
+            let html = d.create_element("html")
+            d.append(d.root, html)
+            let body = d.create_element("body")
+            d.append(html, body)
+            let div = d.create_element("div")
+            d.append(body, div)
+            let tn = d.create_text(text)
+            d.append(div, tn)
+            d.style = Vec.filled(d.nodes.len(), page.Computed { display: .Block })
+            let s = page.Computed { display: .Block }
+            s.family = ["Overpass"]
+            s.size = pxv(sget(ge, "fontSize"))
+            s.weight = pxv(sget(ge, "fontWeight"))
+            let lh = sget(ge, "lineHeight")
+            s.line = if lh == "normal" { page.Height.Normal } else { page.Height.Px { v: pxv(lh) } }
+            let ls = sget(ge, "letterSpacing")
+            s.spacing = if ls == "normal" { 0.0 } else { pxv(ls) }
+            s.tabular = sget(ge, "fontVariantNumeric").contains("tabular")
+            let ta = sget(ge, "textAlign")
+            s.align = if ta == "right" { page.TextAlign.Right } else if ta == "center" { page.TextAlign.Center } else { page.TextAlign.Start }
+            let tw = sget(ge, "textWrap")
+            let ws = sget(ge, "whiteSpace")
+            s.space = if ws == "nowrap" || tw.contains("nowrap") { page.Space.Nowrap } else { page.Space.Normal }
+            s.wrap = if tw.contains("balance") { page.Wrap.Balance } else { page.Wrap.Normal }
+            s.ellipsis = sget(ge, "textOverflow") == "ellipsis"
+            s.clips_x = sget(ge, "overflowX") != "visible"
+            let pl = pxv(sget(ge, "paddingLeft")) + pxv(sget(ge, "borderLeftWidth"))
+            let pr = pxv(sget(ge, "paddingRight")) + pxv(sget(ge, "borderRightWidth"))
+            let pt = pxv(sget(ge, "paddingTop")) + pxv(sget(ge, "borderTopWidth"))
+            let cw = std.f64.ceil((ge.rect[2] - pl - pr) * 64.0 - 0.01) / 64.0
+            s.w = page.Len.Px { v: cw }
+            s.position = .Absolute
+            s.left = page.Len.Px { v: 0.0 }
+            s.top = page.Len.Px { v: 0.0 }
+            if disp == "flex" {
+                // one anonymous item: shrink to the text, then the flex rules place it
+                s.display = .Flex
+                s.items = if sget(ge, "alignItems") == "center" { page.Align.Center } else { page.Align.Normal }
+                s.content = if sget(ge, "justifyContent") == "center" { page.Justify.Center } else { page.Justify.Normal }
+                s.h = page.Len.Px { v: ge.rect[3] - pt - pxv(sget(ge, "paddingBottom")) - pxv(sget(ge, "borderBottomWidth")) }
+            }
+            d.style[div.to_u64()] = s
+            page.layout(mut d, mut fonts, 1920.0, 1080.0)
+            let mine: Vec<page.Run> = []
+            for r in d.runs { if r.node == tn && r.text.len() > 0 { mine.push(page.Run { node: r.node, text: r.text.clone(), x: r.x, baseline: r.baseline, w: r.w, top: r.top, h: r.h }) } }
+            total += 1
+            let ox = ge.rect[0] + pl
+            let oy = ge.rect[1] + pt
+            let ok = mine.len() == gt.lines.len()
+            let worst_d: f64 = 0.0
+            if ok {
+                for q in 0..mine.len() {
+                    let r = mine[q]
+                    let gl = gt.lines[q]
+                    if r.text != gl.t { ok = false }
+                    let ld = std.f64.max(std.f64.max(abs(r.x - (gl.x - ox)), abs(r.top - (gl.y - oy))), std.f64.max(abs(r.h - gl.h), abs(r.x + r.w - (gl.r - ox))))
+                    worst_d = std.f64.max(worst_d, ld)
+                }
+            }
+            if !ok || worst_d > 0.02 {
+                bad += 1
+                let ours: Vec<str> = []
+                for r in mine { ours.push("${r.text} @${f2(r.x)},${f2(r.top)}+${f2(r.w)}") }
+                let theirs: Vec<str> = []
+                for gl in gt.lines { theirs.push("${gl.t} @${f2(gl.x - ox)},${f2(gl.y - oy)}+${f2(gl.r - gl.x)}") }
+                worst.push(Diff { what: "$nm #$i ${name(ge)} w=${f2(cw)} ${sget(ge, "fontSize")}/${sget(ge, "fontWeight")} ${tw}: [${std.text.join(ours, " | ")}] gold [${std.text.join(theirs, " | ")}]", size: if ok { worst_d } else { 1000.0 } })
+            }
+        }
+    }
+    worst.sort_by { a, b => if b.size < a.size { Ordering.Less } else if b.size > a.size { Ordering.Greater } else { Ordering.Equal } }
+    let shown: u64 = 0
+    for w in worst {
+        if shown >= 40 { break }
+        std.sys.Stdio.eprintln("  ${f2(w.size)}  ${w.what}")
+        shown += 1
+    }
+    std.sys.Stdio.eprintln("text blocks: $bad of $total differ")
+    0
+}

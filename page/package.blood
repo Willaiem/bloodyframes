@@ -1,0 +1,4 @@
+Package {
+    name: "page"
+    deps: [Dep { name: "js" }, Dep { name: "font" }]
+}

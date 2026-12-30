@@ -1,0 +1,463 @@
+namespace page
+
+// The document: every node lives in Doc.nodes and is named by its place there, which never changes.
+
+pub const NONE: u32 = 0xffffffff
+@derive(Copy, Eq) pub enum Kind { Document, Element, Text, Comment, Fragment }
+pub struct Attr { pub name: str, pub value: str }
+
+pub struct Node {
+    pub kind: Kind
+    pub tag: str = "" // small letters
+    pub text: str = "" // of a text node
+    pub attrs: Vec<Attr> = []
+    pub parent: u32 = NONE, pub first: u32 = NONE, pub last: u32 = NONE, pub next: u32 = NONE, pub prev: u32 = NONE
+    /// Declarations that scripts and the style attribute set on the element: CSS names in small letters and their text, in order.
+    pub inline: Vec<Attr> = []
+    /// Its picture in pixels, for <img> and <canvas>. 0 while unknown.
+    pub pic_w: f64 = 0.0, pub pic_h: f64 = 0.0
+    /// The element is inside a <template> (its content is kept as ordinary children). Such nodes get no style and no box.
+    pub in_template: bool = false
+    /// `!important` per inline declaration, by place in `inline`. Shorter than `inline` means the rest are normal.
+    pub inline_important: Vec<bool> = []
+}
+
+/// What layout found for a node: the border box on the page, before any transform.
+@derive(Copy) pub struct Area { pub x: f64 = 0.0, pub y: f64 = 0.0, pub w: f64 = 0.0, pub h: f64 = 0.0, pub there: bool = false }
+/// One line, or a part of a line, of a text node. `text` is what is drawn: spaces collapsed, none at the ends of the line, an ellipsis added where it is cut.
+pub struct Run { pub node: u32, pub text: str, pub x: f64, pub baseline: f64, pub w: f64, pub top: f64, pub h: f64 }
+
+pub struct Doc {
+    pub nodes: Vec<Node>
+    pub root: u32 // the Document node
+    pub sheets: Vec<Sheet> = [] // of <style>, in order, see page/css.blood
+    pub style: Vec<Computed> = [] // by node, filled by the cascade. Text nodes have the default.
+    pub area: Vec<Area> = [] // by node, filled by layout
+    pub runs: Vec<Run> = [] // in the order of the document
+    /// What changed since the last cascade and layout. A changed transform, opacity, clip-path, colour or visibility needs no layout.
+    pub style_dirty: bool = true
+    pub layout_dirty: bool = true
+    /// Valid CSS, HTML or layout features that the engine does not support: name and value, each pair once. Add with `page.unsupported`.
+    pub unsupported: Vec<Attr> = []
+    /// The rules of all sheets, indexed, and what the cascade keeps per node. Filled by page/cascade.blood.
+    pub css: Styles = Styles {}
+    /// Width and height of the viewport, for vw, vh and @media.
+    pub view_w: f64 = 1920.0, pub view_h: f64 = 1080.0
+}
+
+/// Notes a feature that is valid but not supported, once.
+pub fn unsupported(mut d: Doc, name: str, value: str) {
+    for a in d.unsupported {
+        if a.name == name && a.value == value { return }
+    }
+    d.unsupported.push(Attr { name: name.clone(), value: value.clone() })
+}
+
+/// An empty document with only its Document node.
+pub fn Doc.new() -> Doc {
+    let d = Doc { nodes: [], root: 0 }
+    d.nodes.push(Node { kind: .Document })
+    d
+}
+
+/// A new element, not yet in the tree. `tag` is made small.
+pub fn Doc.create_element(mut d: Doc, tag: str) -> u32 {
+    let n = d.nodes.len().to_u32()
+    d.nodes.push(Node { kind: .Element, tag: lower(tag) })
+    d.style_dirty = true
+    n
+}
+
+/// A new text node, not yet in the tree.
+pub fn Doc.create_text(mut d: Doc, text: str) -> u32 {
+    let n = d.nodes.len().to_u32()
+    d.nodes.push(Node { kind: .Text, text: text.clone() })
+    n
+}
+
+/// A new comment, not yet in the tree.
+pub fn Doc.create_comment(mut d: Doc, text: str) -> u32 {
+    let n = d.nodes.len().to_u32()
+    d.nodes.push(Node { kind: .Comment, text: text.clone() })
+    n
+}
+
+/// A new empty fragment.
+pub fn Doc.create_fragment(mut d: Doc) -> u32 {
+    let n = d.nodes.len().to_u32()
+    d.nodes.push(Node { kind: .Fragment })
+    n
+}
+
+/// Takes the node out of its parent. It keeps its children and can be put back.
+pub fn Doc.remove(mut d: Doc, n: u32) {
+    let i = n.to_u64()
+    let p = d.nodes[i].parent
+    if p == NONE { return }
+    let pv = d.nodes[i].prev
+    let nx = d.nodes[i].next
+    if pv != NONE { d.nodes[pv.to_u64()].next = nx } else { d.nodes[p.to_u64()].first = nx }
+    if nx != NONE { d.nodes[nx.to_u64()].prev = pv } else { d.nodes[p.to_u64()].last = pv }
+    d.nodes[i].parent = NONE
+    d.nodes[i].prev = NONE
+    d.nodes[i].next = NONE
+    d.style_dirty = true
+    d.layout_dirty = true
+}
+
+/// Puts `child` into `parent` before `before` (NONE: at the end). A fragment moves its children instead.
+pub fn Doc.insert_before(mut d: Doc, parent: u32, child: u32, before: u32) {
+    if child == parent { return }
+    if d.nodes[child.to_u64()].kind == .Fragment {
+        loop {
+            let c = d.nodes[child.to_u64()].first
+            if c == NONE { break }
+            d.insert_before(parent, c, before)
+        }
+        return
+    }
+    d.remove(child)
+    let ci = child.to_u64()
+    let pi = parent.to_u64()
+    d.nodes[ci].parent = parent
+    if before == NONE {
+        let l = d.nodes[pi].last
+        d.nodes[ci].prev = l
+        d.nodes[ci].next = NONE
+        if l != NONE { d.nodes[l.to_u64()].next = child } else { d.nodes[pi].first = child }
+        d.nodes[pi].last = child
+    } else {
+        let bi = before.to_u64()
+        let pv = d.nodes[bi].prev
+        d.nodes[ci].prev = pv
+        d.nodes[ci].next = before
+        d.nodes[bi].prev = child
+        if pv != NONE { d.nodes[pv.to_u64()].next = child } else { d.nodes[pi].first = child }
+    }
+    if d.nodes[pi].in_template || d.nodes[pi].tag == "template" { mark_template(mut d, child) }
+    d.style_dirty = true
+    d.layout_dirty = true
+}
+
+priv fn mark_template(mut d: Doc, n: u32) {
+    d.nodes[n.to_u64()].in_template = true
+    let c = d.nodes[n.to_u64()].first
+    while c != NONE {
+        mark_template(mut d, c)
+        c = d.nodes[c.to_u64()].next
+    }
+}
+
+/// Puts `child` at the end of `parent`.
+pub fn Doc.append(mut d: Doc, parent: u32, child: u32) {
+    d.insert_before(parent, child, NONE)
+}
+
+/// A copy of the node, not in the tree; with its children when `deep`.
+pub fn Doc.clone_node(mut d: Doc, n: u32, deep: bool) -> u32 {
+    let src = d.nodes[n.to_u64()]
+    let c = d.nodes.len().to_u32()
+    let copy = Node {
+        kind: src.kind, tag: src.tag.clone(), text: src.text.clone(), attrs: src.attrs.clone(), inline: src.inline.clone()
+        inline_important: src.inline_important.clone(), pic_w: src.pic_w, pic_h: src.pic_h
+    }
+    d.nodes.push(copy)
+    if deep {
+        let k = d.nodes[n.to_u64()].first
+        while k != NONE {
+            let kc = d.clone_node(k, true)
+            d.append(c, kc)
+            k = d.nodes[k.to_u64()].next
+        }
+    }
+    c
+}
+
+/// The value of an attribute, or .None.
+pub fn Doc.attr(d: Doc, n: u32, name: str) -> Option<str> {
+    for a in d.nodes[n.to_u64()].attrs {
+        if a.name == name { return .Some(a.value.clone()) }
+    }
+    .None
+}
+
+/// Whether the element has the attribute.
+pub fn Doc.has_attr(d: Doc, n: u32, name: str) -> bool {
+    for a in d.nodes[n.to_u64()].attrs {
+        if a.name == name { return true }
+    }
+    false
+}
+
+/// The value of an attribute, "" when it is missing. Borrows, no copy.
+pub fn Doc.attr_view(d: Doc, n: u32, name: str) -> view str {
+    for a in d.nodes[n.to_u64()].attrs {
+        if a.name == name { return a.value }
+    }
+    ""
+}
+
+/// Sets an attribute. `style` is also read into the inline declarations, `class` and `id` mark the style dirty.
+pub fn Doc.set_attr(mut d: Doc, n: u32, name: str, value: str) {
+    let key = lower(name)
+    let i = n.to_u64()
+    let found = false
+    for a in mut d.nodes[i].attrs {
+        if a.name == key {
+            a.value = value.clone()
+            found = true
+        }
+    }
+    if !found { d.nodes[i].attrs.push(Attr { name: key.clone(), value: value.clone() }) }
+    attr_changed(mut d, n, key)
+}
+
+/// Removes an attribute.
+pub fn Doc.remove_attr(mut d: Doc, n: u32, name: str) {
+    let key = lower(name)
+    let i = n.to_u64()
+    let at = d.nodes[i].attrs.len()
+    for j in 0..d.nodes[i].attrs.len() {
+        if d.nodes[i].attrs[j].name == key { at = j }
+    }
+    if at == d.nodes[i].attrs.len() { return }
+    let _ = try d.nodes[i].attrs.remove(at)
+    attr_changed(mut d, n, key)
+}
+
+priv fn attr_changed(mut d: Doc, n: u32, key: str) {
+    if key == "style" {
+        let text = d.attr_view(n, "style").to_owned()
+        set_style_text(mut d, n, text)
+        return
+    }
+    d.style_dirty = true
+}
+
+/// The `class` attribute split at white space.
+pub fn Doc.class_list(d: Doc, n: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    let s = d.attr_view(n, "class")
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= s.len() {
+        if i == s.len() || is_space(s.byte(i)) {
+            if i > start { out.push(s[start..i].clone()) }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// Whether the element has the class.
+pub fn Doc.has_class(d: Doc, n: u32, cls: str) -> bool {
+    has_word(d.attr_view(n, "class"), cls)
+}
+
+/// Whether white-space separated `list` holds `word`.
+pub fn has_word(list: str, word: str) -> bool {
+    if word.is_empty() { return false }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= list.len() {
+        if i == list.len() || is_space(list.byte(i)) {
+            if i - start == word.len() && list[start..i] == word { return true }
+            start = i + 1
+        }
+        i += 1
+    }
+    false
+}
+
+/// Adds a class if it is missing.
+pub fn Doc.add_class(mut d: Doc, n: u32, cls: str) {
+    if d.has_class(n, cls) { return }
+    let s = d.attr_view(n, "class").trim()
+    if !s.is_empty() { s.push(" ") }
+    s.push(cls)
+    d.set_attr(n, "class", s)
+}
+
+/// Removes a class wherever it is.
+pub fn Doc.remove_class(mut d: Doc, n: u32, cls: str) {
+    if !d.has_class(n, cls) { return }
+    let list = d.class_list(n)
+    let s = ""
+    for c in list {
+        if c != cls {
+            if !s.is_empty() { s.push(" ") }
+            s.push(c)
+        }
+    }
+    d.set_attr(n, "class", s)
+}
+
+/// Adds or removes the class; true when it is there afterwards.
+pub fn Doc.toggle_class(mut d: Doc, n: u32, cls: str) -> bool {
+    if d.has_class(n, cls) {
+        d.remove_class(n, cls)
+        false
+    } else {
+        d.add_class(n, cls)
+        true
+    }
+}
+
+/// The text of the node and all below it, as textContent.
+pub fn Doc.text_content(d: Doc, n: u32) -> str {
+    let k = d.nodes[n.to_u64()].kind
+    if k == .Text || k == .Comment { return d.nodes[n.to_u64()].text.clone() }
+    let out = ""
+    let c = d.nodes[n.to_u64()].first
+    while c != NONE {
+        push_text(d, c, mut out)
+        c = d.nodes[c.to_u64()].next
+    }
+    out
+}
+
+priv fn push_text(d: Doc, n: u32, mut out: str) {
+    let k = d.nodes[n.to_u64()].kind
+    if k == .Text {
+        out.push(d.nodes[n.to_u64()].text)
+        return
+    }
+    if k == .Comment { return }
+    let c = d.nodes[n.to_u64()].first
+    while c != NONE {
+        push_text(d, c, mut out)
+        c = d.nodes[c.to_u64()].next
+    }
+}
+
+/// Replaces the children with one text node (none for "").
+pub fn Doc.set_text_content(mut d: Doc, n: u32, text: str) {
+    let k = d.nodes[n.to_u64()].kind
+    if k == .Text || k == .Comment {
+        d.nodes[n.to_u64()].text = text.clone()
+        d.layout_dirty = true
+        return
+    }
+    d.remove_children(n)
+    if !text.is_empty() {
+        let t = d.create_text(text)
+        d.append(n, t)
+    }
+}
+
+/// Takes all children out.
+pub fn Doc.remove_children(mut d: Doc, n: u32) {
+    loop {
+        let c = d.nodes[n.to_u64()].first
+        if c == NONE { break }
+        d.remove(c)
+    }
+}
+
+/// The next node in document order below `top`, or NONE. Start with `top` itself.
+pub fn Doc.next_in(d: Doc, n: u32, top: u32) -> u32 {
+    let f = d.nodes[n.to_u64()].first
+    if f != NONE { return f }
+    let at = n
+    while at != top && at != NONE {
+        let nx = d.nodes[at.to_u64()].next
+        if nx != NONE { return nx }
+        at = d.nodes[at.to_u64()].parent
+    }
+    NONE
+}
+
+/// The next node in document order below `top` that is not below `n`.
+pub fn Doc.skip_in(d: Doc, n: u32, top: u32) -> u32 {
+    let at = n
+    while at != top && at != NONE {
+        let nx = d.nodes[at.to_u64()].next
+        if nx != NONE { return nx }
+        at = d.nodes[at.to_u64()].parent
+    }
+    NONE
+}
+
+/// Elements below `top` in document order, `top` not included.
+pub fn Doc.elements_in(d: Doc, top: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = d.next_in(top, top)
+    while n != NONE {
+        if d.nodes[n.to_u64()].kind == .Element { out.push(n) }
+        n = d.next_in(n, top)
+    }
+    out
+}
+
+/// The parent if it is an element, else NONE.
+pub fn Doc.parent_element(d: Doc, n: u32) -> u32 {
+    let p = d.nodes[n.to_u64()].parent
+    if p == NONE { return NONE }
+    if d.nodes[p.to_u64()].kind == .Element { p } else { NONE }
+}
+
+/// The first element child, or NONE.
+pub fn Doc.first_element(d: Doc, n: u32) -> u32 {
+    let c = d.nodes[n.to_u64()].first
+    while c != NONE && d.nodes[c.to_u64()].kind != .Element { c = d.nodes[c.to_u64()].next }
+    c
+}
+
+/// The next element sibling, or NONE.
+pub fn Doc.next_element(d: Doc, n: u32) -> u32 {
+    let c = d.nodes[n.to_u64()].next
+    while c != NONE && d.nodes[c.to_u64()].kind != .Element { c = d.nodes[c.to_u64()].next }
+    c
+}
+
+/// The previous element sibling, or NONE.
+pub fn Doc.prev_element(d: Doc, n: u32) -> u32 {
+    let c = d.nodes[n.to_u64()].prev
+    while c != NONE && d.nodes[c.to_u64()].kind != .Element { c = d.nodes[c.to_u64()].prev }
+    c
+}
+
+/// The element with this id below `top` (or the whole document for NONE), or NONE.
+pub fn Doc.by_id(d: Doc, id: str) -> u32 {
+    let n = d.next_in(d.root, d.root)
+    while n != NONE {
+        if d.nodes[n.to_u64()].kind == .Element && d.attr_view(n, "id") == id { return n }
+        n = d.next_in(n, d.root)
+    }
+    NONE
+}
+
+/// <html>, <head> and <body>, or NONE.
+pub fn Doc.html(d: Doc) -> u32 { d.first_element(d.root) }
+pub fn Doc.head(d: Doc) -> u32 { child_tag(d, d.html(), "head") }
+pub fn Doc.body(d: Doc) -> u32 { child_tag(d, d.html(), "body") }
+
+priv fn child_tag(d: Doc, n: u32, tag: str) -> u32 {
+    if n == NONE { return NONE }
+    let c = d.first_element(n)
+    while c != NONE {
+        if d.nodes[c.to_u64()].tag == tag { return c }
+        c = d.next_element(c)
+    }
+    NONE
+}
+
+/// ASCII letters made small.
+pub fn lower(s: str) -> str {
+    let need = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' { need = true }
+    }
+    if !need { return s.clone() }
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' { b.push_byte(c + 32) } else { b.push_byte(c) }
+    }
+    b.to_str() ?? ""
+}
+
+/// HTML and CSS white space.
+pub fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 12 }

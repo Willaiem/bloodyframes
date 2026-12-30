@@ -1,0 +1,132 @@
+namespace page
+
+// The cascade and computed_text. Expected texts are what Chrome's getComputedStyle gives for the same page.
+
+priv fn kt_doc(css: str, body: str) -> Doc {
+    let d = parse_html("<html><head><style>${css}</style></head><body>${body}</body></html>")
+    cascade(mut d)
+    d
+}
+
+priv fn kt(d: Doc, id: str, prop: str) -> str { computed_text(d, d.by_id(id), prop) }
+
+test "cascade: browser defaults" {
+    let d = kt_doc("", "<h1 id=h>x</h1><p id=p>y</p><b id=b>z</b><em id=e></em><div id=d></div><span id=s></span>")
+    assert kt(d, "h", "fontSize") == "32px"
+    assert kt(d, "h", "fontWeight") == "700"
+    assert kt(d, "h", "marginTop") == "21.44px"
+    assert kt(d, "p", "marginBottom") == "16px"
+    assert kt(d, "b", "fontWeight") == "700"
+    assert kt(d, "e", "fontStyle") == "italic"
+    assert kt(d, "d", "display") == "block"
+    assert kt(d, "s", "display") == "inline"
+    assert computed_text(d, d.body(), "marginLeft") == "8px"
+}
+
+test "cascade: specificity, order and !important" {
+    let d = kt_doc("#a { color: red } .c { color: blue } div { color: green } .i { color: lime !important } #a.i { color: navy }", "<div id=a class='c i'></div><div id=b class=c style='color: orange'></div>")
+    assert kt(d, "a", "color") == "rgb(0, 255, 0)"
+    assert kt(d, "b", "color") == "rgb(255, 165, 0)"
+}
+
+test "cascade: inheritance, em and rem" {
+    let d = kt_doc("html { font-size: 20px } #o { font-size: 1.5em; color: red; letter-spacing: 2px } #i { padding: 1em 1rem }", "<div id=o><span id=i>x</span></div>")
+    assert kt(d, "i", "fontSize") == "30px"
+    assert kt(d, "i", "color") == "rgb(255, 0, 0)"
+    assert kt(d, "i", "letterSpacing") == "2px"
+    assert kt(d, "i", "paddingTop") == "30px"
+    assert kt(d, "i", "paddingLeft") == "20px"
+    assert kt(d, "i", "backgroundColor") == "rgba(0, 0, 0, 0)"
+}
+
+test "cascade: inherit, initial, unset" {
+    let d = kt_doc("#o { margin: 7px; color: red } #a { margin: inherit } #b { color: initial } #c { color: unset; margin: unset }", "<div id=o><p id=a></p><p id=b></p><p id=c></p></div>")
+    assert kt(d, "a", "marginTop") == "7px"
+    assert kt(d, "b", "color") == "rgb(0, 0, 0)"
+    assert kt(d, "c", "color") == "rgb(255, 0, 0)"
+    assert kt(d, "c", "marginTop") == "0px"
+}
+
+test "cascade: custom properties and var()" {
+    let d = kt_doc(":root { --c: #00f; --w: 10px } #a { --w: 3px; border: var(--w) solid var(--c); padding: var(--nope, 4px) } #b { width: var(--missing) }", "<div id=a><i id=b></i></div>")
+    assert kt(d, "a", "borderTopWidth") == "3px"
+    assert kt(d, "a", "borderLeftColor") == "rgb(0, 0, 255)"
+    assert kt(d, "a", "paddingRight") == "4px"
+    assert kt(d, "a", "--w") == "3px"
+    assert kt(d, "b", "--c") == "#00f"
+    assert kt(d, "b", "width") == "auto"
+}
+
+test "cascade: blockification and flex items" {
+    let d = kt_doc("#f { display: flex } #ab { position: absolute }", "<div id=f><span id=s></span><span id=ab2 style='display:inline-flex'></span></div><span id=ab></span>")
+    assert kt(d, "s", "display") == "block"
+    assert kt(d, "ab2", "display") == "flex"
+    assert kt(d, "ab", "display") == "block"
+    assert kt(d, "s", "minWidth") == "auto"
+    assert kt(d, "ab", "minWidth") == "0px"
+}
+
+test "cascade: borders, overflow and outline" {
+    let d = kt_doc("#a { border-width: 5px; border-top-style: solid; overflow-x: hidden } #b { overflow-x: clip } #c { outline: 2px solid red }", "<div id=a></div><div id=b></div><div id=c></div>")
+    assert kt(d, "a", "borderTopWidth") == "5px"
+    assert kt(d, "a", "borderLeftWidth") == "0px"
+    assert kt(d, "a", "overflowY") == "auto"
+    assert kt(d, "b", "overflowY") == "visible"
+    assert kt(d, "c", "outlineWidth") == "2px"
+    assert kt(d, "c", "outlineColor") == "rgb(255, 0, 0)"
+}
+
+test "cascade: text shorthands as Chrome prints them" {
+    let d = kt_doc("#a { text-wrap: balance; white-space: nowrap } #c { white-space: nowrap; text-wrap: balance } #b { white-space: pre-wrap }", "<p id=a></p><p id=b></p><p id=c></p>")
+    assert kt(d, "a", "whiteSpace") == "nowrap"
+    assert kt(d, "c", "whiteSpace") == "normal"
+    assert kt(d, "c", "textWrap") == "balance"
+    assert kt(d, "a", "textWrap") == "nowrap balance"
+    assert kt(d, "b", "whiteSpace") == "pre-wrap"
+    assert kt(d, "b", "text-wrap") == "wrap"
+}
+
+test "cascade: @media follows the viewport" {
+    let d = parse_html("<style>#a { width: 1px } @media (max-width: 800px) { #a { width: 2px } }</style><div id=a></div>")
+    cascade(mut d)
+    assert kt(d, "a", "width") == "1px"
+    d.view_w = 600.0
+    cascade(mut d)
+    assert kt(d, "a", "width") == "2px"
+}
+
+test "cascade: unsupported properties are listed once" {
+    let d = kt_doc("#a { filter: blur(2px); filter: blur(2px); colour: red } #b::after { content: 'x' }", "<div id=a></div><div id=b></div>")
+    let n: u64 = 0
+    let after = false
+    for u in d.unsupported {
+        if u.name == "filter" { n += 1 }
+        if u.name == "colour" { n += 100 }
+        if u.name == "::after" { after = true }
+    }
+    assert n == 1
+    assert after
+}
+
+test "restyle: a transform change does not need layout" {
+    let d = kt_doc("#a { width: 10px }", "<div id=a><span id=s></span></div>")
+    let a = d.by_id("a")
+    d.layout_dirty = false
+    set_style_text(mut d, a, "transform: translateX(5px); opacity: 0.5")
+    assert !d.layout_dirty
+    assert kt(d, "a", "opacity") == "0.5"
+    assert kt(d, "a", "transform") == "matrix(1, 0, 0, 1, 5, 0)"
+    set_style_text(mut d, a, "opacity: 0.25")
+    assert kt(d, "a", "transform") == "none"
+    assert !d.layout_dirty
+}
+
+test "restyle: an inherited change reaches the children and layout" {
+    let d = kt_doc("", "<div id=a><span id=s>x</span></div>")
+    let a = d.by_id("a")
+    d.layout_dirty = false
+    set_style_text(mut d, a, "font-size: 30px; color: red")
+    assert d.layout_dirty
+    assert kt(d, "s", "fontSize") == "30px"
+    assert kt(d, "s", "color") == "rgb(255, 0, 0)"
+}

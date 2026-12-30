@@ -1,0 +1,131 @@
+namespace page
+
+// The CSS parser, selectors and value parsing. Expected values follow the CSS specs and Chrome's getComputedStyle text.
+
+test "css: rules, declarations and !important" {
+    let s = parse_sheet("a, b > c { color: red; margin: 1px 2px !important } /* x */ d{}")
+    assert s.rules.len() == 2
+    assert s.rules[0].selector == "a, b > c"
+    assert s.rules[0].decls.len() == 2
+    assert s.rules[0].decls[1].name == "margin"
+    assert s.rules[0].decls[1].value == "1px 2px"
+    assert s.rules[0].decls[1].important
+}
+
+test "css: garbage is skipped as browsers do" {
+    let s = parse_sheet("a { color: red; ;; foo bar; } } b { width: 1px }")
+    assert s.rules.len() == 2
+    assert s.rules[0].decls.len() == 1
+}
+
+test "css: @media is kept with its query, @font-face and @keyframes as data" {
+    let s = parse_sheet("@media (max-width: 600px) { a { color: red } } @font-face { font-family: \"X\"; src: url(x.ttf); font-weight: 700 } @keyframes k { from { opacity: 0 } 50%, to { opacity: 1 } }")
+    assert s.rules.len() == 1
+    assert s.rules[0].media.len() == 1
+    assert !media_ok(s.rules[0].media[0], 1920.0, 1080.0)
+    assert media_ok(s.rules[0].media[0], 500.0, 1080.0)
+    assert s.fonts.len() == 1
+    assert s.fonts[0].family == "X"
+    assert s.keyframes.len() == 1
+    assert s.keyframes[0].frames.len() == 2
+}
+
+test "css: media queries" {
+    assert media_ok("screen and (min-width: 1000px)", 1920.0, 1080.0)
+    assert !media_ok("print", 1920.0, 1080.0)
+    assert media_ok("(orientation: landscape)", 1920.0, 1080.0)
+    assert media_ok("(width >= 1920px)", 1920.0, 1080.0)
+    assert media_ok("not print", 1920.0, 1080.0)
+    assert media_ok("(prefers-reduced-motion: no-preference)", 1920.0, 1080.0)
+}
+
+test "css: nesting" {
+    let s = parse_sheet(".a { color: red; .b { color: blue } &:hover { color: green } }")
+    assert s.rules.len() == 3
+}
+
+test "selector: matching" {
+    let d = parse_html("<div id=r class='x y'><p lang=cs-CZ>1</p><p data-k=ab>2</p><span></span><p>3</p></div>")
+    let r = d.by_id("r")
+    assert (d.select(r, "p") ?? []).len() == 3
+    assert (d.select(r, "#r > p:first-child") ?? []).len() == 1
+    assert (d.select(r, "p:last-of-type") ?? []).len() == 1
+    assert (d.select(r, "p:nth-child(2n+1)") ?? []).len() == 1
+    assert (d.select(r, "p:nth-of-type(odd)") ?? []).len() == 2
+    assert (d.select(r, "[data-k^=a]") ?? []).len() == 1
+    assert (d.select(r, "[data-k$='b' i]") ?? []).len() == 1
+    assert (d.select(r, "p:not([data-k])") ?? []).len() == 2
+    assert (d.select(r, ":is(span, em)") ?? []).len() == 1
+    assert (d.select(r, "span:empty") ?? []).len() == 1
+    assert (d.select(r, "p + span") ?? []).len() == 1
+    assert (d.select(r, "p ~ p") ?? []).len() == 2
+    assert (d.select(r, ".x.y p:lang(cs)") ?? []).len() == 1
+    assert matches(d, r, "div.x")
+    assert matches(d, d.html(), ":root")
+    let bad = try d.select(r, "p[")
+    assert bad.is_err()
+}
+
+test "selector: specificity" {
+    let l = parse_selector_list("#a .b c, :where(#x) d, :is(#y, e) f") ?? []
+    assert l.len() == 3
+    assert l[0].spec == 0x10101
+    assert l[1].spec == 1
+    assert l[2].spec == 0x10001
+}
+
+test "values: lengths and calc" {
+    let x = VCtx { pem: 20.0, rem: 16.0, vw: 1920.0, vh: 1080.0 }
+    let toks: Vec<Tok> = []
+    let un: Vec<Attr> = []
+    let c = Computed { size: 20.0 }
+    let p = Computed { size: 20.0 }
+    assert apply_value(mut c, p, P_WIDTH, "calc(50% + 2em)", x, mut toks, mut un)
+    assert c.w == .Calc { px: 40.0, pct: 50.0 }
+    assert apply_value(mut c, p, P_HEIGHT, "clamp(10px, 10vw, 100px)", x, mut toks, mut un)
+    assert c.h == .Px { v: 100.0 }
+    assert apply_value(mut c, p, P_MARGIN_TOP, "min(1rem, 3vh)", x, mut toks, mut un)
+    assert c.mt == .Px { v: 16.0 }
+    assert apply_value(mut c, p, P_PADDING_TOP, "12pt", x, mut toks, mut un)
+    assert c.pt == .Px { v: 16.0 }
+    assert !apply_value(mut c, p, P_WIDTH, "12 px", x, mut toks, mut un)
+}
+
+priv fn ct_color(text: str) -> str {
+    let toks: Vec<Tok> = []
+    let un: Vec<Attr> = []
+    let c = Computed {}
+    if !apply_value(mut c, Computed {}, P_COLOR, text, VCtx {}, mut toks, mut un) { return "invalid" }
+    computed_value_text(c, P_COLOR, false)
+}
+
+test "values: colours" {
+    assert ct_color("#f00") == "rgb(255, 0, 0)"
+    assert ct_color("#12925a80") == "rgba(18, 146, 90, 0.5)"
+    assert ct_color("rebeccapurple") == "rgb(102, 51, 153)"
+    assert ct_color("rgb(10 20 30 / 25%)") == "rgba(10, 20, 30, 0.25)"
+    assert ct_color("hsl(120, 100%, 50%)") == "rgb(0, 255, 0)"
+    assert ct_color("transparent") == "rgba(0, 0, 0, 0)"
+    assert ct_color("rgb(1, 2)") == "invalid"
+}
+
+test "values: shorthands expand to longhands" {
+    let out: Vec<LDecl> = []
+    let toks: Vec<Tok> = []
+    assert expand_decl("margin", "1px 2px", false, mut out, mut toks)
+    assert out.len() == 4
+    assert out[3].value == "2px"
+    out.clear()
+    assert expand_decl("flex", "1", false, mut out, mut toks)
+    assert out.len() == 3
+    out.clear()
+    assert expand_decl("border", "2px solid red", false, mut out, mut toks)
+    assert out.len() == 12
+}
+
+test "values: number formatting as Chrome" {
+    assert fmt_px(4.8) == "4.8px"
+    assert fmt_px(16.0) == "16px"
+    assert fmt_num(0.333333333) == "0.333333"
+    assert fmt_num(-2.0) == "-2"
+}
