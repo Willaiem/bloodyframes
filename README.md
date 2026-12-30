@@ -16,12 +16,15 @@ Windows, Blood 0.0.26 with Clang, Rust, Node, ffmpeg, Chrome and a graphics card
 
 ## Speed
 
-Czech film, 979 s at 60 fps, 1080p, RTX 3080, measured on 30 December 2026. The new numbers were taken with a game running.
+Czech film, 979 s at 60 fps, 1080p, RTX 3080, measured on 30 December 2026. The times are from an idle PC, processor and memory use were measured with a game running.
 
 | | before | now |
 |---|---|---|
 | preparing the frames | 331 s, 6 Chrome windows, 11.4 GB on disk | under 3 s, one Chrome window, only after a change in the film |
-| whole film | 446 s | 66 s |
+| whole film, first render | 446 s | about 50 s, 66 s with a game running |
+| again after changing one title or one photo | 446 s | 9 s |
+| again after making one scene 2 s longer, which moves the last 10 minutes | 446 s | 12 s |
+| again with nothing changed, or only new sound | 446 s | 6 s |
 | processor | about 39% while recording | about 14% |
 | memory | about 5 GB while recording | about 2.5 GB |
 
@@ -32,8 +35,17 @@ The encoder in the graphics card sets the speed now. More contexts do not help, 
 1. `tools/bake.mjs` opens the film in Chrome once, reads the sizes of cards and texts, and writes `out/<film>/film.json` and `tables.json`. It skips this when the film has not changed.
 2. `engine/film.blood` and `engine/draw.blood` are the film's `map-engine.js` in Blood. They give the drawing commands of a frame in about 0.012 ms.
 3. `player/` is an fframes program that loads the engine as a DLL. It renders only pictures that differ from the one before, 20,258 of 58,742 in the Czech film.
-4. `repeat.exe` (`engine/repeat.blood`) adds the frames on which nothing moves, 11 bytes each, without encoding again.
-5. ffmpeg adds the sound without encoding the picture again.
+4. The player cuts the film into about 60 parts and names each one by a hash of everything drawn in it (`player/src/parts.rs`). It renders only the parts that are not in `out/cache`. `parts.exe` (`engine/parts.blood`) puts the new ones there.
+5. `repeat.exe` (`engine/repeat.blood`) joins the parts and adds the frames on which nothing moves, 11 bytes each, without encoding again.
+6. ffmpeg adds the sound without encoding the picture again.
+
+## Rendering again after a change
+
+This needs no option. Texts, photos, the font, the player and the encoder settings are all in the hash, so a changed part is always rendered again. The parts end at places chosen by what is drawn, so a scene that only moved in time is reused, if it moved by a whole number of frames.
+
+- A change that is on screen all the time, such as a colour of the map, still means a whole render.
+- The cache takes about 0.85 GB for a film like the Czech one. Above `CACHE_GB=6` the script deletes the parts that were not used for the longest time. It is safe to delete `out/cache` by hand.
+- `FRESH=1` encodes everything again. The file will not be byte for byte the same, because the encoder makes slightly different choices with several contexts. Against a near-lossless render both versions had the same quality, within 0.01 dB on average.
 
 ## Which films work
 
