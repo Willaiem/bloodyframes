@@ -27,7 +27,7 @@ fn number(list: &mut Vec<String>, known: &mut HashMap<String, usize>, names: Vec
     names.into_iter().map(|s| *known.entry(s).or_insert_with_key(|s| { list.push(s.clone()); list.len() - 1 })).collect()
 }
 
-pub struct Scene { pub frames: usize, times: Vec<(usize, u64, usize)>, tapes: Vec<Tape>, strings: Vec<String>, pictures: Vec<Picture>, clock: AtomicU64, fonts: Vec<Data> }
+pub struct Scene { pub frames: usize, times: Vec<(usize, u64, usize)>, tapes: Vec<Tape>, strings: Vec<String>, pictures: Vec<Picture>, cached: Mutex<Vec<usize>>, clock: AtomicU64, fonts: Vec<Data> }
 struct Picture { file: String, decoded: Mutex<Option<Image>>, used: AtomicU64 }
 
 // Immutable after loading, apart from the locked pictures. Skia paths and raster images are safe to read from several threads.
@@ -50,7 +50,16 @@ impl Scene {
             tapes.push(Tape { file, strings: number(&mut strings, &mut known[0], t.strings), images: number(&mut images, &mut known[1], t.images), fonts: number(&mut fonts, &mut known[2], t.fonts), paths: t.paths.iter().map(|v| path(v)).collect() });
         }
         // pictures of videos and fonts of this program are in the recording
-        let place = |p: &String| if let Some(v) = p.strip_prefix('@') { format!("{dir}/{v}") } else { format!("{project}/{p}") };
+        // video pictures live in the shared cache named by video_root.txt; older recordings keep them under video/ in the recording
+        let vroot = std::fs::read_to_string(format!("{dir}/video_root.txt")).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        let place = |p: &String| {
+            if let Some(v) = p.strip_prefix('@') {
+                if let Some(rest) = v.strip_prefix("video/") {
+                    if let Some(vr) = &vroot { return format!("{vr}/{rest}"); }
+                }
+                format!("{dir}/{v}")
+            } else { format!("{project}/{p}") }
+        };
         let files: Vec<String> = images.iter().map(place).collect(); let font_files: Vec<String> = fonts.iter().map(place).collect();
         // A frame with the same commands as the one before it is drawn and encoded once. engine/repeat.blood puts the repeats back.
         let mut times = scene.index;
@@ -76,7 +85,7 @@ impl Scene {
         }
         let pictures = files.into_iter().map(|file| Picture { file, decoded: Mutex::new(None), used: AtomicU64::new(0) }).collect();
         let fonts = font_files.iter().map(|f| Data::new_copy(&std::fs::read(f).unwrap_or_else(|e| panic!("{f}: {e}")))).collect();
-        SCENE.set(Scene { frames: times.len(), times, tapes, strings, pictures, clock: AtomicU64::new(1), fonts }).ok();
+        SCENE.set(Scene { frames: times.len(), times, tapes, strings, pictures, cached: Mutex::new(Vec::new()), clock: AtomicU64::new(1), fonts }).ok();
         SCENE.get().unwrap()
     }
 
@@ -84,8 +93,21 @@ impl Scene {
         let p = &self.pictures[id]; let now = self.clock.fetch_add(1, Relaxed); p.used.store(now, Relaxed);
         let mut slot = p.decoded.lock().unwrap(); if let Some(i) = &*slot { return i.clone(); }
         let i = decode(&p.file); *slot = Some(i.clone()); drop(slot);
-        let mut held: Vec<_> = self.pictures.iter().filter(|q| q.decoded.try_lock().is_ok_and(|d| d.is_some())).map(|q| (q.used.load(Relaxed), q)).collect();
-        if held.len() > KEEP { held.sort_by_key(|h| h.0); for (_, q) in &held[..held.len() - KEEP + 50] { if let Ok(mut d) = q.decoded.try_lock() { *d = None; } } }
+        // Evict using only the list of cached ids (at most KEEP entries), never scanning every picture of the film.
+        let mut cached = self.cached.lock().unwrap();
+        if !cached.contains(&id) { cached.push(id); }
+        if cached.len() > KEEP {
+            let mut held: Vec<(u64, usize)> = cached.iter().map(|pid| (self.pictures[*pid].used.load(Relaxed), *pid)).collect();
+            held.sort_by_key(|h| h.0);
+            let drop_n = held.len() - KEEP + 50;
+            let mut keep_ids = Vec::with_capacity(KEEP);
+            let mut evicted = 0;
+            for (_, pid) in held {
+                if evicted < drop_n && self.pictures[pid].decoded.try_lock().map_or(false, |mut d| { *d = None; true }) { evicted += 1; } else { keep_ids.push(pid); }
+            }
+            *cached = keep_ids;
+        }
+        drop(cached);
         i
     }
 }
@@ -149,6 +171,8 @@ impl Local {
                 if weight % 1024 >= 600 && fixed && *t.font_style().weight() < 600 { f.set_embolden(true); }
                 if let Some(blob) = blob(v.glyphs(), v.positions(), &f) { runs.push((blob, Point::new(v.origin().x, 0.0))); }
             });
+            // Animated font-size or letter-spacing adds entries every frame; bound the cache per thread.
+            if self.text.len() >= 16384 { self.text.clear(); }
             self.text.insert(key, (runs, w));
         }
         &self.text[&key]

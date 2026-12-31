@@ -58,7 +58,7 @@ pub struct World {
 
 /// Opens the project in `folder` and runs it until it is ready to seek.
 /// `home` is the folder of this program, for its fonts.
-pub fn open(folder: str, home: str) -> World needs { std.sys.Fs, std.sys.Process } fails { OpenError } {
+pub fn open(folder: str, home: str, vcache: str = "") -> World needs { std.sys.Fs, std.sys.Process } fails { OpenError } {
     let dir = folder.replace("\\", "/")
     while dir.ends_with("/") { dir = dir[0..dir.len() - 1].clone() }
     let text = std.sys.Fs.read_text("${dir}/index.html") catch { _ => { fail OpenError { what: "cannot read ${dir}/index.html" } } }
@@ -79,6 +79,7 @@ pub fn open(folder: str, home: str) -> World needs { std.sys.Fs, std.sys.Process
     let notes: Vec<str> = []
     run_mount_all(mut d, dir, mut scripts, mut comp_durations, mut notes)
     let p = Page.new(d, dir)
+    p.vcache = if vcache.is_empty() { "${home}/out/video-cache" } else { vcache.clone() }
     for n in notes { p.tables.note(n) }
     run_load_fonts(mut p)
     load_stand_ins(mut p, home)
@@ -563,8 +564,8 @@ priv fn run_load_pictures(mut p: Page) needs { std.sys.Fs, std.sys.Process } {
                 continue
             }
             if !p.videos.contains(path) {
-                let v = read_video("${p.folder}/${path}")
-                p.doc.reads.insert(path.clone(), read_sum(p.folder, path, ":"))
+                let v = read_video("${p.folder}/${path}", p.vcache)
+                if v.id.is_empty() { p.doc.reads.insert(path.clone(), read_sum(p.folder, path, ":")) } else { p.doc.reads.insert(path.clone(), "${v.fsize}:${v.id}") }
                 if !v.bad.is_empty() { p.tables.note(v.bad) }
                 p.videos.insert(path.clone(), v)
             }
@@ -887,7 +888,10 @@ priv fn World.show_videos(mut w: World, t: f64) {
         if m.duration >= 0.0 && t >= m.start + m.duration - 1e-9 { continue }
         let name: Option<str> = .None
         if w.vm.host.videos.get_view(m.src) is .Some(v) {
-            if v.picture(t - m.start, m.media_start, m.rate, m.loops) is .Some(k) { name = .Some(video_picture(v.id, k)) }
+            if v.picture(t - m.start, m.media_start, m.rate, m.loops) is .Some(k) {
+                name = .Some(video_picture(v.id, k))
+                w.vm.host.vused.push_entry(v.id.clone(), k)
+            }
         }
         if name is .Some(x) { w.vm.host.video_now.insert(m.node, x) }
     }

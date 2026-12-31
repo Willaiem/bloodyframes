@@ -35,6 +35,9 @@ pub struct Page {
     /// Video files by path, and the picture that each <video> shows now, by node.
     pub videos: Map<str, VideoFile> = Map.new()
     pub video_now: Map<u32, str> = Map.new()
+    /// Shared cache folder of extracted video pictures and ffprobe text, and the 0-based picture indices shown per video id.
+    pub vcache: str = ""
+    pub vused: Map<str, Vec<u64>> = Map.new()
     pub requests: Vec<Request> = []
     pub next_request: u64 = 1
     /// console output, one line each, with the level first: 0 log, 2 warn, 3 error.

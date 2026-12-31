@@ -64,6 +64,8 @@ pub fn Recording.open(dir: str) -> Recording needs { std.sys.Fs } fails { std.sy
     }
     let tables: Vec<Tables> = []
     let files: Vec<str> = []
+    let vroot_raw = std.sys.Fs.read_text("$dir/video_root.txt") catch { _ => { "" } }
+    let vroot = vroot_raw.trim()
     for w in 0..sc.workers {
         let t = std.sys.Fs.read_text("$dir/w$w.json")?
         let tf: TableFile = std.json.decode(t)?
@@ -82,7 +84,10 @@ pub fn Recording.open(dir: str) -> Recording needs { std.sys.Fs } fails { std.sy
             fonts.push(at)
         }
         let images: Vec<str> = []
-        for f in tf.images { images.push(if f.starts_with("@") { "@$dir/${f[1..f.len()]}" } else { f.clone() }) }
+        for f in tf.images {
+            if f.starts_with("@video/") && vroot.len() > 0 { images.push("@${vroot}/${f[7..f.len()]}") }
+            else { images.push(if f.starts_with("@") { "@$dir/${f[1..f.len()]}" } else { f.clone() }) }
+        }
         tables.push(Tables { strings: tf.strings, images, paths, fonts })
     }
     Recording { dir: dir.clone(), frames: sc.frames, index, tables, fonts: files }

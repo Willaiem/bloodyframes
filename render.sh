@@ -10,7 +10,7 @@ mkdir -p "$(dirname "$2")"; OUT="$(cd "$(dirname "$2")" && pwd -W)/$(basename "$
 export BLOODYFRAMES_HOME="$HERE"; . "$HERE/env.sh"; PLAYER="$(cygpath -u "$CARGO_TARGET_DIR")/release/bloodyframes-player.exe"
 for f in "$PLAYER" "$HERE/out/record.exe" "$HERE/out/repeat.exe" "$HERE/out/parts.exe"; do [ -f "$f" ] || { echo "missing $f, run: bash setup.sh"; exit 1; }; done
 [ -n "$SOUND" ] || [ -n "$3" ] || [ ! -f "$FILM/renders/dzwiek.m4a" ] || SOUND="$FILM/renders/dzwiek.m4a"
-BF_CACHE="${BF_CACHE:-$HERE/out/cache}"; BF_PAGES_DIR="${BF_PAGES_DIR:-$HERE/out/pages}"; mkdir -p "$BF_CACHE" "$BF_PAGES_DIR"; CACHE="$(cd "$BF_CACHE" && pwd -W)"; PAGES_DIR="$(cd "$BF_PAGES_DIR" && pwd -W)"; mkdir -p "$W/new" "$W/empty" "$CACHE"; MIX=; trap '[ -z "$MIX" ] || { kill "$MIX"; wait "$MIX"; } 2>/dev/null || true; [ -n "$KEEP" ] || rm -rf "$W" ${LOCK:+"$LOCK"}' EXIT; : > "$L"
+BF_CACHE="${BF_CACHE:-$HERE/out/cache}"; BF_PAGES_DIR="${BF_PAGES_DIR:-$HERE/out/pages}"; BF_VIDEO_CACHE="${BF_VIDEO_CACHE:-$HERE/out/video-cache}"; mkdir -p "$BF_CACHE" "$BF_PAGES_DIR" "$BF_VIDEO_CACHE"; CACHE="$(cd "$BF_CACHE" && pwd -W)"; PAGES_DIR="$(cd "$BF_PAGES_DIR" && pwd -W)"; BF_VIDEO_CACHE="$(cd "$BF_VIDEO_CACHE" && pwd -W)"; export BF_VIDEO_CACHE; mkdir -p "$W/new" "$W/empty" "$CACHE"; MIX=; trap '[ -z "$MIX" ] || { kill "$MIX"; wait "$MIX"; } 2>/dev/null || true; [ -n "$KEEP" ] || rm -rf "$W" ${LOCK:+"$LOCK"}' EXIT; : > "$L"
 CHECK=; if [ -n "$SOUND" ]; then ffmpeg -v error -i "$SOUND" -map 0:a -c copy -f null - & CHECK=$!; fi
 # the drawing commands of a whole film stay for the next render, which runs only the changed compositions; another render of the same film at the same time makes its own
 REC="$W/rec"; VERSION=
@@ -53,7 +53,7 @@ echo "RENDERED $(( $(date +%s) - t )) s" | tee -a "$L"
 if [ -n "$MIX" ]; then S=0; wait "$MIX" || S=$?; MIX=; cat "$W/sound.log" >> "$L"; [ "$S" = 0 ] || { echo "the sound cannot be mixed"; tail -20 "$W/sound.log"; exit 1; }; if [ -n "$SC" ]; then mv -f "$W/sound.m4a" "$SC" && printf '%s\n' "$SKEY" > "$SK" && AUDIO=(-i "$SC" -map 0:v -map 1:a); fi; fi
 FPS=$(grep -oE '"fps":[0-9.]+' "$REC/scene.json" | cut -d: -f2); WANT=$(awk '{s+=$1} END{print s}' "$W/repeats.txt"); STEP=$(awk -v f="$FPS" 'BEGIN{printf "%d", 1200000/f+.5}')
 "$HERE/out/repeat.exe" "$W/repeats.txt" "$W/parts.txt" "$CACHE" 2>> "$L" | ffmpeg -v error -y -framerate "$FPS" -f h264 -i - "${AUDIO[@]}" -c copy -bsf:v "setts=ts=N*$STEP:duration=$STEP" -video_track_timescale 15360 -moov_size $(( WANT * 48 + 4000000 )) "$W/film.mp4" 2>> "$L" || {
-  if [ -z "$FRESH" ] && grep -q "parts from different encoders" "$L"; then echo "the stored parts come from another encoder version, encoding everything again"; rm -rf "$W"; FRESH=1 ANYWAY="$ANYWAY" SOUND="$SOUND" BF_CACHE="$CACHE" BF_PAGES_DIR="$PAGES_DIR" exec bash "$HERE/render.sh" "$@"; fi
+  if [ -z "$FRESH" ] && grep -q "parts from different encoders" "$L"; then echo "the stored parts come from another encoder version, encoding everything again"; rm -rf "$W"; FRESH=1 ANYWAY="$ANYWAY" SOUND="$SOUND" BF_CACHE="$CACHE" BF_PAGES_DIR="$PAGES_DIR" BF_VIDEO_CACHE="$BF_VIDEO_CACHE" exec bash "$HERE/render.sh" "$@"; fi
   tail -20 "$L"; exit 1; }
 HAVE=$(ffprobe -v error -select_streams v -show_entries stream=nb_frames -of csv=p=0 "$W/film.mp4" | tr -d '\r,'); [ "$WANT" = "$HAVE" ] || { echo "the film has $HAVE frames instead of $WANT, see $L"; exit 1; }
 mv -f "$W/film.mp4" "$OUT"; echo "DONE $OUT, $HAVE frames, $(( $(date +%s) - t )) s" | tee -a "$L"

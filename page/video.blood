@@ -1,7 +1,8 @@
 namespace page
 
-// <video> clips. ffprobe tells where every picture of a file is in time, the page draws the picture of each moment,
-// and record.exe writes the pictures of the files that were used into the recording, as JPEG files, for the player.
+// <video> clips. ffprobe tells where every picture of a file is in time, the page draws the picture of each moment.
+// The pictures that scripts show are extracted as JPEG files into a shared cache by content hash of the video; record.exe
+// writes video_root.txt into the recording and the renderers read the pictures from there.
 
 pub struct VideoFile {
     /// size on the page: turned upright, with square pixels
@@ -10,6 +11,8 @@ pub struct VideoFile {
     pub length: f64 = 0.0
     /// hash of the file's content, the name of its folder of pictures
     pub id: str = ""
+    /// size of the file in bytes, together with id the same text that content_sum gives
+    pub fsize: u64 = 0
     /// start of every picture in seconds
     pub at: Vec<f64> = []
     /// ffmpeg filters that make the pictures
@@ -18,32 +21,56 @@ pub struct VideoFile {
     pub bad: str = ""
 }
 
-/// The name of picture `k` of a video in the table of pictures. "@" stands for the folder of the recording.
-pub fn video_picture(id: str, k: u64) -> str {
+priv fn vp_name(k: u64) -> str {
     let n = "${k + 1}"
     while n.len() < 6 { n = "0${n}" }
-    "@video/${id}/${n}.jpg"
+    "${n}.jpg"
 }
 
-pub fn read_video(file: str) -> VideoFile needs { std.sys.Fs, std.sys.Process } {
+/// The name of picture `k` of a video in the table of pictures. "@video" is resolved through the recording's video_root.txt.
+pub fn video_picture(id: str, k: u64) -> str {
+    "@video/${id}/${vp_name(k)}"
+}
+
+priv fn there(p: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(p) catch { _ => { false } }
+}
+
+pub fn read_video(file: str, vdir: str = "") -> VideoFile needs { std.sys.Fs, std.sys.Process } {
     let v = VideoFile {}
     let bytes = std.sys.Fs.read(file) catch { _ => {
         v.bad = "a video file that is missing: ${file}"
         return v
     } }
+    v.fsize = bytes.len()
     let h = std.hash.Xxh64.new(0)
     h.update(bytes)
     v.id = "${h.finish()}"
+    let pfile = if vdir.is_empty() { "" } else { "${vdir}/probes/${v.id}.txt" }
+    if !pfile.is_empty() && there(pfile) {
+        let t = std.sys.Fs.read_text(pfile) catch { _ => { "" } }
+        if !t.is_empty() {
+            let cached = VideoFile { id: v.id.clone(), fsize: v.fsize }
+            video_probe(mut cached, t)
+            if cached.bad.is_empty() && !cached.at.is_empty() && cached.w > 0.0 { return cached }
+        }
+    }
     let c = std.sys.command("ffprobe")
-    for a in ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name,width,height,sample_aspect_ratio,pix_fmt,color_space,color_transfer:stream_side_data=rotation:stream_tags=alpha_mode:packet=pts_time,duration_time,flags", "-of", "default=nokey=0:noprint_wrappers=1", file.clone()] { std.sys.arg(mut c, a) }
+    let args = ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name,width,height,sample_aspect_ratio,pix_fmt,color_space,color_transfer:stream_side_data=rotation:stream_tags=alpha_mode:packet=pts_time,duration_time,flags", "-of", "default=nokey=0:noprint_wrappers=1", file.clone()]
+    for a in args { std.sys.arg(mut c, a) }
     let r = std.sys.Process.run(c) catch { _ => {
         v.bad = "ffprobe cannot read the video ${file}"
         return v
     } }
+    if !pfile.is_empty() {
+        try { std.sys.Fs.make_dir_all("${vdir}/probes")? } catch { _ => { } }
+        try { std.sys.Fs.write_atomic(pfile, r.stdout)? } catch { _ => { } }
+    }
     let text = std.text.from_utf8_slice(r.stdout) catch { _ => { "" } }
-    video_probe(mut v, text)
-    if v.bad.is_empty() && (v.at.is_empty() || v.w <= 0.0) { v.bad = "a video without pictures: ${file}" }
-    v
+    let out = VideoFile { id: v.id.clone(), fsize: v.fsize }
+    video_probe(mut out, text)
+    if out.bad.is_empty() && (out.at.is_empty() || out.w <= 0.0) { out.bad = "a video without pictures: ${file}" }
+    out
 }
 
 /// Reads what ffprobe printed, "name=value" lines.
@@ -138,18 +165,118 @@ pub fn has_sound(file: str) -> bool needs { std.sys.Process } {
     !r.stdout.trim().is_empty()
 }
 
-/// Writes the pictures of a video into `<out>/video/<id>`, unless they are there.
-pub fn write_pictures(v: VideoFile, file: str, out: str) -> bool needs { std.sys.Fs, std.sys.Process } {
-    let dir = "${out}/video/${v.id}"
-    if (std.sys.Fs.exists(dir) catch { _ => { false } }) { return true }
-    let part = "${dir}.part"
-    std.sys.Fs.remove_tree(part) catch { _ => { return false } }
-    std.sys.Fs.make_dir_all(part) catch { _ => { return false } }
+pub struct VJob { pub id: str, pub file: str, pub filter: str, pub indices: Vec<u64> }
+
+/// Builds a select expression with at most about 60 terms from sorted unique `indices` by grouping consecutive runs into
+/// between(n,a,b): a long chain of "+" terms overflows ffmpeg's expression parser stack.
+priv fn vselect_expr(indices: [u64]) -> str {
+    let runs: Vec<[u64; 2]> = []
+    for k in indices {
+        let n = runs.len()
+        if n > 0 && k == runs[n - 1][1] + 1 { runs[n - 1][1] = k } else { runs.push([k, k]) }
+    }
+    let expr = ""
+    for r in runs {
+        if expr.len() > 0 { expr.push("+") }
+        if r[0] == r[1] { expr.push("eq(n\\,${r[0]})") } else { expr.push("between(n\\,${r[0]}\\,${r[1]})") }
+    }
+    expr
+}
+
+/// Extracts the pictures in `indices` (0-based in the source) that are missing from `<cache>/<id>` with one ffmpeg run,
+/// then renames the sequential output back to the source picture numbers. False on any failure.
+priv fn run_vjob(job: VJob, cache: str, tag: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let tmp = "${cache}/.part-${tag}"
+    try { std.sys.Fs.remove_tree(tmp)? } catch { _ => { } }
+    std.sys.Fs.make_dir_all(tmp) catch { _ => { return false } }
+    let vf = "select='${vselect_expr(job.indices)}',${job.filter}"
     let c = std.sys.command("ffmpeg")
-    for a in ["-v", "error", "-i", file.clone(), "-map", "0:v:0", "-fps_mode", "passthrough", "-vf", v.filter.clone(), "-qmin", "1", "-q:v", "1", "${part}/%06d.jpg"] { std.sys.arg(mut c, a) }
-    let _ = std.sys.Process.run(c) catch { _ => { return false } }
-    let n = (std.sys.Fs.list(part) catch { _ => { return false } }).len()
-    if n < v.at.len() { return false }
-    std.sys.Fs.rename(part, dir) catch { _ => { return false } }
+    for a in ["-v", "error", "-i", job.file.clone(), "-map", "0:v:0", "-vf", vf, "-fps_mode", "passthrough", "-qmin", "1", "-q:v", "1", "${tmp}/%06d.jpg"] { std.sys.arg(mut c, a) }
+    let _ = std.sys.Process.run(c) catch { _ => {
+        try { std.sys.Fs.remove_tree(tmp)? } catch { _ => { } }
+        return false
+    } }
+    let target = "${cache}/${job.id}"
+    try { std.sys.Fs.make_dir_all(target)? } catch { _ => { } }
+    for j in 0..job.indices.len() {
+        let src = "${tmp}/${vp_name(j)}"
+        let dst = "${target}/${vp_name(job.indices[j])}"
+        if !there(dst) {
+            try { std.sys.Fs.rename(src, dst)? } catch { _ => { } }
+        }
+    }
+    try { std.sys.Fs.remove_tree(tmp)? } catch { _ => { } }
+    for k in job.indices {
+        if !there("${target}/${vp_name(k)}") { return false }
+    }
     true
+}
+
+/// One of four parallel lanes of extraction jobs: at most four ffmpeg processes run at once.
+priv fn run_vlane(jobs: Vec<VJob>, lane: u64, cache: str, tag: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let ok = true
+    let i = lane
+    while i < jobs.len() {
+        if !run_vjob(jobs[i], cache, "${tag}-${i}") { ok = false }
+        i += 4
+    }
+    ok
+}
+
+/// Makes sure every picture listed in `used` for each `videos` id exists in `<cache>/<id>` (the shared cache is append-only,
+/// so pictures from earlier partial runs stay there for old worker tables). Extracts only missing pictures, in parallel on
+/// four lanes and batched to at most 50 select terms per ffmpeg run. Returns the source paths that failed.
+pub fn write_pictures(videos: Vec<VideoFile>, srcs: Map<str, str>, used: Map<str, Vec<u64>>, cache: str, tag: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    try { std.sys.Fs.make_dir_all(cache)? } catch { _ => { } }
+    let jobs: Vec<VJob> = []
+    for v in videos {
+        if v.id.is_empty() || !v.bad.is_empty() { continue }
+        let file: str = match srcs.lookup(v.id) { .Some(f) => f, .None => "" }
+        let raw: Vec<u64> = match used.lookup(v.id) { .Some(a) => a, .None => [] }
+        raw.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        let ks: Vec<u64> = []
+        for k in raw {
+            let n = ks.len()
+            if n == 0 || ks[n - 1] != k { ks.push(k) }
+        }
+        let miss: Vec<u64> = []
+        for k in ks {
+            if !there("${cache}/${v.id}/${vp_name(k)}") { miss.push(k) }
+        }
+        // batches by run count (<= 50 terms each), so expressions stay tiny even for thousands of pictures
+        let batch: Vec<u64> = []
+        let runs: u64 = 0
+        let prev: u64 = 0
+        for k in miss {
+            let new_run = runs == 0 || k != prev + 1
+            if new_run && runs >= 50 {
+                jobs.push(VJob { id: v.id.clone(), file: file.clone(), filter: v.filter.clone(), indices: std.mem.take(mut batch) })
+                runs = 0
+            }
+            batch.push(k)
+            if new_run { runs += 1 }
+            prev = k
+        }
+        if !batch.is_empty() { jobs.push(VJob { id: v.id.clone(), file: file.clone(), filter: v.filter.clone(), indices: std.mem.take(mut batch) }) }
+    }
+    let failed_lanes: u64 = 0
+    if jobs.len() > 0 {
+        let lanes: Vec<u64> = [0, 1, 2, 3]
+        let rs = std.tasks.par_map_dynamic(lanes, 1) { lane => run_vlane(jobs, lane, cache, tag) }
+        for r in rs { if !r { failed_lanes += 1 } }
+    }
+    // report failed videos by their source path
+    let failed: Vec<str> = []
+    for v in videos {
+        if v.id.is_empty() || !v.bad.is_empty() { continue }
+        let raw: Vec<u64> = match used.lookup(v.id) { .Some(a) => a, .None => [] }
+        for k in raw {
+            if !there("${cache}/${v.id}/${vp_name(k)}") {
+                let f: str = match srcs.lookup(v.id) { .Some(x) => x, .None => v.id.clone() }
+                if !failed.contains(f) { failed.push(f) }
+            }
+        }
+    }
+    if failed_lanes > 0 && failed.is_empty() { failed.push("a video (a parallel job reported an error)") }
+    failed
 }

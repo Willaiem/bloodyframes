@@ -12,7 +12,7 @@ priv const CHUNK: u64 = 60 // frames a thread takes at a time
 priv const SAMPLE: u64 = 60 // one frame in so many is compared when a part of a film is recorded
 
 @derive(Copy) priv struct At { frame: u64, pos: u64, len: u64 }
-priv struct Part { at: Vec<At>, seek: u64, paint: u64, ok: bool, notes: Vec<str>, errors: Vec<str>, marks: Vec<[u64; 2]>, reads: Map<str, str>, size: u64 }
+priv struct Part { at: Vec<At>, seek: u64, paint: u64, ok: bool, notes: Vec<str>, errors: Vec<str>, marks: Vec<[u64; 2]>, reads: Map<str, str>, size: u64, vused: Map<str, Vec<u64>> = Map.new() }
 /// Frames to run. With `only_look` they are not written, only their marks are given.
 @derive(Copy) priv struct Job { from: u64, to: u64, only_look: bool }
 
@@ -84,7 +84,7 @@ priv fn list(mut b: std.bytes.Bytes, name: str, v: Vec<str>) {
 }
 
 /// Records chunks until none is left, with a page of its own.
-priv fn work(k: u64, folder: str, home: str, out: str, jobs: Vec<Job>, next: std.sync.Atomic<u64>) -> Part needs { std.sys.Fs, std.sys.Process } {
+priv fn work(k: u64, folder: str, home: str, vcache: str, out: str, jobs: Vec<Job>, next: std.sync.Atomic<u64>) -> Part needs { std.sys.Fs, std.sys.Process } {
     let r = Part { at: [], seek: 0, paint: 0, ok: false, notes: [], errors: [], marks: [], reads: Map.new(), size: 0 }
     // take a job before opening a page: on short ranges more workers start than there are jobs, and an idle worker should not pay for page.open
     let first_c = next.fetch_add(1, .Relaxed)
@@ -95,7 +95,7 @@ priv fn work(k: u64, folder: str, home: str, out: str, jobs: Vec<Job>, next: std
         r.ok = true
         return r
     }
-    let w = page.open(folder, home) catch { page.OpenError { what } => {
+    let w = page.open(folder, home, vcache) catch { page.OpenError { what } => {
         r.errors.push(what)
         return r
     } }
@@ -168,6 +168,7 @@ priv fn work(k: u64, folder: str, home: str, out: str, jobs: Vec<Job>, next: std
     if !good { r.errors.push("cannot write to ${out}") }
     r.ok = good
     r.notes = w.unsupported()
+    r.vused = w.vm.host.vused
     r.size = pos
     r.reads = w.vm.host.doc.reads.clone()
     for x in w.errors { r.errors.push("script: ${x}") }
@@ -230,11 +231,11 @@ priv fn frames_of(s: page.Scene, fps: f64, n: u64) -> (u64, u64) {
 }
 
 /// Runs jobs on threads whose files start at number `base`.
-priv fn run_jobs(jobs: Vec<Job>, base: u64, threads: u64, folder: str, home: str, out: str) -> Vec<Part> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+priv fn run_jobs(jobs: Vec<Job>, base: u64, threads: u64, folder: str, home: str, vcache: str, out: str) -> Vec<Part> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let next = std.sync.Atomic.new(0u64)
     let ids: Vec<u64> = []
     for k in 0..std.num.max(std.num.min(threads, jobs.len()), 1) { ids.push(base + k) }
-    std.tasks.par_map_dynamic(ids, 1) { k => work(k, folder, home, out, jobs, next) }
+    std.tasks.par_map_dynamic(ids, 1) { k => work(k, folder, home, vcache, out, jobs, next) }
 }
 
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
@@ -247,6 +248,8 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
         let folder = a[0].clone()
         let out = a[1].clone()
         let home = std.sys.Env.var("BLOODYFRAMES_HOME") ?? "."
+        let vcache = (std.sys.Env.var("BF_VIDEO_CACHE") ?? "${home}/out/video-cache").replace("\\", "/")
+        let vcache = if vcache.ends_with("/") { vcache[0..vcache.len() - 1].clone() } else { vcache }
         let version = if a.len() > 5 { a[5].clone() } else { "" }
         std.sys.Fs.make_dir_all(out)?
         let t0 = std.perf.now_ns()
@@ -263,7 +266,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
             }
         }
         // the size, length and sound of the film
-        let w = page.open(folder, home) catch { page.OpenError { what } => {
+        let w = page.open(folder, home, vcache) catch { page.OpenError { what } => {
             std.sys.Stdio.eprintln(what)
             return 1
         } }
@@ -311,7 +314,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
                             f += 1
                         }
                     }
-                    parts = provide { std.tasks.PoolTasks } { run_jobs(jobs, m.workers, threads, folder, home, out) }
+                    parts = provide { std.tasks.PoolTasks } { run_jobs(jobs, m.workers, threads, folder, home, vcache, out) }
                     let same_rest = true
                     for q in parts {
                         same_rest = same_rest && q.ok && q.errors.is_empty()
@@ -341,7 +344,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
             }
             // command files of earlier runs
             for k in std.num.max(std.num.min(threads, jobs.len()), 1)..64 + threads { if whole_film && std.sys.Fs.exists("${out}/w${k}.f32")? { std.sys.Fs.write("${out}/w${k}.f32", [])? } }
-            parts = provide { std.tasks.PoolTasks } { run_jobs(jobs, 0, threads, folder, home, out) }
+            parts = provide { std.tasks.PoolTasks } { run_jobs(jobs, 0, threads, folder, home, vcache, out) }
         }
         let seek: u64 = 0
         let paint: u64 = 0
@@ -362,19 +365,35 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
                 if !said.contains("ERROR ${x}") { said.push("ERROR ${x}") }
             }
         }
-        // the pictures of the videos, next to the commands
-        let kept: Vec<str> = []
-        for m in w.media {
-            if !m.video { continue }
-            if w.vm.host.videos.get_view(m.src) is .Some(v) {
-                if !v.bad.is_empty() || kept.contains(v.id) { continue }
-                kept.push(v.id.clone())
-                if !page.write_pictures(v, "${folder}/${m.src}", out) {
-                    bad = true
-                    said.push("ERROR ffmpeg cannot read all pictures of ${m.src}")
+        // the pictures of the videos that were shown, into the shared cache by content hash; the renderers find them via video_root.txt
+        let vused_all: Map<str, Vec<u64>> = Map.new()
+        for pi in 0..parts.len() {
+            let keys = parts[pi].vused.keys_view()
+            for key in keys {
+                if parts[pi].vused.lookup(key) is .Some(vals) {
+                    for v in vals { vused_all.push_entry(key.clone(), v) }
                 }
             }
         }
+        let vids: Vec<page.VideoFile> = []
+        let vsrcs: Map<str, str> = Map.new()
+        for m in w.media {
+            if !m.video { continue }
+            if w.vm.host.videos.get_view(m.src) is .Some(v) {
+                if v.bad.is_empty() && !vsrcs.contains(v.id) {
+                    if w.vm.host.videos.lookup(m.src) is .Some(own) { vids.push(own) }
+                    vsrcs.insert(v.id.clone(), "${folder}/${m.src}")
+                }
+            }
+        }
+        let vfail = provide { std.tasks.PoolTasks } { page.write_pictures(vids, vsrcs, vused_all, vcache, "${std.perf.now_ns()}") }
+        for f in vfail {
+            bad = true
+            said.push("ERROR ffmpeg cannot read all pictures of ${f}")
+        }
+        std.sys.write_text("${out}/video_root.txt", vcache)?
+        // old recordings kept their own JPEGs under video/; the shared cache replaces that
+        if std.sys.Fs.exists("${out}/video")? { std.sys.Fs.remove_tree("${out}/video")? }
         // the fonts that are not in the project
         for q in w.vm.host.fonts.faces {
             if q.from.is_empty() || !q.file.starts_with("@") { continue }
@@ -382,10 +401,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
             let file = "${out}/${q.file[1..q.file.len()]}"
             if !std.sys.Fs.exists(file)? { std.sys.Fs.write(file, std.sys.Fs.read(q.from)?)? }
         }
-        // those of files that are gone
-        for e in std.sys.Fs.list("${out}/video") catch { _ => { [] } } {
-            if !kept.contains(e.name) { std.sys.Fs.remove_tree("${out}/video/${e.name}")? }
-        }
+
         let workers = base + parts.len()
         let b = std.bytes.Bytes.new()
         b.push_str("{\"frames\":${n},\"workers\":${workers},\"first\":${f0},\"fps\":${w.fps},\"width\":${w.width},\"height\":${w.height},\"audio\":[")
