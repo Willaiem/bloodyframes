@@ -8,7 +8,7 @@ bash render.sh path/to/czechia-motorways out/czechia.mp4
 SOUND=mix.m4a bash render.sh path/to/czechia-motorways out/czechia.mp4
 ```
 
-No preview server is needed. The sound of a whole film comes from `SOUND`, else from the project's `renders/dzwiek.m4a`, else from its `<audio>` elements, mixed by ffmpeg. The log is next to the output file.
+No preview server is needed. The sound of a whole film comes from `SOUND`, else from the project's `renders/dzwiek.m4a`, else from its `<audio>` elements, mixed by ffmpeg. The `<audio>` mix is kept next to the kept recording (`sound.m4a` and `sound.key`) and reused when the filter graph and the input files (by MD5) have not changed. The log is next to the output file.
 
 ## Setup
 
@@ -76,7 +76,7 @@ An earlier version of this repository rendered the Czech film in about 50 s and 
 
 1. `out/record.exe` (`js/`, `font/`, `page/`) opens the project, goes through the film with 8 threads and writes the drawing commands of every frame. `docs/web-engine.md` describes the format.
 2. `player/`, an fframes program, reads the commands. It renders only pictures that differ from the one before, 20,218 of 58,794 in the Czech film.
-3. The player cuts the film into about 60 parts and names each one by a hash of everything drawn in it (`player/src/parts.rs`). It renders only the parts that are not in `out/cache`. `parts.exe` puts the new ones there.
+3. The player cuts the film into parts along group boundaries (GOP multiples, so no filler frames have to be rendered) and names each one by a hash of everything drawn in it (`player/src/parts.rs`). It renders only the parts that are not in `out/cache`. `parts.exe` puts the new ones there.
 4. `repeat.exe` joins the parts and adds the frames on which nothing moves, 11 bytes each, without encoding again.
 5. ffmpeg adds the sound without encoding the picture again.
 
@@ -133,4 +133,5 @@ out/movie.exe <recording> <project> <first frame> <last frame> <output.mp4> [thr
 - `BF_HASHES=file` makes the player write a hash of every frame and stop. Use it to find out why a part was not reused.
 - `tools/dev/gold.mjs` asks Chrome for boxes, styles and text widths to compare with. It needs Node and `npm ci` in `tools/`.
 - `tools/measure.ps1` writes processor, memory and GPU use to a CSV file.
-- `render.sh` settings: `Q=12` quality, `C=4` contexts, `T=4` threads of the player, `P=8` threads of the page engine, `KEEP=1` keeps the working folder. Everything runs at below normal priority.
+- `render.sh` settings: `Q=12` quality, `C=4` contexts, `T=4` threads of the player, `P=8` threads of the page engine, `KEEP=1` keeps the working folder, `BF_CACHE` and `BF_PAGES_DIR` move the part cache and kept recordings elsewhere. Everything runs at below normal priority.
+- For films made of photos, captions and clips rather than fine map lines, `Q=15` is a faster default to try: on a 14.4-minute, 25,918-frame story film it encoded in 41.9 s against 46.9 s at `Q=12` (`Q=16`: 39.0 s), made a 2.2 GB file instead of 2.9 GB (`Q=16`: 1.7 GB), and scored 0.9936 mean SSIM against `Q=12` (lowest frame 0.9903, all 25,918 frames compared).

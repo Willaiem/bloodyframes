@@ -86,6 +86,15 @@ priv fn list(mut b: std.bytes.Bytes, name: str, v: Vec<str>) {
 /// Records chunks until none is left, with a page of its own.
 priv fn work(k: u64, folder: str, home: str, out: str, jobs: Vec<Job>, next: std.sync.Atomic<u64>) -> Part needs { std.sys.Fs, std.sys.Process } {
     let r = Part { at: [], seek: 0, paint: 0, ok: false, notes: [], errors: [], marks: [], reads: Map.new(), size: 0 }
+    // take a job before opening a page: on short ranges more workers start than there are jobs, and an idle worker should not pay for page.open
+    let first_c = next.fetch_add(1, .Relaxed)
+    if first_c >= jobs.len() {
+        // every worker in parts still gets its tape files, since scene.json counts all of them; an idle one is just empty
+        std.sys.Fs.write("${out}/w${k}.f32", []) catch { _ => { r.errors.push("cannot write ${out}/w${k}.f32"); return r } }
+        std.sys.write_text("${out}/w${k}.json", "{\"strings\":[],\"images\":[],\"fonts\":[],\"paths\":[]}") catch { _ => { r.errors.push("cannot write ${out}/w${k}.json"); return r } }
+        r.ok = true
+        return r
+    }
     let w = page.open(folder, home) catch { page.OpenError { what } => {
         r.errors.push(what)
         return r
@@ -100,8 +109,8 @@ priv fn work(k: u64, folder: str, home: str, out: str, jobs: Vec<Job>, next: std
     let raw = std.bytes.Bytes.new()
     let pos: u64 = 0
     let good = true
+    let c = first_c
     loop {
-        let c = next.fetch_add(1, .Relaxed)
         if c >= jobs.len() { break }
         let job = jobs[c]
         before.clear()
@@ -130,6 +139,7 @@ priv fn work(k: u64, folder: str, home: str, out: str, jobs: Vec<Job>, next: std
                 raw.clear()
             }
         }
+        c = next.fetch_add(1, .Relaxed)
     }
     std.sys.Fs.write_all(file, raw.view_of()) catch { _ => { good = false } }
     std.sys.Fs.close(move file) catch { _ => { good = false } }
@@ -223,7 +233,7 @@ priv fn frames_of(s: page.Scene, fps: f64, n: u64) -> (u64, u64) {
 priv fn run_jobs(jobs: Vec<Job>, base: u64, threads: u64, folder: str, home: str, out: str) -> Vec<Part> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let next = std.sync.Atomic.new(0u64)
     let ids: Vec<u64> = []
-    for k in 0..threads { ids.push(base + k) }
+    for k in 0..std.num.max(std.num.min(threads, jobs.len()), 1) { ids.push(base + k) }
     std.tasks.par_map_dynamic(ids, 1) { k => work(k, folder, home, out, jobs, next) }
 }
 
@@ -323,14 +333,14 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
         }
         if parts.is_empty() {
             ran = n
-            // command files of earlier runs
-            for k in threads..64 + threads { if whole_film && std.sys.Fs.exists("${out}/w${k}.f32")? { std.sys.Fs.write("${out}/w${k}.f32", [])? } }
             let jobs: Vec<Job> = []
             let f = f0
             while f < f1 {
                 jobs.push(Job { from: f, to: std.num.min(f + CHUNK, f1), only_look: false })
                 f += CHUNK
             }
+            // command files of earlier runs
+            for k in std.num.max(std.num.min(threads, jobs.len()), 1)..64 + threads { if whole_film && std.sys.Fs.exists("${out}/w${k}.f32")? { std.sys.Fs.write("${out}/w${k}.f32", [])? } }
             parts = provide { std.tasks.PoolTasks } { run_jobs(jobs, 0, threads, folder, home, out) }
         }
         let seek: u64 = 0
@@ -376,7 +386,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
         for e in std.sys.Fs.list("${out}/video") catch { _ => { [] } } {
             if !kept.contains(e.name) { std.sys.Fs.remove_tree("${out}/video/${e.name}")? }
         }
-        let workers = base + threads
+        let workers = base + parts.len()
         let b = std.bytes.Bytes.new()
         b.push_str("{\"frames\":${n},\"workers\":${workers},\"first\":${f0},\"fps\":${w.fps},\"width\":${w.width},\"height\":${w.height},\"audio\":[")
         for i in 0..w.media.len() {
