@@ -92,6 +92,24 @@ The recording of the last two whole films (`PAGES=2`) stays in `out/pages`, abou
 
 As a check, a partial run also makes one frame a second of the rest again and compares it with the stored one. A difference means that the whole page runs. A change that shows for less than a second somewhere else could slip through this check, so use `FRESH=1` if a film looks wrong. In the Czech film a changed title and a changed colour of a whole scene gave the same 58,794 frames as a whole run.
 
+## CPU and memory
+
+One whole film from nothing on a 20-thread PC, 25,889 frames in 30 fps (photos, 640x360 clips, captions), with other programs running. "Before" is Chrome with Node for the drawing list and fframes for the frames.
+
+| 2026-12-31 | before | after |
+|---|---|---|
+| time | 85 s | 87 s |
+| processor time | 143 s | 78 s |
+| processor, average / highest | 8% / 61% | 5% / 39% |
+| committed memory, average / highest | 2.7 GB / 4.4 GB | 1.1 GB / 2.7 GB |
+| graphics card, average | 41% | 41% |
+
+One run each, sampled once a second by `tools/measure.ps1`, so processes that live for less than a second are missing:
+
+```
+pwsh tools/measure.ps1 -Out usage.csv -Names record,bloodyframes-player,ffmpeg,ffprobe,repeat,parts    # stops when usage.csv.stop appears
+```
+
 ## Our own renderer
 
 `draw/` is a second renderer, also from scratch in Blood. It draws the same commands on the processor, and only ffmpeg's encoder uses the GPU. `render.sh` uses fframes, because it is faster. Whole Czech film from the same recording at quality 16, with other programs using about half of the processor:

@@ -12,6 +12,6 @@ while (-not (Test-Path "$Out.stop")) {
   $r = Get-CimInstance Win32_PerfRawData_PerfOS_Processor -Filter "Name='_Total'"
   $total = 100 * (1 - ($r.PercentProcessorTime - $idle0.PercentProcessorTime) / ($r.Timestamp_Sys100NS - $idle0.Timestamp_Sys100NS)); $idle0 = $r
   $g = (nvidia-smi --query-gpu=utilization.gpu,utilization.encoder --format=csv,noheader,nounits) -split ',\s*'
-  "{0:n1};{1:n1};{2:n0};{3:n1};{4};{5}" -f ($now - $t0).TotalSeconds, (100 * $cpu / $dt / $cores), $ram, $total, $g[0], $g[1] | ForEach-Object { $_ -replace '[,\u00A0\u202F ](?=\d)', '.' -replace ';', ',' } | Add-Content $Out
+  [string]::Format([cultureinfo]::InvariantCulture, "{0:f1},{1:f1},{2:f0},{3:f1},{4},{5}", ($now - $t0).TotalSeconds, (100 * $cpu / $dt / $cores), $ram, $total, $g[0], $g[1]) | Add-Content $Out
 }
 Remove-Item "$Out.stop"
