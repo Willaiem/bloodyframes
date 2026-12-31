@@ -76,7 +76,7 @@ An earlier version of this repository rendered the Czech film in about 50 s and 
 
 1. `out/record.exe` (`js/`, `font/`, `page/`) opens the project, goes through the film with 8 threads and writes the drawing commands of every frame. `docs/web-engine.md` describes the format.
 2. `player/`, an fframes program, reads the commands. It renders only pictures that differ from the one before, 20,218 of 58,794 in the Czech film.
-3. The player cuts the film into parts along group boundaries (GOP multiples, so no filler frames have to be rendered) and names each one by a hash of everything drawn in it (`player/src/parts.rs`). It renders only the parts that are not in `out/cache`. `parts.exe` puts the new ones there.
+3. The player cuts the film into parts along group boundaries (GOP multiples, so no filler frames have to be rendered) and names each one by a hash of everything drawn in it (`player/src/parts.rs`). It renders only the parts that are not in `out/cache`, cuts them straight from the finished encoder segment files (`player/src/partcut.rs`) and deletes the segment files, skipping `unique.mp4` and a separate splitting pass.
 4. `repeat.exe` joins the parts and adds the frames on which nothing moves, 11 bytes each, without encoding again.
 5. ffmpeg adds the sound without encoding the picture again.
 

@@ -8,7 +8,7 @@
 set -eo pipefail; HERE="$(cd "$(dirname "$0")" && pwd -W)"; FILM="$(cd "$1" && pwd -W)"; t=$(date +%s)
 mkdir -p "$(dirname "$2")"; OUT="$(cd "$(dirname "$2")" && pwd -W)/$(basename "$2")"; W="$HERE/out/$(basename "$FILM")-$$"; L="${OUT%.mp4}.log"
 export BLOODYFRAMES_HOME="$HERE"; . "$HERE/env.sh"; PLAYER="$(cygpath -u "$CARGO_TARGET_DIR")/release/bloodyframes-player.exe"
-for f in "$PLAYER" "$HERE/out/record.exe" "$HERE/out/repeat.exe" "$HERE/out/parts.exe"; do [ -f "$f" ] || { echo "missing $f, run: bash setup.sh"; exit 1; }; done
+for f in "$PLAYER" "$HERE/out/record.exe" "$HERE/out/repeat.exe"; do [ -f "$f" ] || { echo "missing $f, run: bash setup.sh"; exit 1; }; done
 [ -n "$SOUND" ] || [ -n "$3" ] || [ ! -f "$FILM/renders/dzwiek.m4a" ] || SOUND="$FILM/renders/dzwiek.m4a"
 BF_CACHE="${BF_CACHE:-$HERE/out/cache}"; BF_PAGES_DIR="${BF_PAGES_DIR:-$HERE/out/pages}"; BF_VIDEO_CACHE="${BF_VIDEO_CACHE:-$HERE/out/video-cache}"; mkdir -p "$BF_CACHE" "$BF_PAGES_DIR" "$BF_VIDEO_CACHE"; CACHE="$(cd "$BF_CACHE" && pwd -W)"; PAGES_DIR="$(cd "$BF_PAGES_DIR" && pwd -W)"; BF_VIDEO_CACHE="$(cd "$BF_VIDEO_CACHE" && pwd -W)"; export BF_VIDEO_CACHE; mkdir -p "$W/new" "$W/empty" "$CACHE"; MIX=; trap '[ -z "$MIX" ] || { kill "$MIX"; wait "$MIX"; } 2>/dev/null || true; [ -n "$KEEP" ] || rm -rf "$W" ${LOCK:+"$LOCK"}' EXIT; : > "$L"
 CHECK=; if [ -n "$SOUND" ]; then ffmpeg -v error -i "$SOUND" -map 0:a -c copy -f null - & CHECK=$!; fi
@@ -44,9 +44,9 @@ fi
 LOOK="$CACHE"; [ -z "$FRESH" ] || LOOK="$W/empty"
 low "'$(cygpath -w "$PLAYER")' render --film '$REC' --project '$FILM' --repeats '$W/repeats.txt' --cache '$LOOK' --encoder h264_vulkan --enc bf=0 --q ${Q:-12} --contexts ${C:-4} --threads ${T:-4} -o '$W/unique.mp4'"
 grep -a '^PARTS' "$L" | tail -1; (cd "$CACHE"; sed 's/$/.h264/' "$W/parts.txt" | xargs touch -c)
+# the player already cut the new parts into $W/new; move them into the cache
 if [ -s "$W/new.txt" ]; then
-  ffmpeg -v error -i "$W/unique.mp4" -map 0:v -c copy -bsf:v h264_mp4toannexb -f h264 - 2>> "$L" | "$HERE/out/parts.exe" "$W/new.txt" "$W/new" 2>> "$L" || { tail -20 "$L"; exit 1; }
-  rm "$W/unique.mp4"; find "$W/new" -type f -exec mv -f -t "$CACHE" {} +
+  find "$W/new" -type f -exec mv -f -t "$CACHE" {} +
 fi
 echo "RENDERED $(( $(date +%s) - t )) s" | tee -a "$L"
 # moov_size leaves room for the index at the start of the file; with faststart ffmpeg would write the film twice

@@ -12,7 +12,7 @@ index 6b9e2a1..07d620c 100644
  direct3d11 = ["ffmpeg-sys-fframes/build-lib-d3d11va"]
  direct3d9 = ["ffmpeg-sys-fframes/build-lib-dxva2"]
 diff --git a/fframes-skia-renderer/src/render/mod.rs b/fframes-skia-renderer/src/render/mod.rs
-index 9a965e9..3101039 100644
+index 9a965e9..9167d7a 100644
 --- a/fframes-skia-renderer/src/render/mod.rs
 +++ b/fframes-skia-renderer/src/render/mod.rs
 @@ -18,7 +18,7 @@ mod shader;
@@ -20,15 +20,15 @@ index 9a965e9..3101039 100644
  pub(crate) mod wgpu_layer;
  
 -pub use shader::compile_shader;
-+pub use shader::{CANVAS_HOOK, compile_shader};
++pub use shader::{CANVAS_HOOK, PARTS_HOOK, compile_shader};
  
  use std::collections::hash_map::Entry;
  use std::sync::Arc;
 diff --git a/fframes-skia-renderer/src/render/shader.rs b/fframes-skia-renderer/src/render/shader.rs
-index cb43c31..a89b9f8 100644
+index cb43c31..3d65383 100644
 --- a/fframes-skia-renderer/src/render/shader.rs
 +++ b/fframes-skia-renderer/src/render/shader.rs
-@@ -50,6 +50,10 @@ impl ShaderCache {
+@@ -50,6 +50,14 @@ impl ShaderCache {
      }
  }
  
@@ -36,10 +36,14 @@ index cb43c31..a89b9f8 100644
 +/// `//canvas-hook` calls this function with the frame's canvas and frame number instead.
 +pub static CANVAS_HOOK: std::sync::OnceLock<fn(&Canvas, usize)> = std::sync::OnceLock::new();
 +
++/// Added by bloodyframes: when set, receives the finished segment files after rendering instead
++/// of concatenating them into one MP4, and the caller removes the segment files afterwards.
++pub static PARTS_HOOK: std::sync::OnceLock<fn(&[std::path::PathBuf]) -> bool> = std::sync::OnceLock::new();
++
  /// Fill the `<image>` element rect with the shader.
  pub(super) fn render_shader(
      draw: &ShaderDraw,
-@@ -60,6 +64,15 @@ pub(super) fn render_shader(
+@@ -60,6 +68,15 @@ pub(super) fn render_shader(
      let rect = view_box.rect;
      let (width, height) = (rect.width(), rect.height());
  
@@ -55,3 +59,23 @@ index cb43c31..a89b9f8 100644
      let Some(effect) = cache.shaders.effect(&draw.shader) else {
          return;
      };
+diff --git a/fframes-skia-renderer/src/skia_pipeline.rs b/fframes-skia-renderer/src/skia_pipeline.rs
+index ddd2fb5..d3cc400 100644
+--- a/fframes-skia-renderer/src/skia_pipeline.rs
++++ b/fframes-skia-renderer/src/skia_pipeline.rs
+@@ -352,6 +352,15 @@ pub(crate) fn render<'p, 'a, 'media: 'a, TVideo: Video + Sync + Send, TBackend:
+         .finish()
+         .map_err(|err| FFramesRendererError::RenderChunkError(0, err))?;
+ 
++    if let Some(hook) = crate::render::PARTS_HOOK.get() {
++        if !hook(files.as_slice()) {
++            return Err(FFramesRendererError::Internal("cutting encoded parts failed".to_owned()));
++        }
++        for f in &files { let _ = std::fs::remove_file(f); }
++        let _ = std::fs::remove_dir(&directory);
++        return Ok(());
++    }
++
+     unsafe {
+         concatenator::concat_video_files_with_audio(
+             files.as_slice(),

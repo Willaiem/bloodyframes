@@ -1,3 +1,4 @@
+mod partcut;
 mod parts;
 mod player;
 use fframes::{AudioMap, Duration, EncoderOptions, FFramesContext, Frame, RenderOptions, Shader, ShaderUniforms, Svgr, Video, YuvMatrix, cli, svgr};
@@ -49,10 +50,17 @@ fn main() -> std::process::ExitCode {
     let gpu = if encoder.ends_with("_vulkan") { SkiaVulkanCtx::new_shared_with_encoder(1920, 1080) } else { SkiaVulkanCtx::new(1920, 1080) }.expect("Vulkan");
     let (q, enc) = (a.q.clone(), a.enc.clone()); let q = q.as_str(); let mut params: Vec<(&str, &str)> = match encoder.as_str() { "libx264" => vec![("crf", q), ("preset", "veryfast")], "h264_nvenc" => vec![("rc", "constqp"), ("qp", q), ("preset", "p4")], _ => vec![("rc_mode", "cqp"), ("qp", q)] };
     params.extend(enc.split(',').filter_map(|p| p.split_once('=')));
-    let options = RenderOptions {
+    let mut options = RenderOptions {
         video_encoder_options: EncoderOptions { preferred_encoder: Some(&encoder), codec_params: Some(&params), color_matrix: YuvMatrix::Bt709, ..Default::default() },
         ..Default::default()
     };
+    // With --repeats and --cache the render writes cached parts straight from the segment files, without unique.mp4.
+    if a.cache.is_some() {
+        if let Some(rep) = a.repeats.as_deref() {
+            let wdir = std::path::PathBuf::from(rep).parent().unwrap().to_path_buf();
+            options.tmp_files_directory = Some(partcut::install(&wdir));
+        }
+    }
     let pipeline = SkiaPipelineConfig { concurrency_policy: SkiaPipelineConcurrencyPolicy::Concurrency(contexts), encoder_threads: threads, ..Default::default() };
     cli::new(&film, options).backend(SkiaFFramesRenderer::new_vulkan(&gpu, pipeline).expect("renderer")).args(args).run()
 }
